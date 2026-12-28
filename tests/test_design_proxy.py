@@ -108,6 +108,73 @@ def test_rewrite_system_stats_only_changes_argv():
     assert out["system"]["argv"][0] == "main.py"
 
 
+def test_system_stats_cache_serves_one_background_refresh():
+    cache = d.SystemStatsCache([("127.0.0.1", 8000)], "/tmp/userdata", 18188)
+    body = b'{"system":{"argv":["main.py"]}}'
+    assert cache.snapshot() is None
+    cache.store(body, "127.0.0.1:8000")
+    assert cache.snapshot()[2:] == ("fresh", False)
+    cache.fetched_at -= d.STATS_TTL_SECONDS + 1
+    cache.last_attempt -= d.STATS_TTL_SECONDS + 1
+    snap = cache.snapshot()
+    assert snap[:3] == (body, "127.0.0.1:8000", "stale")
+    assert snap[3] is True
+    assert cache.snapshot()[3] is False
+    cache.store(body, "127.0.0.1:8000")
+    assert cache.snapshot()[2:] == ("fresh", False)
+
+
+def test_system_stats_cache_restores_last_success_after_restart():
+    with tempfile.TemporaryDirectory(prefix="h3-design-stats-state-") as state_dir:
+        first = d.SystemStatsCache([("127.0.0.1", 8000)], "/tmp/userdata", 18188, state_dir)
+        body = b'{"system":{"argv":["main.py"]}}'
+        first.store(body, "127.0.0.1:8000")
+        restored = d.SystemStatsCache(
+            [("127.0.0.1", 8000)], "/tmp/userdata", 18188, state_dir)
+        snap = restored.snapshot()
+        assert snap[:3] == (body, "127.0.0.1:8000", "stale")
+        assert snap[3] is True
+
+
+def test_system_stats_cold_fetch_uses_first_successful_upstream():
+    cache = d.SystemStatsCache([("slow", 8000), ("fast", 8001)], "/tmp/userdata")
+    release = threading.Event()
+
+    def fake_fetch_one(idx):
+        if idx == 0:
+            release.wait(2)
+            return b"slow", "slow:8000"
+        return b"fast", "fast:8001"
+
+    cache._fetch_one = fake_fetch_one
+    try:
+        assert cache.fetch() == (b"fast", "fast:8001")
+    finally:
+        release.set()
+
+
+def test_system_stats_http_serves_last_success_without_upstream():
+    userdata = tempfile.mkdtemp(prefix="h3-design-stats-")
+    router = d.Router([("127.0.0.1", 1)])
+    server = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = b'{"system":{"argv":["main.py","--base-directory","/tmp/userdata"]}}'
+        server.stats_cache.store(body, "cached:18188")
+        server.stats_cache.fetched_at -= d.STATS_TTL_SECONDS + 1
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=2)
+        conn.request("GET", "/system_stats")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.read() == body
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def test_router_affinity_for_client_prompt_and_files():
     router = d.Router([("a", 8000), ("b", 8001)])
     assert router.choose_ws("client-a") == 0
@@ -123,6 +190,66 @@ def test_router_affinity_for_client_prompt_and_files():
     router._remember_file("output", "", "b.png", 1)
     query = {"filename": ["b.png"], "subfolder": [""], "type": ["output"]}
     assert router.choose("GET", "/view", query) == 1
+
+
+def test_router_persists_and_restores_running_task_affinity():
+    with tempfile.TemporaryDirectory(prefix="h3-design-routes-") as state_dir:
+        upstreams = [("a", 8000), ("b", 8001)]
+        first = d.Router(upstreams, state_dir)
+        assert first.choose_ws("c-a") == 0
+        assert first.choose_ws("c-b") == 1
+        body = {"client_id": "c-b", "prompt": {"1": {"inputs": {}}}}
+        assert first.choose("POST", "/prompt", {}, body) == 1
+        first.remember("POST", "/prompt", {}, body, 200, b'{"prompt_id":"p1"}')
+        history = json.dumps({"p1": {"outputs": {"9": {"images": [
+            {"filename": "out-b.png", "subfolder": "", "type": "output"}]}}}}).encode()
+        query = {"client_id": ["c-b"]}
+        first.remember("GET", "/history/p1", query, None, 200, history)
+        route_path = os.path.join(state_dir, "router-routes.json")
+        assert os.path.isfile(route_path)
+        assert os.stat(route_path).st_mode & 0o777 == 0o600
+
+        restored = d.Router(upstreams, state_dir)
+        assert restored.clients == {"c-a": 0, "c-b": 1}
+        assert restored.prompts["p1"] == 1
+        assert restored.choose("GET", "/history/p1", query) == 1
+        view_query = {"filename": ["out-b.png"], "subfolder": [""], "type": ["output"]}
+        assert restored.choose("GET", "/view", view_query) == 1
+        assert restored.choose("POST", "/prompt", {}, body) == 1
+
+        changed = d.Router([("a", 8000), ("b", 9001)], state_dir)
+        assert changed.clients == {} and changed.prompts == {} and changed.files == {}
+
+        with open(route_path, "w", encoding="utf-8") as fh:
+            fh.write("[]")
+        invalid = d.Router(upstreams, state_dir)
+        assert invalid.clients == {} and invalid.prompts == {} and invalid.files == {}
+
+
+class TruncatedViewUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", "100")
+        self.end_headers()
+        self.wfile.write(b"only-eleven")
+        self.wfile.flush()
+        self.close_connection = True
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        body = b'{"prompt_id":"p-ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -268,6 +395,43 @@ def test_http_and_websocket_roundtrip():
         proxy.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_truncated_view_closes_promptly_and_proxy_survives():
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), TruncatedViewUpstream)
+    upstream.daemon_threads = True
+    upstream_port = upstream.server_address[1]
+    ut = threading.Thread(target=upstream.serve_forever, daemon=True)
+    ut.start()
+    proxy = d.DesignHTTPServer(
+        ("127.0.0.1", 0), d.Router([("127.0.0.1", upstream_port)]), "/tmp/userdata")
+    proxy_port = proxy.server_address[1]
+    pt = threading.Thread(target=proxy.serve_forever, daemon=True)
+    pt.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2)
+        conn.request("GET", "/view?filename=out.png&type=output")
+        response = conn.getresponse()
+        assert response.status == 200
+        try:
+            response.read()
+        except http.client.IncompleteRead:
+            pass
+        else:
+            raise AssertionError("截断的 /view 必须让客户端立即发现不完整，不能继续等待 Content-Length")
+        finally:
+            conn.close()
+
+        status, _, raw = request(proxy_port, "POST", "/prompt", b'{"client_id":"c1"}',
+                                 {"Content-Type": "application/json"})
+        assert status == 200 and json.loads(raw)["prompt_id"] == "p-ok"
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+        pt.join(timeout=3)
+        ut.join(timeout=3)
 
 
 def make_h3_official():

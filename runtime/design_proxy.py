@@ -17,6 +17,7 @@ import http.client
 import json
 import os
 import platform
+import queue
 import re
 import signal
 import socket
@@ -870,6 +871,137 @@ def rewrite_system_stats(body: bytes, userdata: str, port: int) -> bytes:
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
+STATS_TTL_SECONDS = 5.0
+STATS_FETCH_TIMEOUT = 8.0
+
+
+class SystemStatsCache:
+    """最后成功的 stats 立即可用；过期后后台刷新，冷启动并行取最快实例。"""
+
+    def __init__(self, upstreams: list[tuple[str, int]], userdata: str, port: int = 18188,
+                 state_dir: str | None = None):
+        self.upstreams = upstreams
+        self.userdata = userdata
+        self.port = port
+        self.cache_path = (os.path.join(state_dir, "system-stats-cache.json")
+                           if state_dir else None)
+        self.lock = threading.Lock()
+        self.cold_lock = threading.Lock()
+        self.body: bytes | None = None
+        self.upstream: str | None = None
+        self.fetched_at = 0.0
+        self.last_attempt = 0.0
+        self.refreshing = False
+        self._load()
+
+    def _load(self) -> None:
+        if not self.cache_path or not os.path.isfile(self.cache_path):
+            return
+        try:
+            saved = read_json(self.cache_path)
+            body = saved["body"].encode("utf-8")
+            upstream = str(saved["upstream"])
+            if not body:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        self.body = body
+        self.upstream = upstream
+        self.fetched_at = time.monotonic() - STATS_TTL_SECONDS - 1
+        self.last_attempt = self.fetched_at
+
+    def snapshot(self):
+        with self.lock:
+            if self.body is None:
+                return None
+            now = time.monotonic()
+            fresh = now - self.fetched_at < STATS_TTL_SECONDS
+            refresh = False
+            if (not fresh and not self.refreshing
+                    and now - self.last_attempt >= STATS_TTL_SECONDS):
+                self.refreshing = True
+                self.last_attempt = now
+                refresh = True
+            return self.body, self.upstream, "fresh" if fresh else "stale", refresh
+
+    def store(self, body: bytes, upstream: str) -> None:
+        with self.lock:
+            self.body = body
+            self.upstream = upstream
+            self.fetched_at = time.monotonic()
+            self.refreshing = False
+        if self.cache_path:
+            try:
+                atomic_json(self.cache_path, {
+                    "version": 1, "savedAt": time.time(), "upstream": upstream,
+                    "body": body.decode("utf-8"),
+                })
+            except (OSError, ValueError):
+                pass
+
+    def refresh_failed(self) -> None:
+        with self.lock:
+            self.refreshing = False
+
+    def _fetch_one(self, idx: int) -> tuple[bytes, str]:
+        host, port = self.upstreams[idx]
+        conn = http.client.HTTPConnection(host, port, timeout=STATS_FETCH_TIMEOUT)
+        try:
+            conn.request("GET", "/system_stats", headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status != 200:
+                raise ValueError(f"upstream status {resp.status}")
+            body = rewrite_system_stats(data, self.userdata, self.port)
+            return body, f"{host}:{port}"
+        finally:
+            conn.close()
+
+    def fetch(self):
+        results: queue.Queue = queue.Queue()
+
+        def worker(idx: int) -> None:
+            try:
+                results.put((True, self._fetch_one(idx)))
+            except Exception as exc:
+                results.put((False, str(exc)))
+
+        for idx in range(len(self.upstreams)):
+            threading.Thread(target=worker, args=(idx,), daemon=True).start()
+        deadline = time.monotonic() + STATS_FETCH_TIMEOUT
+        for _ in self.upstreams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                ok, payload = results.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if ok:
+                return payload
+        return None
+
+    def refresh(self) -> None:
+        result = self.fetch()
+        if result is None:
+            self.refresh_failed()
+        else:
+            self.store(*result)
+
+    def ensure(self):
+        snap = self.snapshot()
+        if snap is not None:
+            return snap
+        with self.cold_lock:
+            snap = self.snapshot()
+            if snap is not None:
+                return snap
+            result = self.fetch()
+            if result is not None:
+                self.store(*result)
+            return self.snapshot()
+
+
 def parse_addr(value: str) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
     if not host or not port:
@@ -878,9 +1010,9 @@ def parse_addr(value: str) -> tuple[str, int]:
 
 
 class Router:
-    """client/prompt/file 到固定上游的内存映射；重启后不保证旧任务亲和。"""
+    """client/prompt/file 到固定上游的映射，可原子恢复到同一组上游。"""
 
-    def __init__(self, upstreams: list[tuple[str, int]]):
+    def __init__(self, upstreams: list[tuple[str, int]], state_dir: str | None = None):
         if not upstreams:
             raise DesignError("至少需要一个上游")
         self.upstreams = upstreams
@@ -891,6 +1023,75 @@ class Router:
         self.names: dict[str, int] = {}
         self.rr = 0
         self.last: int | None = None
+        self.state_path = os.path.join(state_dir, "router-routes.json") if state_dir else ""
+        self._load()
+
+    def _upstream_names(self) -> list[str]:
+        return [f"{host}:{port}" for host, port in self.upstreams]
+
+    def _valid_index(self, value) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < len(self.upstreams)
+
+    def _load(self) -> None:
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            data = read_json(self.state_path)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        if data.get("version") != 1 or data.get("upstreams") != self._upstream_names():
+            return
+
+        def mapping(name: str) -> dict[str, int]:
+            raw = data.get(name)
+            if not isinstance(raw, dict):
+                return {}
+            return {key: value for key, value in raw.items()
+                    if isinstance(key, str) and self._valid_index(value)}
+
+        clients = mapping("clients")
+        prompts = mapping("prompts")
+        names = mapping("names")
+        files = {}
+        raw_files = data.get("files")
+        if isinstance(raw_files, list):
+            for item in raw_files:
+                if (isinstance(item, list) and len(item) == 4
+                        and all(isinstance(part, str) for part in item[:3])
+                        and self._valid_index(item[3])):
+                    files[(item[0], item[1], item[2])] = item[3]
+        rr = data.get("rr")
+        last = data.get("last")
+        self.clients = clients
+        self.prompts = prompts
+        self.names = names
+        self.files = files
+        if isinstance(rr, int) and not isinstance(rr, bool) and rr >= 0:
+            self.rr = rr
+        if self._valid_index(last):
+            self.last = last
+
+    def _save_locked(self) -> None:
+        if not self.state_path:
+            return
+        value = {
+            "version": 1,
+            "savedAt": int(time.time() * 1000),
+            "upstreams": self._upstream_names(),
+            "clients": self.clients,
+            "prompts": self.prompts,
+            "files": [[kind, subfolder, name, idx]
+                      for (kind, subfolder, name), idx in self.files.items()],
+            "names": self.names,
+            "rr": self.rr,
+            "last": self.last,
+        }
+        try:
+            atomic_json(self.state_path, value)
+        except (OSError, ValueError):
+            pass
 
     def _next(self) -> int:
         index = self.rr % len(self.upstreams)
@@ -938,6 +1139,7 @@ class Router:
             if client and client in self.clients:
                 return self.clients[client]
             if method == "POST" and path == "/prompt":
+                before = (self.rr, self.last, self.clients.get(client))
                 candidates = set()
                 if isinstance(request_json, dict):
                     raw = json.dumps(request_json.get("prompt") or {}, ensure_ascii=False)
@@ -951,6 +1153,8 @@ class Router:
                 if client:
                     self.clients[client] = idx
                 self.last = idx
+                if before != (self.rr, self.last, self.clients.get(client)):
+                    self._save_locked()
                 return idx
             if len(self.clients) == 1:
                 return next(iter(self.clients.values()))
@@ -963,6 +1167,7 @@ class Router:
             idx = self._next()
             if client:
                 self.clients[client] = idx
+            self._save_locked()
             return idx
 
     def remember(self, method: str, path: str, query: dict, request_json, status: int, body: bytes) -> None:
@@ -973,57 +1178,82 @@ class Router:
         except (ValueError, UnicodeDecodeError):
             return
         with self.lock:
+            changed = False
             client = self._client(query, request_json)
             if method == "POST" and path == "/prompt" and isinstance(data, dict):
                 prompt_id = data.get("prompt_id")
                 if isinstance(prompt_id, str):
                     idx = self.clients.get(client, self.last)
-                    if idx is not None:
+                    if idx is not None and self.prompts.get(prompt_id) != idx:
                         self.prompts[prompt_id] = idx
+                        changed = True
             elif method == "POST" and path.startswith("/upload/") and isinstance(data, dict):
                 name = data.get("name")
                 if isinstance(name, str):
                     idx = self.clients.get(client, self.last if self.last is not None else 0)
-                    self._remember_file(data.get("type") or "", data.get("subfolder") or "", name, idx)
+                    changed = self._remember_file(
+                        data.get("type") or "", data.get("subfolder") or "", name, idx)
             elif method == "GET" and path.startswith("/history") and isinstance(data, dict):
                 idx = self.choose(method, path, query)
                 prompt_id = self._prompt_id(path, query)
-                if prompt_id:
+                if prompt_id and self.prompts.get(prompt_id) != idx:
                     self.prompts[prompt_id] = idx
+                    changed = True
                 for history_id, entry in data.items():
                     if isinstance(history_id, str) and isinstance(entry, dict):
-                        self.prompts[history_id] = idx
-                        self._learn_files(entry.get("outputs"), idx)
+                        if self.prompts.get(history_id) != idx:
+                            self.prompts[history_id] = idx
+                            changed = True
+                        if self._learn_files(entry.get("outputs"), idx):
+                            changed = True
+            if changed:
+                self._save_locked()
 
-    def _remember_file(self, kind, subfolder, name, idx: int) -> None:
+    def _remember_file(self, kind, subfolder, name, idx: int) -> bool:
         if not isinstance(kind, str) or not isinstance(subfolder, str) or not isinstance(name, str):
-            return
-        self.files[(kind, subfolder, name)] = idx
-        self.names[name] = idx
+            return False
+        changed = False
+        key = (kind, subfolder, name)
+        if self.files.get(key) != idx:
+            self.files[key] = idx
+            changed = True
+        if self.names.get(name) != idx:
+            self.names[name] = idx
+            changed = True
         if "/" in name:
-            self.names[name.rsplit("/", 1)[-1]] = idx
+            short = name.rsplit("/", 1)[-1]
+            if self.names.get(short) != idx:
+                self.names[short] = idx
+                changed = True
+        return changed
 
-    def _learn_files(self, value, idx: int) -> None:
+    def _learn_files(self, value, idx: int) -> bool:
+        changed = False
         if isinstance(value, dict):
             name = value.get("filename")
             if isinstance(name, str):
-                self._remember_file(value.get("type") or "output",
-                                    value.get("subfolder") or "", name, idx)
+                changed = self._remember_file(
+                    value.get("type") or "output", value.get("subfolder") or "", name, idx)
             for child in value.values():
-                self._learn_files(child, idx)
+                if self._learn_files(child, idx):
+                    changed = True
         elif isinstance(value, list):
             for child in value:
-                self._learn_files(child, idx)
+                if self._learn_files(child, idx):
+                    changed = True
+        return changed
 
 
 class DesignHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, router: Router, userdata: str):
+    def __init__(self, address, router: Router, userdata: str, state_dir: str | None = None):
         self.router = router
         self.userdata = userdata
         super().__init__(address, Handler)
+        self.stats_cache = SystemStatsCache(
+            router.upstreams, userdata, self.server_address[1], state_dir)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1084,6 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             chunked = True
         self.end_headers()
+        self._response_started = True
         if self.command == "HEAD" or resp.status in (204, 304):
             return
         if data is not None:
@@ -1097,8 +1328,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(f"{len(block):X}\r\n".encode("ascii") + block + b"\r\n")
             else:
                 self.wfile.write(block)
+        if not chunked and resp.length:
+            raise http.client.IncompleteRead(b"", resp.length)
         if chunked:
             self.wfile.write(b"0\r\n\r\n")
+
+    def _handle_system_stats(self, path: str) -> None:
+        cache = self.server.stats_cache
+        snap = cache.ensure()
+        if snap is None:
+            ev("upstream.error", {"path": path, "err": "all system_stats upstreams failed"}, "error")
+            self.send_error(502, "system_stats upstream unavailable")
+            return
+        body, upstream, state, refresh = snap
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+        ev("http.request", {"method": "GET", "path": path, "status": 200,
+                            "upstream": upstream, "statsCache": state})
+        if refresh:
+            threading.Thread(target=cache.refresh, daemon=True).start()
 
     def _handle(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -1116,10 +1369,12 @@ class Handler(BaseHTTPRequestHandler):
                 request_json = json.loads(body)
             except ValueError:
                 request_json = None
+        if self.command == "GET" and route_path == "/system_stats":
+            self._handle_system_stats(path)
+            return
         idx = self.server.router.choose(self.command, route_path, query, request_json)
         buffer_response = (
-            (self.command == "GET" and route_path == "/system_stats")
-            or (self.command == "POST" and route_path in ("/prompt", "/upload/image"))
+            (self.command == "POST" and route_path in ("/prompt", "/upload/image"))
             or (self.command == "GET" and route_path.startswith("/history"))
         )
         conn = None
@@ -1128,11 +1383,6 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(self.command, self.path, body=body or None, headers=self._headers())
             resp = conn.getresponse()
             data = resp.read() if buffer_response else None
-            if data is not None and resp.status == 200 and self.command == "GET" and route_path == "/system_stats":
-                try:
-                    data = rewrite_system_stats(data, self.server.userdata, self.server.server_address[1])
-                except (ValueError, OSError) as exc:
-                    ev("system_stats.rewrite_failed", {"err": str(exc)}, "warn")
             if data is not None:
                 self.server.router.remember(self.command, route_path, query, request_json, resp.status, data)
             self._send_response(resp, data)
@@ -1150,7 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
             ev("http.request", event, "warn" if resp.status >= 400 else "info")
         except (OSError, http.client.HTTPException) as exc:
             ev("upstream.error", {"path": path, "err": str(exc)}, "error")
-            if not self.wfile.closed:
+            if not getattr(self, "_response_started", False) and not self.wfile.closed:
                 try:
                     self.send_error(502)
                 except OSError:
@@ -1163,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _handle
 
     def handle_one_request(self):
+        self._response_started = False
         try:
             self.raw_requestline = self.rfile.readline(65537)
             if not self.raw_requestline:
@@ -1278,8 +1529,8 @@ def main() -> int:
     LOG_PATH = os.path.join(args.data_dir, "design-proxy.jsonl")
     ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
     upstreams = [parse_addr(value) for value in (args.upstream or DEFAULT_UPSTREAMS)]
-    router = Router(upstreams)
-    server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"])
+    router = Router(upstreams, args.data_dir)
+    server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)
     write_backend_state(info, os.getpid(), args.port)
     ev("start", {"pid": os.getpid(), "port": args.port,
                  "upstreams": [f"{h}:{p}" for h, p in upstreams],

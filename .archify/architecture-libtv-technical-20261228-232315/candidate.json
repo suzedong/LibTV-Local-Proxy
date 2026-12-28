@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "LibTV 局域网 H3 接入 · 技术实现架构",
+    "locale": "zh-CN",
+    "output": ".archify/architecture-libtv-technical-20261228-232315/libtv-technical-architecture.html",
+    "quality_profile": "showcase",
+    "feedback_links": false,
+    "repository": {
+      "url": "https://github.com/suzedong/LibTV-Local-Proxy.git",
+      "provider": "github",
+      "revision": "dd75d900d23a6bf49a42acc0361693c1dba2d092",
+      "link_mode": "web"
+    }
+  },
+  "layout": { "mode": "grid", "cols": 4, "gapX": 96, "gapY": 72, "cellW": 216, "cellH": 104 },
+  "components": [
+    {
+      "id": "user",
+      "row": 0,
+      "col": 0,
+      "type": "external",
+      "label": "画布用户",
+      "sublabel": "t2v / i2v / r2v / flf2v",
+      "size": [216, 88],
+      "sources": [{ "path": "runtime/shim.py", "line": 1, "end_line": 10 }]
+    },
+    {
+      "id": "agent",
+      "row": 0,
+      "col": 1,
+      "type": "external",
+      "label": "Canda Agent · comfy-mcp",
+      "sublabel": "35 个工具 / comfy local",
+      "size": [216, 88],
+      "sources": [{ "path": "runtime/proxy.py", "line": 1, "end_line": 20 }]
+    },
+    {
+      "id": "design_app",
+      "row": 0,
+      "col": 2,
+      "type": "external",
+      "label": "MiniMax Design",
+      "sublabel": "独立插件 / 本地 ComfyUI 后端",
+      "size": [216, 88],
+      "sources": [{ "path": "runtime/design_proxy.py", "line": 1, "end_line": 9 }]
+    },
+    {
+      "id": "operator",
+      "row": 0,
+      "col": 3,
+      "type": "external",
+      "label": "终端运维",
+      "sublabel": "doctor · generate · smoke · tui",
+      "size": [216, 88],
+      "sources": [{ "path": "ctl.py", "line": 1, "end_line": 20 }]
+    },
+    {
+      "id": "libtv",
+      "row": 1,
+      "col": 0,
+      "type": "backend",
+      "label": "LibTV 主进程",
+      "sublabel": "patched app.asar · 11 处门禁",
+      "tag": "签名校验 / 任务台账 / 资产交付",
+      "size": [216, 88],
+      "sources": [{ "path": "patch/patch_asar.py", "line": 12, "end_line": 84 }]
+    },
+    {
+      "id": "patcher",
+      "row": 2,
+      "col": 0,
+      "type": "security",
+      "label": "补丁与构建",
+      "sublabel": "patch_asar.py + build.sh",
+      "tag": "extract → patch → repack",
+      "size": [216, 88],
+      "sources": [{ "path": "patch/patch_asar.py", "line": 1, "end_line": 84 }]
+    },
+    {
+      "id": "shim",
+      "row": 1,
+      "col": 1,
+      "type": "security",
+      "label": "H3 shim",
+      "sublabel": "受管 python.exe · 127.0.0.1 随机端口",
+      "tag": "attestation / 归一化 / 产物回写 / 亲和",
+      "size": [216, 88],
+      "sources": [
+        { "path": "runtime/shim.py", "line": 1, "end_line": 10 },
+        { "path": "runtime/shim.py", "line": 581, "end_line": 613 },
+        { "path": "runtime/shim.py", "line": 1090, "end_line": 1129 }
+      ]
+    },
+    {
+      "id": "h3_state",
+      "row": 1,
+      "col": 2,
+      "type": "database",
+      "label": "LibTV local-h3 受管目录",
+      "sublabel": "tasks / routes / outputs / generation-inputs",
+      "tag": "h3-shim.log · h3-proxy.log · main*.log",
+      "size": [216, 88],
+      "sources": [
+        { "path": "ctl.py", "line": 69, "end_line": 90 },
+        { "path": "runtime/shim.py", "line": 1108, "end_line": 1114 }
+      ]
+    },
+    {
+      "id": "resources",
+      "row": 1,
+      "col": 3,
+      "type": "database",
+      "label": "项目 resources",
+      "sublabel": "画布资产 / 成片副本",
+      "tag": "同 sha 回流",
+      "size": [216, 88],
+      "sources": [{ "path": "ctl.py", "line": 12, "end_line": 15 }]
+    },
+    {
+      "id": "comfy_cli",
+      "row": 2,
+      "col": 1,
+      "type": "backend",
+      "label": "comfy-cli local 目标",
+      "sublabel": "config.ini background + models 回落",
+      "tag": "run/jobs 与 models 走不同路径",
+      "size": [216, 88],
+      "sources": [{ "path": "runtime/proxy.py", "line": 1, "end_line": 20 }]
+    },
+    {
+      "id": "proxy",
+      "row": 2,
+      "col": 2,
+      "type": "backend",
+      "label": "proxy.py --multi",
+      "sublabel": "8188→8000 · 8189→8001 · 8190→8002",
+      "tag": "纯 TCP · HTTP + WebSocket",
+      "size": [216, 88],
+      "sources": [
+        { "path": "runtime/proxy.py", "line": 1, "end_line": 20 },
+        { "path": "runtime/proxy.py", "line": 118, "end_line": 148 }
+      ]
+    },
+    {
+      "id": "launchd",
+      "row": 2,
+      "col": 3,
+      "type": "backend",
+      "label": "LaunchAgent",
+      "sublabel": "com.libtv.h3-proxy",
+      "tag": "RunAtLoad + KeepAlive · 运行受管副本",
+      "size": [216, 88],
+      "sources": [{ "path": "ctl.py", "line": 2359, "end_line": 2384 }]
+    },
+    {
+      "id": "design_proxy",
+      "row": 3,
+      "col": 0,
+      "type": "backend",
+      "label": "design_proxy.py",
+      "sublabel": "127.0.0.1:18188",
+      "tag": "后端状态预置 + HTTP/WS 透传 + 实例亲和",
+      "size": [216, 88],
+      "sources": [
+        { "path": "runtime/design_proxy.py", "line": 1, "end_line": 9 },
+        { "path": "runtime/design_proxy.py", "line": 1271, "end_line": 1286 }
+      ]
+    },
+    {
+      "id": "hub_state",
+      "row": 3,
+      "col": 1,
+      "type": "database",
+      "label": "~/.hub/plugin-data/comfyui",
+      "sublabel": "current.json / .ready / backend-state.json",
+      "tag": "design-proxy.jsonl",
+      "size": [216, 88],
+      "sources": [{ "path": "runtime/design_proxy.py", "line": 1276, "end_line": 1285 }]
+    },
+    {
+      "id": "ctl",
+      "row": 3,
+      "col": 2,
+      "type": "backend",
+      "label": "ctl.py 统一入口 + TUI",
+      "sublabel": "doctor / status / tail / explain / smoke",
+      "tag": "同一取数内核 · 事件流 × 台账 × 失效表",
+      "size": [216, 88],
+      "sources": [
+        { "path": "ctl.py", "line": 1, "end_line": 20 },
+        { "path": "ctl.py", "line": 1482, "end_line": 1496 },
+        { "path": "ctl.py", "line": 2359, "end_line": 2384 }
+      ]
+    },
+    {
+      "id": "remote",
+      "row": 3,
+      "col": 3,
+      "type": "cloud",
+      "label": "LAN ComfyUI ×3 · RTX 4090",
+      "sublabel": "10.203.3.52:8000 / 8001 / 8002",
+      "tag": "共享模型池 · 标准 ComfyUI 0.49.3 · 不验签",
+      "size": [216, 88],
+      "sources": [{ "path": "ctl.py", "line": 85, "end_line": 90 }]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "通路 1 · macOS 本机 H3 托管",
+      "wraps": ["libtv", "shim", "h3_state"]
+    },
+    {
+      "kind": "region",
+      "label": "通路 2 · comfy-mcp 把远端当本机",
+      "wraps": ["comfy_cli", "proxy", "launchd"]
+    },
+    {
+      "kind": "region",
+      "label": "Design · 独立产品线",
+      "wraps": ["design_proxy", "hub_state"]
+    },
+    {
+      "kind": "region",
+      "label": "统一运维与可观测",
+      "wraps": ["ctl"]
+    },
+    {
+      "kind": "security-group",
+      "label": "局域网 · 只允许只读探测，禁止 launch/stop",
+      "wraps": ["remote"]
+    }
+  ],
+  "connections": [
+    { "id": "user-libtv", "from": "user", "to": "libtv", "label": "本机 H3 生成", "variant": "emphasis" },
+    { "id": "patcher-libtv", "from": "patcher", "to": "libtv", "label": "构建 / 部署", "variant": "dashed" },
+    { "id": "libtv-shim-spawn", "from": "libtv", "to": "shim", "label": "spawn · 56B", "variant": "emphasis" },
+    { "id": "libtv-shim-http", "from": "libtv", "to": "shim", "label": "签名 HTTP/WS" },
+    { "id": "shim-libtv-attest", "from": "shim", "to": "libtv", "label": "fd3 attestation", "variant": "security" },
+    { "id": "shim-remote", "from": "shim", "to": "remote", "label": "剥签名头 · 亲和选路", "variant": "emphasis" },
+    { "id": "shim-state", "from": "shim", "to": "h3_state", "label": "落盘 · routes", "variant": "dashed" },
+    { "id": "state-resources", "from": "h3_state", "to": "resources", "label": "LibTV 回流 · 同 sha", "variant": "dashed" },
+    { "id": "agent-cli", "from": "agent", "to": "comfy_cli", "label": "MCP 工具调用" },
+    { "id": "cli-proxy", "from": "comfy_cli", "to": "proxy", "label": "models :8188", "variant": "emphasis" },
+    { "id": "cli-remote", "from": "comfy_cli", "to": "remote", "label": "run/jobs :8000", "variant": "dashed" },
+    { "id": "proxy-remote", "from": "proxy", "to": "remote", "label": "TCP 1:1", "variant": "emphasis" },
+    { "id": "launchd-proxy", "from": "launchd", "to": "proxy", "label": "KeepAlive", "variant": "dashed" },
+    { "id": "design-app-proxy", "from": "design_app", "to": "design_proxy", "label": "连接 :18188", "variant": "emphasis" },
+    { "id": "design-proxy-remote", "from": "design_proxy", "to": "remote", "label": "HTTP/WS · 亲和" },
+    { "id": "design-state", "from": "design_proxy", "to": "hub_state", "label": "状态 / 日志", "variant": "dashed" },
+    { "id": "operator-ctl", "from": "operator", "to": "ctl", "label": "CLI / TUI" },
+    { "id": "ctl-launchd", "from": "ctl", "to": "launchd", "label": "service / kickstart", "variant": "dashed" },
+    { "id": "ctl-remote", "from": "ctl", "to": "remote", "label": "只读 stats", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "H3 承重墙",
+      "items": [
+        "bootstrap = 56B；attestation 走 fd3 后必须 close(3)",
+        "challenge body 为空、凭证在响应头；6 个 X-LibTV-H3-* 头转发前剥离",
+        "history 产物项恰好 filename/subfolder/type；先落盘再返回 completed",
+        "outputs 0600、nlink=1、命名空间内恰好 1 个文件，文件名不可改写"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "多实例与素材",
+      "items": [
+        "prompt_id / client_id / 产物坐标必须回到原实例，shim-routes.json 持久化亲和",
+        "/upload/image fan-out；撞名静默改名即判定该实例缺图并剔除",
+        "sticky 签名取 class_type 集合 + 模型名；soft 仅在 queued≤1 时压过 vram_free 排序",
+        "shim 与 design_proxy 都做实例亲和；两者都不修改 graph / workflow"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "生命周期与运维红线",
+      "items": [
+        "shim 只能由 LibTV 主进程 spawn，端口随机；禁止手工启动",
+        "有 running attempt 时禁止 pkill shim、build --deploy 与回滚",
+        "禁止从 /Applications 原版启动；副本必须通过 patch 锚点检查",
+        "LaunchAgent 运行 local-h3/proxy 受管副本，规避 ~/Documents 的 TCC 限制"
+      ]
+    }
+  ]
+}

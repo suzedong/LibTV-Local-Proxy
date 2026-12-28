@@ -7,3 +7,16 @@ reference/app.asar.unpacked.orig
 
 __pycache__/
 *.pyc
+
+# archify 技能工作目录：渲染产物与交付回执不进仓库，
+# 只留可再生它们所需的源规格（candidate.json / candidate.archify.md）
+.archify/**/*.html
+.archify/**/*.delivery.json
+.archify/**/*.finalize.json
+.archify/**/*.finalize-summary.json
+.archify/**/*.browser-check.json
+
+# HTML 交付物的 zip 分享包（由上面的 html 导出，纯缓存）
+.trae-html-share-packages/
+
+.DS_Store
