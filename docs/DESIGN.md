@@ -711,7 +711,6 @@ python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-kn
 判定与触发现在是一条链：`ctl generate` 点画布、追台账到终态，`ctl smoke --attempt N` 判契约。
 `ctl snapshot` / `ctl tui`（§11.11 4）与常驻服务 `ctl install-service` / `uninstall-service`（§11.11 3）已落地：
 通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
-通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
 服务跑 `local-h3/proxy/` 里的副本 —— 仓库在 `~/Documents` 下，launchd 起的进程读不到（§7）。
 
 ### 8.7 MiniMax Design L1（独立产品线，不属于 LibTV 两条通路）
@@ -727,7 +726,10 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
 python3 ctl.py design-status [--json]
 python3 ctl.py design-h3-i2v status [--json]
+python3 ctl.py design-h3-i2v status-all [--json]
 python3 ctl.py design-h3-i2v enable [--dry-run|--json]
+python3 ctl.py design-h3-i2v enable-all [--dry-run|--json]
+python3 ctl.py design-h3-i2v disable-all [--dry-run|--json]
 python3 ctl.py design-h3-i2v preflight-enable [--dry-run|--json]
 python3 ctl.py design-h3-i2v preflight-disable [--dry-run|--json]
 python3 ctl.py design-h3-i2v disable [--dry-run|--json]
@@ -744,22 +746,35 @@ bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号�
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
 亲和映射只在内存，且不聚合 `/queue`、不复制上传；当前承诺边界是单 Design 编辑器/单 client。
 
-H3 官方 I2V 的 L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的
-turbo 图。`enable` 以官方图为底，只把 UNET/CLIP 两个 loader 改为远端实有的
-`minimax_h3_fl2va_pruned_int8_convrot` / `qwen3vl_32b_minimax_h3_nvfp4_awq`，保留根 subgraph
-的 5 个 widgets、采样与连线；派生工作流写入 `userdata/user/default/workflows/design-h3-i2v-remote.json`。
-`graph_sha256` 记派生图哈希，`source_sha256` 仍记注册能力要求的官方源哈希
-`bd893e8e…`，二者不能混用。`disable` 只删除本实现拥有的 template 映射并保留工作流文件；
-已有同路径异内容文件、未知官方图哈希或映射到其他 local id 时拒绝覆盖。
-`enable` 只代表 **installed**；网关执行预检另查官方四个 BF16/VAE 依赖。
-经用户单独授权后，`preflight-enable` 可在 `<data-dir>/h3-preflight-models/` 创建四个带
+H3 的 L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的
+turbo 图。`H3_VARIANT_ROWS` 是 15 个官方 template 的唯一版本表：满血、轻量、两种 IR 2K 和
+fal LoRA，各含 T2V/I2V/R2V；每行固定官方 canonical graph SHA、注册源 SHA、本地文件名和根
+widget 数。`enable-all` 先完整预检全部派生和冲突再落盘，任一未知图或冲突都不写入。
+`enable` 仍操作原 I2V，并保留其既有 `design-h3-i2v-remote.json` 文件名。
+
+派生只替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va 与 BF16 CLIP 改为远端实有的
+int8/NVFP4 名称，已经是 int8/NVFP4 的图保持不变；保留采样、连线和根 widgets（普通图 5 个，
+IR 2K 图 4 个）。`graph_sha256` 记派生图哈希，installs 的 `source_sha256` 仍记注册能力要求的
+官方 raw template SHA，二者不能混用。`disable-all` 只删除本实现拥有的 template 映射并保留
+工作流文件；已有同路径异内容文件、未知官方图哈希或映射到其他 local id 时拒绝覆盖。
+
+`enable` 只代表 **installed**；网关另查各 template 的 `modelDependencies`。
+`preflight-enable` 在 `<data-dir>/h3-preflight-models/` 为 8 个基础模型创建带
 `libtv_h3_preflight` metadata 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
 `model-paths.json` 的 `directories`；原配置备份为 `model-paths.json.libtv-h3-preflight-backup`。
-它不是真实权重，只通过桌面存在/完整性检查；若误执行官方 BF16 图会加载失败。
-`preflight-disable` 先从 `directories` 移除自有根目录，只删除带 marker 的四个文件，同名真实文件
-保留；不会改动 `activeDirectory`。2026-12-28 实测网关在数秒扫描后返回
-`installed=true / selectable=true / readiness=ready`。后续两次真实 `/run` 均未到达
-ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据见 `RESEARCH.md` §6.5。
+它不是真实权重，只通过桌面存在/完整性检查；实际执行仍由远端提供模型。LoRA 不在占位清单中，
+不能用假文件伪装 ready。`preflight-disable` 先移除自有根目录，只删除带 marker 的文件，同名真实
+文件保留；不会改动 `activeDirectory`。
+
+2026-12-28 批量安装后实测：15 项均 `mapped=true / graphMatches=true / installed=true`；
+12 个非 LoRA 项 `selectable=true / readiness=ready`，3 个 fal LoRA 项仍因缺少
+`h3-realism-people-t2v-i2v-r2v.safetensors` 为 `selectable=false / readiness=missing`。
+网关缺失结果有数秒缓存，新占位写入后需重新读取 catalog。画布卡片的两次 `/run` 均未到达
+ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 调用
+`/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 直达成功：一次 `POST /prompt`
+到 `10.203.3.52:8001`，远端 `success`，`/view` 下载后在 v3 画布物化 MP4 并创建视频节点。
+这验证了 direct run 全链，不代表画布箭头的 ack 断链已修复，也未验证 I2V/R2V/LoRA。
+请求号与现场证据见 `RESEARCH.md` §6.5。
 
 ---
 
@@ -773,7 +788,7 @@ ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据
 | 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed` | 无 full 档位、无 Turbo 关闭、无多 attempt 并行 |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| Design L1/L2 只读 | `test_design_proxy.py` ✅ 9 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；H3 派生图 5 槽位/loader 替换/双哈希/幂等/拒绝覆盖/只删自有映射；预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常，gateway 返回 `installed/selectable=true`、`readiness=ready` | 占位权重只用于预检，未证明可采样；两次 `/run` 均未到 `/prompt`，编译提交、排队/进度/新产物 `/view` 与画布任务回流未端到端验收；未覆盖多 client `/queue` 聚合与混合素材 |
+| Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；15 变体版本表、fl2va/ref2va 与 int8/NVFP4 loader 替换、双哈希/幂等/拒绝覆盖/只删自有映射；8 项预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常，12 个非 LoRA H3 模板经 gateway 返回 `installed/selectable=true`、`readiness=ready`，3 个 LoRA 模板如实 missing | 占位权重只用于预检，实际采样已由一次 T2V internal direct run 证明；3 个 LoRA 模板缺真实远端 LoRA；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证 |
 
 **仍要补的测试**：
 1. `test_multi_upstream_routing.py`：prompt→(instance) 绑定后，history/view/ws 必须回到同一实例（依赖 §11.1 实现）。

@@ -56,6 +56,74 @@ H3_OFFICIAL_DEPENDENCIES = (
     ("vae", "minimax_h3_video_vae_fp16.safetensors"),
     ("vae", "minimax_h3_audio_vae_fp32.safetensors"),
 )
+
+
+def h3_template_id(name: str) -> str:
+    digest = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
+    return "template:" + digest
+
+
+# template name, local filename, canonical graph sha, registered source sha, root widgets
+H3_VARIANT_ROWS = (
+    ("minimax_h3_int8_t2v_official_ir_2k", "design-h3-light-ir2k-t2v-remote.json",
+     "6bf532d58f910a7561f4f414d09f25d6567ef25a7e58761654381c29d56fa374",
+     "58c79c5b7e16d0659826fba5035c546f5959e66073f2431118006131a00862c9", 4),
+    ("minimax_h3_int8_i2v_official_ir_2k", "design-h3-light-ir2k-i2v-remote.json",
+     "4c9a0e527dd600244aed14433b6df132dc3c610e1f2a0b4f8f2d1cb9875c3f4b",
+     "edae5039c57732febfc59dba64b7ce6c26fa241a13b5671ad98d439559ef3e9b", 4),
+    ("minimax_h3_int8_r2v_official_ir_2k", "design-h3-light-ir2k-r2v-remote.json",
+     "69ebfb5dafd6715f028d14b19644ce219f7dedb0a714f734dadf8f9da996188c",
+     "0be6f9c0c01fc56d6a745dfb920131be6c71e51875a9b22c82c0fba31b1097ee", 4),
+    ("minimax_h3_int8_t2v", "design-h3-light-t2v-remote.json",
+     "9553b5b803ffc8bdc4ee325cd2ce263a6f40029864a3cd95c8848ca8b1ee4c2d",
+     "7b52a1e8189e6bd97e563c6db5afd19a9116b2b491b9c64c7bc5a87e6b58171f", 5),
+    ("minimax_h3_int8_i2v", "design-h3-light-i2v-remote.json",
+     "a964570f1cfd2e22f1440ec47c1f620a4c422287a3f39cea692fefc97de898ef",
+     "4c31b7dc4e7ded9389e7bfd5f2ae4ac9d236f3fe2514cbb5c31d4b826deaa04f", 5),
+    ("minimax_h3_int8_r2v", "design-h3-light-r2v-remote.json",
+     "fb96d86ce934eb4718579cf7e607529edb5c7185c5cc442c3caa7351e962d85e",
+     "847db34130fc5e61e13e754e4f8cc00fa11ec25c7d3c2607f01857311daf4354", 5),
+    ("minimax_h3_bf16_t2v_official_ir_2k", "design-h3-full-ir2k-t2v-remote.json",
+     "6472f732296215d1bfa9cfa388144f4c22a76ae97e7bf1a6a5861f389f6fb484",
+     "cb960459187ddc1143a311313d7523e764623a3fa3743c833bc4254c6d88b5fa", 4),
+    ("minimax_h3_bf16_i2v_official_ir_2k", "design-h3-full-ir2k-i2v-remote.json",
+     "27e0a34d944f641f4867ed1bce8219f2aaa66670c1190363ea2c2ca5ae91cc8a",
+     "9b46a0baf8c63fa34556eb0cf5289d92c8cfb9566db004ec82b64cfbea8d0c87", 4),
+    ("minimax_h3_bf16_r2v_official_ir_2k", "design-h3-full-ir2k-r2v-remote.json",
+     "1b27375f5b9796584617b553ffe0e7f77a5bd7842245e04e691f7db8f5b46907",
+     "60cb4c0a4c51c1d8a32992e715ffbc8a6af7682743ae7175bafe60137a9fee30", 4),
+    ("minimax_h3_bf16_t2v", "design-h3-full-t2v-remote.json",
+     "261af022c04ff9794f8f207af34e49e09e5751b6543cf274d9f6a501680d69f7",
+     "5c5af12f00c88dffd48e55ef78d79fc6f5ada36e0b8fd09c9fe515d64ac6296e", 5),
+    ("minimax_h3_bf16_i2v", "design-h3-i2v-remote.json",
+     "e8d248bf092ad907b2b01a5f89e1cdb9081a7596d89b9d43a9e72be49d10e4d6",
+     "bd893e8e1f20d57b4e348cc7ff22fb955dfdf040ae7e718c8f1b53bf33930cd1", 5),
+    ("minimax_h3_bf16_r2v", "design-h3-full-r2v-remote.json",
+     "ee4ba024f7c8e54cff40ec2f298cffa41b86eb41bf7c8b6367df3f323abc044a",
+     "88a096d8fccb7bf13e0a939c03b95bbd8daba5eb9b333268f05a2df4bc0437b0", 5),
+    ("minimax_h3_bf16_t2v_fal_realism_lora", "design-h3-full-fal-lora-t2v-remote.json",
+     "f9618c0a841c161d10731eae3e31e7d7fb2eacb832b9d13ee8838510ba34abe6",
+     "01213c54c9380dee4d3826f4fff37934ae03b8991dca4f0a108f2948f756d53a", 5),
+    ("minimax_h3_bf16_i2v_fal_realism_lora", "design-h3-full-fal-lora-i2v-remote.json",
+     "405819189e50e8ac9b4d75e14afcdd89fd60444ff0e4957766a8312584a2d580",
+     "63cdb0039993b25f117200ce1ee8c15de1390c98b0a81a2ecab70633ec9e2087", 5),
+    ("minimax_h3_bf16_r2v_fal_realism_lora", "design-h3-full-fal-lora-r2v-remote.json",
+     "b4cea4b49db2ba83a3b4cf5594200075a7a0460642a77d8f22bb23cfbbf88979",
+     "51a256c3c825710c7906223f19e25234b05b9eb34e58c72d8f6ed6001687007c", 5),
+)
+H3_VARIANTS = {
+    h3_template_id(row[0]): {
+        "templateName": row[0], "filename": row[1], "officialSha256": row[2],
+        "sourceSha256": row[3], "rootWidgets": row[4],
+    }
+    for row in H3_VARIANT_ROWS
+}
+H3_ALL_DEPENDENCIES = H3_OFFICIAL_DEPENDENCIES + (
+    ("diffusion_models", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+    ("diffusion_models", "minimax_h3_ref2va_bf16.safetensors"),
+    ("diffusion_models", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+    ("text_encoders", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+)
 H3_PREFLIGHT_DIRNAME = "h3-preflight-models"
 H3_PREFLIGHT_MARKER = "libtv-h3-preflight-v1"
 LOG_PATH = os.path.join(DEFAULT_DATA_DIR, "design-proxy.jsonl")
@@ -134,16 +202,17 @@ def featured_item(catalog: dict, workflow_id: str = H3_WORKFLOW_ID) -> dict:
 
 
 def h3_fetch_inputs(gateway: str = DEFAULT_GATEWAY, detail_path: str = "",
-                    zh_path: str = "", en_path: str = "") -> tuple[dict, dict, dict]:
+                    zh_path: str = "", en_path: str = "",
+                    workflow_id: str = H3_WORKFLOW_ID) -> tuple[dict, dict, dict]:
     gateway = gateway.rstrip("/")
-    quoted = urllib.parse.quote(H3_WORKFLOW_ID, safe="")
+    quoted = urllib.parse.quote(workflow_id, safe="")
     detail = (json_document(detail_path) if detail_path else fetch_json(
         f"{gateway}/api/comfyui/workflows/{quoted}?include_graph=true"))
     zh = (json_document(zh_path) if zh_path else fetch_json(
         f"{gateway}/api/comfyui/featured-workflows?locale=zh"))
     en = (json_document(en_path) if en_path else fetch_json(
         f"{gateway}/api/comfyui/featured-workflows?locale=en"))
-    return detail, featured_item(zh), featured_item(en)
+    return detail, featured_item(zh, workflow_id), featured_item(en, workflow_id)
 
 
 def _localized(zh: dict, en: dict, key: str):
@@ -155,12 +224,13 @@ def _localized(zh: dict, en: dict, key: str):
     return values or None
 
 
-def official_h3_metadata(zh: dict, en: dict) -> dict:
+def official_h3_metadata(zh: dict, en: dict,
+                        workflow_id: str = H3_WORKFLOW_ID) -> dict:
     """把两种语言的 API 展示项还原成 installs 需要的 Apollo definition 快照。"""
     runtime_keys = {"installed", "selectable", "readiness", "dependencyAvailability",
                     "reason", "source", "name"}
     metadata = {key: value for key, value in en.items() if key not in runtime_keys}
-    metadata["id"] = H3_WORKFLOW_ID
+    metadata["id"] = workflow_id
     for key in ("displayName", "shortDesc", "longDesc"):
         localized = _localized(zh, en, key)
         if not localized:
@@ -221,32 +291,50 @@ def h3_local_workflow_id(filename: str = H3_LOCAL_FILENAME) -> str:
     return "user:" + digest
 
 
-def derive_h3_graph(official: dict) -> dict:
-    """只替换两个 loader；官方根 subgraph 的 5 个 widgets 与采样结构原样保留。"""
+def derive_h3_graph(official: dict, root_widgets: int = 5) -> dict:
+    """只替换扩散/文本 encoder；根 subgraph 的 widgets 与采样结构原样保留。"""
     graph = copy_json(official.get("graph"))
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DesignError("官方详情缺 graph.nodes")
     subgraphs = (graph.get("definitions") or {}).get("subgraphs") or []
     if not isinstance(subgraphs, list):
         raise DesignError("官方 graph.definitions.subgraphs 不是数组")
-    for node_id, (node_type, old_name, new_name, named_key) in H3_MODEL_SWAPS.items():
-        matches = [(subgraph, node) for subgraph in subgraphs for node in subgraph.get("nodes") or []
-                   if node.get("id") == node_id and node.get("type") == node_type]
+    nodes = [node for subgraph in subgraphs for node in subgraph.get("nodes") or []]
+    unet_swaps = {
+        "minimax_h3_fl2va_bf16.safetensors":
+            "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors":
+            "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_ref2va_bf16.safetensors":
+            "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors":
+            "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    }
+    clip_swaps = {
+        "qwen3vl_32b_minimax_h3_bf16.safetensors":
+            "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors":
+            "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    }
+    for node_type, named_key, swaps in (("UNETLoader", "unet_name", unet_swaps),
+                                     ("CLIPLoader", "clip_name", clip_swaps)):
+        matches = [node for node in nodes if node.get("type") == node_type]
         if len(matches) != 1:
-            raise DesignError(f"官方图中 {node_id} {node_type} 匹配数={len(matches)}，拒绝派生")
-        _, node = matches[0]
+            raise DesignError(f"官方图中 {node_type} 匹配数={len(matches)}，拒绝派生")
+        node = matches[0]
         widgets = node.get("widgets_values")
-        if not isinstance(widgets, list) or not widgets or widgets[0] != old_name:
-            raise DesignError(f"节点 {node_id} 不是预期的 {old_name}：{widgets!r}")
-        widgets[0] = new_name
+        if not isinstance(widgets, list) or not widgets or widgets[0] not in swaps:
+            raise DesignError(f"节点 {node.get('id')} 不是预期的 {node_type}：{widgets!r}")
+        widgets[0] = swaps[widgets[0]]
         named = node.get("widgets_values_named")
         if isinstance(named, dict) and named_key in named:
-            named[named_key] = new_name
+            named[named_key] = widgets[0]
 
     subgraph_ids = {subgraph.get("id") for subgraph in subgraphs}
     roots = [node for node in graph["nodes"] if node.get("type") in subgraph_ids]
-    if len(roots) != 1 or len(roots[0].get("widgets_values") or []) != 5:
-        raise DesignError("官方根参数 subgraph 不是预期的 5 widgets 布局，拒绝派生")
+    if len(roots) != 1 or len(roots[0].get("widgets_values") or []) != root_widgets:
+        raise DesignError(
+            f"官方根参数 subgraph 不是预期的 {root_widgets} widgets 布局，拒绝派生")
     return graph
 
 
@@ -254,9 +342,8 @@ def copy_json(value):
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
-def h3_paths(data_dir: str) -> dict:
+def h3_paths(data_dir: str, filename: str = H3_LOCAL_FILENAME) -> dict:
     data_dir = os.path.abspath(os.path.expanduser(data_dir))
-    filename = H3_LOCAL_FILENAME
     return {
         "dataDir": data_dir,
         "workflowPath": os.path.join(
@@ -266,25 +353,26 @@ def h3_paths(data_dir: str) -> dict:
     }
 
 
-def enable_h3_i2v(data_dir: str, official: dict, zh: dict, en: dict,
-                  apply: bool, expected_official_sha: str = H3_OFFICIAL_GRAPH_SHA256) -> dict:
-    paths = h3_paths(data_dir)
+def enable_h3_workflow(data_dir: str, workflow_id: str, official: dict, zh: dict, en: dict,
+                       apply: bool, expected_official_sha: str, expected_source_sha: str,
+                       filename: str, root_widgets: int = 5) -> dict:
+    paths = h3_paths(data_dir, filename)
     official_hash = graph_sha256(official["graph"])
     if official_hash != expected_official_sha:
         raise DesignError(f"官方图 sha={official_hash}，预期 {expected_official_sha}；拒绝未知版本")
-    if official.get("id") != H3_WORKFLOW_ID:
-        raise DesignError(f"官方详情 id={official.get('id')!r}，不是 {H3_WORKFLOW_ID}")
+    if official.get("id") != workflow_id:
+        raise DesignError(f"官方详情 id={official.get('id')!r}，不是 {workflow_id}")
     if official.get("source_sha256") not in (None, official_hash):
         raise DesignError("官方详情 source_sha256 与 graph 重算结果不一致")
 
-    graph = derive_h3_graph(official)
+    graph = derive_h3_graph(official, root_widgets)
     derived_hash = graph_sha256(graph)
-    metadata = official_h3_metadata(zh, en)
+    metadata = official_h3_metadata(zh, en, workflow_id)
     entry = {
         "local_workflow_id": paths["localWorkflowId"],
         "metadata": metadata,
         "graph_sha256": derived_hash,
-        "source_sha256": H3_EXPECTED_SOURCE_SHA256,
+        "source_sha256": expected_source_sha,
     }
 
     workflow_exists = os.path.isfile(paths["workflowPath"])
@@ -300,40 +388,57 @@ def enable_h3_i2v(data_dir: str, official: dict, zh: dict, en: dict,
     installs = {}
     if os.path.isfile(paths["installsPath"]):
         installs = read_json(paths["installsPath"])
-    previous = installs.get(H3_WORKFLOW_ID)
+    previous = installs.get(workflow_id)
     if (isinstance(previous, dict)
             and previous.get("local_workflow_id") not in (None, paths["localWorkflowId"])):
         raise DesignError("目标 template 已映射到其他本地工作流；拒绝覆盖")
     install_changed = previous != entry
     changed = not workflow_exists or install_changed
 
+    loader_models = {}
+    for subgraph in graph.get("definitions", {}).get("subgraphs", []) or []:
+        for node in subgraph.get("nodes") or []:
+            if node.get("type") in ("UNETLoader", "CLIPLoader"):
+                loader_models[str(node.get("id"))] = (node.get("widgets_values") or [None])[0]
     result = {
-        **paths, "officialGraphSha256": official_hash, "graphSha256": derived_hash,
-        "sourceSha256": H3_EXPECTED_SOURCE_SHA256, "changed": changed,
+        **paths, "workflowId": workflow_id,
+        "officialGraphSha256": official_hash, "graphSha256": derived_hash,
+        "sourceSha256": expected_source_sha, "changed": changed,
         "workflowExists": workflow_exists, "installChanged": install_changed,
-        "applied": bool(apply and changed),
-        "modelSwaps": {str(node_id): values[2] for node_id, values in H3_MODEL_SWAPS.items()},
-        "note": "install 只代表工作流映射；四个官方 BF16 依赖仍需通过桌面模型预检。",
+        "applied": bool(apply and changed), "modelSwaps": loader_models,
+        "note": "install 只代表工作流映射；额外 LoRA 等依赖仍需单独确认。",
     }
     if not apply or not changed:
         return result
 
     # 先落工作流，再更新映射；映射失败时最多留下一个未被引用的新文件。
     atomic_json(paths["workflowPath"], graph)
-    installs[H3_WORKFLOW_ID] = entry
+    installs[workflow_id] = entry
     atomic_json(paths["installsPath"], installs)
     result["applied"] = True
     return result
 
 
-def h3_i2v_status(data_dir: str) -> dict:
-    paths = h3_paths(data_dir)
-    result = {**paths, "preflight": h3_preflight_status(data_dir),
+def enable_h3_i2v(data_dir: str, official: dict, zh: dict, en: dict,
+                  apply: bool, expected_official_sha: str = H3_OFFICIAL_GRAPH_SHA256) -> dict:
+    variant = H3_VARIANTS[H3_WORKFLOW_ID]
+    return enable_h3_workflow(
+        data_dir, H3_WORKFLOW_ID, official, zh, en, apply, expected_official_sha,
+        H3_EXPECTED_SOURCE_SHA256, H3_LOCAL_FILENAME, variant["rootWidgets"])
+
+
+def h3_workflow_status(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
+                       filename: str = H3_LOCAL_FILENAME,
+                       include_preflight: bool = True) -> dict:
+    paths = h3_paths(data_dir, filename)
+    result = {**paths, "workflowId": workflow_id,
               "mapped": False, "mappingValid": False, "workflowExists": False,
               "graphMatches": False, "graphSha256": None}
+    if include_preflight:
+        result["preflight"] = h3_preflight_status(data_dir)
     try:
         installs = read_json(paths["installsPath"])
-        entry = installs.get(H3_WORKFLOW_ID)
+        entry = installs.get(workflow_id)
     except FileNotFoundError:
         entry = None
     except (OSError, ValueError) as exc:
@@ -358,21 +463,32 @@ def h3_i2v_status(data_dir: str) -> dict:
     return result
 
 
-def disable_h3_i2v(data_dir: str, apply: bool) -> dict:
-    paths = h3_paths(data_dir)
+def h3_i2v_status(data_dir: str) -> dict:
+    return h3_workflow_status(data_dir)
+
+
+def disable_h3_workflow(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
+                        filename: str = H3_LOCAL_FILENAME, apply: bool = False) -> dict:
+    paths = h3_paths(data_dir, filename)
     if not os.path.isfile(paths["installsPath"]):
-        return {**paths, "removed": False, "reason": "installs 文件不存在"}
+        return {**paths, "workflowId": workflow_id,
+                "removed": False, "reason": "installs 文件不存在"}
     installs = read_json(paths["installsPath"])
-    entry = installs.get(H3_WORKFLOW_ID)
+    entry = installs.get(workflow_id)
     if entry is None:
-        return {**paths, "removed": False, "reason": "没有自有 template 映射"}
+        return {**paths, "workflowId": workflow_id,
+                "removed": False, "reason": "没有自有 template 映射"}
     if not isinstance(entry, dict) or entry.get("local_workflow_id") != paths["localWorkflowId"]:
         raise DesignError("目标 template 不是由本实现映射；拒绝删除")
     if apply:
-        installs.pop(H3_WORKFLOW_ID, None)
+        installs.pop(workflow_id, None)
         atomic_json(paths["installsPath"], installs)
-    return {**paths, "removed": True, "applied": apply,
+    return {**paths, "workflowId": workflow_id, "removed": True, "applied": apply,
             "workflowKept": paths["workflowPath"]}
+
+
+def disable_h3_i2v(data_dir: str, apply: bool) -> dict:
+    return disable_h3_workflow(data_dir, H3_WORKFLOW_ID, H3_LOCAL_FILENAME, apply)
 
 
 def _atomic_bytes(path: str, value: bytes) -> None:
@@ -440,7 +556,7 @@ def _read_preflight_config(data_dir: str) -> tuple[str, dict]:
 
 def _preflight_files(root: str) -> list[dict]:
     files = []
-    for directory, name in H3_OFFICIAL_DEPENDENCIES:
+    for directory, name in H3_ALL_DEPENDENCIES:
         path = os.path.join(root, directory, name)
         state = "missing"
         if os.path.isfile(path):

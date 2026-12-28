@@ -855,7 +855,7 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 
 | 层 | 范围 | 需要的东西 | 状态 |
 | --- | --- | --- | --- |
-| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟡 真 app 编辑器已打开且连接/预览正常；两次画布 `/run` 未到 `/prompt`，排队/进度/新产物回流尚未端到端验收 |
+| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟢 direct run 已完成排队、远端执行、`/view` 与 v3 画布回流；画布卡片 `/run` 的 ack 断链仍在，普通 UI 箭头未验收 |
 | **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 featured installs 与桌面预检已通过：`installed/selectable=true`、`readiness=ready`；`/run` 只创建节点并等待队列超时，未验证编译提交与任务回流 |
 
 实施要点（L1 已按此落地，代码为 `runtime/design_proxy.py`）：
@@ -937,11 +937,56 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   HTTP 200 + `delivered=true`，但 90 秒后返回 `Timed out waiting for ComfyUI to queue workflow`：
   `4c8295a7-24a2-44d9-9fb6-b57702ee0fe3` / `plugin-0c252d85-16b7-4ac4-8fec-80e19c18e973`，
   `c984b16e-e96c-4b92-ab6c-adcc88d617f6` / `plugin-eed47ff4-c38f-43b8-aea0-4f783d67270f`。
-  canvas journal/receipts 显示默认画布节点已创建，但当前 `resource_v3` 前台没有打开对应编辑器；
-  18188 没有新的 `POST /prompt`，三台远端的 queue/history 也没有新 prompt。故失败点在
-  「gateway 收单 → 编辑器打开/编译/排队」之间，尚不能断言是编译器或远端模型问题；
-  `canvas_focus/pluginOpenRequest` 与 v3 画布未响应是当前主要疑点，仍需 renderer 证据。
-  原始响应保存在 `/tmp/h3-text-only-submission-workspace*.json`（临时目录可能被清理）。
+  canvas journal/receipts 显示两个插件节点均在唯一的 default v3 文档中，但当前 `resource_v3`
+  前台没有打开对应编辑器；18188 没有新的 `POST /prompt`，三台远端的 queue/history 也没有新
+  prompt。故失败点在「gateway 收单 → 编辑器打开/编译/排队」之间，不是采样、远端显存或回流。
+- 2026-12-28 会话绑定定位：两次请求体只有 `{"target":"new"}`，没有 `session_id`。gateway 的
+  `run()` 在缺该字段时走 `runForWorkspace()`，其实现固定 `dispatch(void 0, ...)`，即向该 workspace
+  的全部 OPEN WS client 广播；只有显式传 `session_id` 才走 `runForUiSession()`。因此“未做 UI 会话
+  定向”成立，但 `delivered=true` 只表示至少一个 socket 收到，不能证明可见画布收到，也没有证据
+  证明根因就是隐藏/陈旧 renderer。
+- renderer 调用链进一步确认：gateway 只发送一个 `canvas_focus`，其中带
+  `openPlugin=true` 和 `pluginOpenRequest{requestId,command,...}`。legacy connector 的 focus 处理器
+  只消费 `nodeIds/padding/duration/select`，不把 `pluginOpenRequest` 交给 fullscreen store；
+  `CanvasAreaV3-CDs1s15y.js` 中没有 `onCanvasFocus` 或 `pluginOpenRequest` 消费点。ComfyUI
+  `hub-bootstrap.js` 只有在 iframe URL 带 `hubWorkflowRequestId` 时才加载/排队并 POST
+  `/api/comfyui/commands/{requestId}/ack`。两个命令 UUID 在 gateway 日志中均无对应 ack；最后一次
+  插件 iframe `index.html` 加载是 06:39:13Z，早于 07:57:45Z 和 08:03:50Z 两次尝试。
+  **结论：当前 `/run` 的断点是“focus 消息没有被翻译成 v3 插件编辑器打开/工作流加载请求”，
+  不是 `/prompt` 关联错误；补 `session_id` 只能改变投递目标，不能单独修复断链。**
+  若改 app，最小修补点是在 v3（或 workspace 适配层）订阅该请求并调用 viewer fullscreen store
+  的 `enter(nodeId, pluginOpenRequest, presentation)`；若只修我方自动化，可走
+  `POST /api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 的
+  `runForRuntimeSession()`：它直接解析/编译并 `queueExecutableSnapshot()`，不经过
+  `dispatch()` 和 renderer ack。带已有 `source_node_id` 时还可绕过“未启用 Agent use”检查，
+  但这仍是真实生成入口，未获授权不得调用。原始 `/run` 响应保存在
+  `/tmp/h3-text-only-submission-workspace*.json`（临时目录可能被清理）。
+- 2026-12-28 批量接入截图中的全部 H3 版本：featured catalog 前 15 项恰为 5 个版本（BF16、
+  int8、两种 IR 2K、fal realism LoRA）× T2V/I2V/R2V。每个 template 的注册 raw SHA 取自
+  `local-models-config-cache-v3.json`，canonical graph SHA 从 official detail 固定到
+  `H3_VARIANT_ROWS`，避免与 installs 的 `source_sha256` 混用。所有 loader 都在
+  `definitions.subgraphs[*].nodes`；IR 根图 4 个 widgets，其余 5 个。批量派生只改 UNET/CLIP，
+  已有 I2V 文件保持 `8d79c5fb…`。远端 object_info 含全部 fl2va/ref2va、BF16/int8/NVFP4 CLIP
+  和 VAE；72 个 LoRA 中没有 `h3-realism-people-t2v-i2v-r2v.safetensors`。
+  实际安装后 15 项均 mapped/graphMatches/installed；12 个非 LoRA 项 ready，3 个 LoRA 项保持
+  missing。主进程 `POST /__main/comfyui/model-availability` 对新旧占位均返回 available=true；
+  gateway 对缺失快照缓存约 3 秒，因此写入后首次 status-all 的 false 不是扫描器或路径问题。
+  该批安装本身只验证结构检查；随后的单次 T2V 真实提交见下条。
+- 2026-12-28 获明确授权后验证 internal direct run：先对
+  `user:ZGVzaWduLWgzLWZ1bGwtdDJ2LXJlbW90ZS5qc29u` 做 `/workflows/preflight`，返回
+  `ready=true / issues=[] / source_sha256=cdf25d49…`，默认 16:9、5 s、0.4 MP。随后只 POST 一次
+  `/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow`，body 为
+  `{workflow_id, expected_source_sha256, count:1}`，返回 HTTP 200 `status=queued`，
+  `prompt_id=e6234644-91af-4125-81cc-cabdb173c36b`，新节点
+  `plugin-4b9845ba-6aa6-4539-b3e5-a88d67062793`。`delivered=false` 仅表示未走 renderer 投递。
+  18188 日志只有一次 `POST /prompt`，上游为 `10.203.3.52:8001`；约 105 s 后远端
+  `status_str=success`，history 节点 92 输出
+  `design-h3-full-t2v-remote_00001_.mp4`。gateway 经一次 `/view` 下载并把 run 置为
+  `completed`，物化到项目 `store/ver_b3b68b2608a9.mp4`（1,768,248 B，864×480，24 fps，
+  H.264 + AAC，5.167 s），v3 document revision 22 出现对应视频节点。
+  注意：`runtimeSessionId` 在该路径只作非空台账关联，不校验 opencode session；若从
+  `HILO_COMFYUI_HOST_SESSION` 取值，必须解析其中 JSON 的 `id`，**不能把整个含 secret 的值放进
+  URL**。这次没有验证 I2V/R2V，也没有修复画布卡片箭头的 `pluginOpenRequest` 断链。
 - 若 18188 未监听，Design 会从「无法访问」转到约 0.83 GB 的后端下载/更新提示；这不是下载授权，
   不要点「立即更新」，先恢复代理并确认 `design-status` 的 argv/base-directory 与状态文件。
 
@@ -949,7 +994,7 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | L1 已验证到画布/连接/已有预览；L2 已完成官方 installs、派生图冻结与四模型预检，能力 ready；两次 `/run` 未到 `/prompt`，提交与产物回流仍未验证 | 先定位 workspace 命令与 `resource_v3` 节点打开/会话绑定，再在明确授权下提交一个最小任务；不要把 readiness 当生成成功 |
+| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 15 个官方 installs、派生图冻结与 8 个基础模型预检；12 项 ready，3 个 LoRA 项缺真实 LoRA。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 尚未做生成验证，不要把 readiness 当生成成功 |
 | 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |

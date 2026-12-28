@@ -374,6 +374,31 @@ def test_h3_refuses_unknown_official_graph_and_modified_user_file():
             raise AssertionError("已有用户修改不能被覆盖")
 
 
+def test_h3_derive_supports_ref2va_and_unchanged_int8():
+    official, _, _ = make_h3_official()
+    nodes = official["graph"]["definitions"]["subgraphs"][0]["nodes"]
+    unet = next(node for node in nodes if node["type"] == "UNETLoader")
+    clip = next(node for node in nodes if node["type"] == "CLIPLoader")
+
+    unet["widgets_values"][0] = "minimax_h3_ref2va_bf16.safetensors"
+    unet["widgets_values_named"]["unet_name"] = unet["widgets_values"][0]
+    derived = d.derive_h3_graph(official)
+    assert unet["widgets_values"][0] == "minimax_h3_ref2va_bf16.safetensors"
+    derived_unet = next(node for node in derived["definitions"]["subgraphs"][0]["nodes"]
+                        if node["type"] == "UNETLoader")
+    assert derived_unet["widgets_values"][0] == \
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    assert derived_unet["widgets_values_named"]["unet_name"] == \
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+
+    unet["widgets_values"][0] = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    unet["widgets_values_named"]["unet_name"] = unet["widgets_values"][0]
+    clip["widgets_values"][0] = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+    assert d.derive_h3_graph(official) == official["graph"]
+    assert len(d.H3_VARIANTS) == 15
+    assert len({item["filename"] for item in d.H3_VARIANTS.values()}) == 15
+
+
 def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
     with tempfile.TemporaryDirectory() as root:
         models = os.path.join(root, "userdata", "models")
@@ -391,14 +416,14 @@ def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
             fh.write(b"not ours")
 
         plan = d.enable_h3_preflight(root, False)
-        assert plan["changed"] and len(plan["wouldWrite"]) == 3
+        assert plan["changed"] and len(plan["wouldWrite"]) == len(d.H3_ALL_DEPENDENCIES) - 1
         assert all(not os.path.exists(path) for path in plan["wouldWrite"])
 
         result = d.enable_h3_preflight(root, True)
         assert result["applied"] is True
         states = {item["name"]: item["state"] for item in result["files"]}
         assert states[d.H3_OFFICIAL_DEPENDENCIES[0][1]] == "preexisting"
-        for _, name in d.H3_OFFICIAL_DEPENDENCIES[1:]:
+        for _, name in d.H3_ALL_DEPENDENCIES[1:]:
             assert states[name] == "ours"
         with open(preexisting, "rb") as fh:
             assert fh.read() == b"not ours"
@@ -411,7 +436,7 @@ def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
         assert again["changed"] is False and again["applied"] is False
 
         disabled = d.disable_h3_preflight(root, True)
-        assert len(disabled["removedFiles"]) == 3
+        assert len(disabled["removedFiles"]) == len(d.H3_ALL_DEPENDENCIES) - 1
         assert disabled["preexistingKept"] == [preexisting]
         with open(preexisting, "rb") as fh:
             assert fh.read() == b"not ours"
