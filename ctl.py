@@ -1421,7 +1421,10 @@ def do_generate(args) -> int:
         if line != last:
             print(f"  {time.strftime('%H:%M:%S')} {line}")
             last = line
-        if cur.get("phase") in TERMINAL:
+        # `succeeded` 与 `deliveredAtMs` 之间会差几秒（交付是台账的最后一笔）：
+        # 终态一到就判定会把成功读成失败（attempt #19 实测 18:24:13 succeeded → 18:24:2x delivered）
+        if cur.get("phase") in TERMINAL and (
+                cur.get("phase") != "succeeded" or cur.get("delivered")):
             subj, timed_out = cur, False
             break
         time.sleep(5)

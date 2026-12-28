@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""DESIGN §11.1 —— 多实例选路与实例亲和。
+
+三个带指纹的假上游（显存不同、队列长度不同、history 各自本地、产物只在跑它的那张卡上），
+断言的是「这次请求落到哪个实例」：
+  · prompt 选空闲且显存最松的
+  · 选完即绑 client_id / prompt_id，后续 /history、/view、/ws、会话内请求都回同一实例
+  · 输入素材必须存在于真正跑图的实例（撞名改名的实例要被选路滤掉）
+  · shim 重启后亲和表仍在；真丢了就并发探测找回
+猜错实例 = history 永远 pending、产物取不到，正是单上游假设下最容易踩的坑。
+"""
+from __future__ import annotations
+
+import collections
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# 测试事件绝不能进生产日志（explain 会把它们当生产证据）；必须在 import shim 之前设
+_TMP = os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs")
+os.environ.setdefault("H3_LOG_DIR", _TMP)
+# 亲和表也不能落进受管 local-h3 —— 真 shim 重启后会把它当路由用
+os.environ.setdefault("H3_ROUTE_FILE", os.path.join(_TMP, "h3_test_routes.json"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime"))
+import shim  # noqa: E402
+
+ART = b"\x00\x00\x00 ftypisom" + b"k" * 2048
+VRAM = 24 * 1024 ** 3
+
+
+class _Upstream:
+    """假 ComfyUI：/queue、/system_stats、/history[/<pid>]、/view、/upload/*、/prompt。
+
+    history 与产物都是实例本地的 —— 只有真正跑过这张图的实例才答得出。
+    图里引用的输入素材自己没有就回 400，让「选到没素材的实例」变成可断言的失败。
+    """
+
+    def __init__(self, name: str, vram_free: int, pending: int = 0, rename_upload: bool = False):
+        self.name, self.vram_free, self.pending, self.rename_upload = name, vram_free, pending, rename_upload
+        self.hits = collections.Counter()
+        self.graphs = []
+        self.uploads, self.history, self.artifacts = set(), {}, {}
+        self.last = None            # (subfolder, filename) 最近一次跑出来的产物坐标
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj, status: int = 200):
+                blob = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+
+            def do_GET(self):
+                p = urllib.parse.urlsplit(self.path)
+                outer.hits[p.path] += 1
+                if p.path == "/queue":
+                    return self._json({"queue_running": [], "queue_pending": ["t"] * outer.pending})
+                if p.path == "/system_stats":
+                    return self._json({"system": {"os": "linux", "embedded_python": False,
+                                                  "pytorch_version": "2.7.0"},
+                                       "devices": [{"type": "cuda", "name": f"cuda:0 {outer.name}",
+                                                    "index": 0, "vram_total": VRAM,
+                                                    "vram_free": outer.vram_free}]})
+                if p.path == "/history":
+                    return self._json(outer.history)
+                if p.path.startswith("/history/"):
+                    pid = urllib.parse.unquote(p.path[len("/history/"):])
+                    return self._json({k: v for k, v in outer.history.items() if k == pid})
+                if p.path == "/view":
+                    q = urllib.parse.parse_qs(p.query)
+                    fn = (q.get("filename") or [""])[0]
+                    if fn in outer.artifacts:
+                        blob = outer.artifacts[fn]
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(blob)))
+                        self.end_headers()
+                        self.wfile.write(blob)
+                        return
+                    return self._json({"error": "not found"}, 404)
+                return self._json({}, 404)
+
+            def do_POST(self):
+                p = urllib.parse.urlsplit(self.path)
+                outer.hits[p.path] += 1
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                if p.path == "/prompt":
+                    obj = json.loads(body.decode("utf-8"))
+                    need = {v for node in (obj.get("prompt") or {}).values()
+                            if node.get("class_type") in ("LoadImage", "LoadVideo", "LoadAudio")
+                            for v in (node.get("inputs") or {}).values()
+                            if isinstance(v, str) and "." in v}
+                    if not need <= outer.uploads:
+                        return self._json({"error": {"message": f"missing {sorted(need - outer.uploads)}"}}, 400)
+                    outer.graphs.append(obj)
+                    prefix = ((obj.get("prompt") or {}).get("92", {}).get("inputs") or {}).get(
+                        "filename_prefix", "ns/video")
+                    sub = prefix.split("/")[0]
+                    fn = f"video_{len(outer.graphs):05d}_.mp4"
+                    pid = f"{outer.name}-pid-{len(outer.graphs)}"
+                    outer.artifacts[fn] = ART
+                    # 原生 ComfyUI 多带 id/metadata，顺带验证归一化与路由能共存
+                    outer.history[pid] = {"outputs": {"92": {"images": [
+                        {"filename": fn, "subfolder": sub, "type": "output",
+                         "id": 7, "metadata": {"video_width": 1280}}]}},
+                        "status": {"status_str": "success", "completed": True}}
+                    outer.last = (sub, fn)
+                    return self._json({"prompt_id": pid, "number": len(outer.graphs), "node_errors": {}})
+                if p.path.startswith("/upload/"):
+                    m = re.search(rb'filename="([^"]*)"', body)
+                    want = m.group(1).decode() if m else "unnamed.png"
+                    got = want
+                    if outer.rename_upload and want in outer.uploads:
+                        got = re.sub(r"\.[^.]+$", "_0001.", want) + want.rsplit(".", 1)[-1]
+                    outer.uploads.add(got)
+                    return self._json({"name": got, "subfolder": "", "type": "input",
+                                       "url": f"/view?filename={got}"})
+                return self._json({}, 404)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.host, self.port = self.srv.server_address
+        self.key = f"{self.host}:{self.port}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def graph(client_id: str, image: str = None) -> dict:
+    nodes = {"92": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "ns/video", "video": ["91", 0]}},
+             "91": {"class_type": "CreateVideo", "inputs": {"images": ["90", 0]}},
+             "90": {"class_type": "CreateVideo", "inputs": {}}}
+    if image:
+        nodes["90"] = {"class_type": "LoadImage", "inputs": {"image": image}}
+    return {"client_id": client_id, "prompt": nodes}
+
+
+def multipart(filename: str, blob: bytes = b"png") -> tuple:
+    bd = "----h3test"
+    body = (f"--{bd}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n").encode() + blob + f"\r\n--{bd}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={bd}"
+
+
+class _Case:
+    """三个假上游 + 在进程内起一份真 shim.Handler；退出即还原 shim 全局。"""
+
+    def __init__(self, ups, policy: str = "vram_free", extra=()):
+        self.ups = ups
+        self.root = tempfile.mkdtemp(prefix="h3-route-")
+        self.outputs = os.path.join(self.root, "outputs")
+        os.makedirs(self.outputs, mode=0o700)
+        self.saved = (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, tuple(shim.EXTRA_UPSTREAMS),
+                      shim.UPSTREAM_POLICY, shim.ROUTE_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED,
+                      shim.H3_DEBUG_DIR, dict(shim.STATE), dict(shim._PROBE))
+        shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = ups[0].host, ups[0].port
+        shim.EXTRA_UPSTREAMS = [(u.host, u.port) for u in ups[1:]] + list(extra)
+        shim.UPSTREAM_POLICY = policy
+        shim.ROUTE_FILE = os.path.join(self.root, "shim-routes.json")
+        shim.OUTPUTS_DIR = self.outputs
+        shim.BACKFILLED = set()
+        # 绝不覆盖 /tmp/h3_probe 里的契约 fixture（那批远端真响应不可伪造）
+        shim.H3_DEBUG_DIR = None
+        shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}, "backfilled": []})
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), shim.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    # --- 打请求 -------------------------------------------------------
+    def _io(self, method: str, path: str, data: bytes = None, ctype: str = "application/json"):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", ctype)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def get(self, path: str):
+        return self._io("GET", path)
+
+    def post_json(self, path: str, obj: dict):
+        return self._io("POST", path, json.dumps(obj).encode("utf-8"))
+
+    def upload(self, filename: str):
+        body, ctype = multipart(filename)
+        return self._io("POST", "/upload/image", body, ctype)
+
+    def submit(self, client_id: str, image: str = None):
+        status, data = self.post_json("/prompt", graph(client_id, image))
+        return status, json.loads(data.decode("utf-8")).get("prompt_id")
+
+    def hit(self, path: str) -> list:
+        """每个假上游收到该路径请求的次数，按集群顺序。"""
+        return [u.hits[path] for u in self.ups]
+
+    def hitp(self, prefix: str) -> list:
+        """同上，但按前缀汇总（/history/<pid> 这类带参数的路径）。"""
+        return [sum(v for k, v in u.hits.items() if k.startswith(prefix)) for u in self.ups]
+
+    def ws(self, client_id: str) -> None:
+        """模拟 /ws 升级：只关心它被隧道到哪个实例（不真跑 WS 帧）。"""
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(f"GET /ws?clientId={client_id} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                  "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                  "Sec-WebSocket-Key: AAAA\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        try:
+            s.recv(4096)
+        except OSError:
+            pass
+        s.close()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, extra, shim.UPSTREAM_POLICY,
+         shim.ROUTE_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED, shim.H3_DEBUG_DIR,
+         state, probe) = self.saved
+        shim.EXTRA_UPSTREAMS = list(extra)
+        shim.STATE.update(state)
+        shim._PROBE.update(probe)
+        for u in self.ups:
+            u.close()
+
+
+def with_case(fn, policy: str = "vram_free", extra=()):
+    # A 忙（2 个排队）；B 闲但只剩 4 GB；C 闲且最松 → vram_free 应当选 C
+    ups = [_Upstream("A", vram_free=22 * 1024 ** 3, pending=2),
+           _Upstream("B", vram_free=4 * 1024 ** 3),
+           _Upstream("C", vram_free=20 * 1024 ** 3)]
+    c = _Case(ups, policy, extra)
+    try:
+        fn(c, ups)
+    finally:
+        c.close()
+
+
+# ---------------------------------------------------------------------------
+def test_cluster_shape_keeps_primary_first():
+    def check(c, ups):
+        assert shim.cluster() == [(u.host, u.port) for u in ups], shim.cluster()
+        assert shim._key(shim.cluster()[0]) == ups[0].key
+    with_case(check)
+
+
+def test_prompt_prefers_idle_then_free_vram():
+    def check(c, ups):
+        status, pid = c.submit("client-1")
+        assert status == 200 and pid
+        assert [u.hits["/prompt"] for u in ups] == [0, 0, 1], "忙卡/紧卡不该被选"
+        assert shim.find_prompt(pid) == (ups[2].host, ups[2].port)
+    with_case(check)
+
+
+def test_client_affinity_beats_policy():
+    def check(c, ups):
+        _, pid1 = c.submit("client-1")
+        assert pid1.startswith("C-")
+        ups[2].pending = 5                      # C 现在最忙，B 反而最松
+        ups[1].vram_free = 23 * 1024 ** 3
+        shim._PROBE.update({"ts": 0.0, "data": {}})   # 越过 TTL，让策略重新看一次
+        status, pid2 = c.submit("client-1")
+        assert status == 200 and pid2.startswith("C-"), "同一会话必须回到同一实例（/ws 在那儿）"
+        assert [u.hits["/prompt"] for u in ups] == [0, 0, 2]
+    with_case(check)
+
+
+def test_ws_and_session_requests_follow_client_binding():
+    def check(c, ups):
+        c.ws("client-9")                        # 先开 /ws：这里是亲和的起点
+        bound = shim.find_client("client-9")
+        assert bound in [(u.host, u.port) for u in ups]
+        idx = [i for i, u in enumerate(ups) if (u.host, u.port) == bound][0]
+        status, pid = c.submit("client-9")
+        assert status == 200 and [u.hits["/prompt"] for u in ups][idx] == 1
+        assert c.hit("/ws")[idx] == 1 and sum(c.hit("/ws")) == 1, "/ws 隧道到了别的实例"
+        c.get("/object_info?clientId=client-9")
+        assert sum(c.hit("/object_info")) == 1 and c.hit("/object_info")[idx] == 1, "会话内请求跑偏"
+    with_case(check)
+
+
+def test_history_returns_to_the_running_instance():
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        before = c.hitp("/history/")
+        status, data = c.get("/history/" + urllib.parse.quote(pid))
+        assert status == 200
+        hist = json.loads(data.decode("utf-8"))
+        assert list(hist) == [pid], "顶层键必须恰好是该 prompt"
+        item = hist[pid]["outputs"]["92"]["images"][0]
+        assert set(item) == {"filename", "subfolder", "type"}, "归一化要和路由共存"
+        after = c.hitp("/history/")
+        assert after == [before[0], before[1], before[2] + 1], "猜错实例 = 任务永远 pending"
+    with_case(check)
+
+
+def test_affinity_survives_shim_restart():
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        assert os.path.isfile(shim.ROUTE_FILE), "亲和必须落盘"
+        saved_bf = set(shim.BACKFILLED)
+        shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}})
+        shim.BACKFILLED = set()
+        shim._load_state()                      # 等价于新进程
+        assert shim.find_prompt(pid) == (ups[2].host, ups[2].port)
+        assert shim.BACKFILLED == saved_bf
+        before = c.hitp("/history/")
+        status, _data = c.get("/history/" + urllib.parse.quote(pid))
+        assert status == 200
+        assert c.hitp("/history/")[2] == before[2] + 1 and c.hitp("/history/")[0] == before[0]
+    with_case(check)
+
+
+def test_history_probe_recovers_lost_affinity():
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}})
+        shim.ROUTE_FILE = os.path.join(c.root, "gone.json")   # 表也回不来（换机 / 被清）
+        status, data = c.get("/history/" + urllib.parse.quote(pid))
+        assert status == 200 and pid in json.loads(data.decode("utf-8"))
+        assert c.hitp("/history/") == [1, 1, 2], "未命中必须并发探每个实例"
+        assert shim.find_prompt(pid) == (ups[2].host, ups[2].port), "探到就该记住"
+    with_case(check)
+
+
+def test_view_falls_back_to_the_instance_holding_the_file():
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        c.get("/history/" + urllib.parse.quote(pid))          # 顺带把产物坐标绑到 C
+        sub, fn = ups[2].last
+        before = c.hit("/view")
+        status, blob = c.get(f"/view?type=output&filename={fn}&subfolder={sub}")
+        assert status == 200 and blob == ART
+        assert c.hit("/view")[2] == before[2] + 1 and c.hit("/view")[0] == before[0]
+        # 亲和丢了：先撞错的实例（B 此刻显存最松，但它没有这个文件），再轮询补一次
+        shim.STATE.update({"artifacts": {}})
+        ups[1].vram_free = 23 * 1024 ** 3
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        before = c.hit("/view")
+        status, blob = c.get(f"/view?type=output&filename={fn}&subfolder={sub}")
+        assert status == 200 and blob == ART, "产物只在一张卡上，404 不该直接回给主进程"
+        assert c.hit("/view") == [before[0] + 1, before[1] + 1, before[2] + 1], \
+            "先撞 B（显存最松但没该文件），再探 A，最后在 C 取到"
+        assert shim.find_artifact(sub, fn) == (ups[2].host, ups[2].port)
+    with_case(check)
+
+
+def test_backfill_pulls_artifact_from_running_instance():
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        c.get("/history/" + urllib.parse.quote(pid))
+        sub, fn = ups[2].last
+        t = os.path.join(c.outputs, sub, fn)
+        assert open(t, "rb").read() == ART
+        assert stat.S_IMODE(os.stat(t).st_mode) == 0o600 and os.stat(t).st_nlink == 1
+        assert c.hit("/view")[2] == 1 and c.hit("/view")[0] == 0 and c.hit("/view")[1] == 0, \
+            "产物只存在于跑它的那张卡，别去别处拉"
+        assert shim.find_artifact(sub, fn) == (ups[2].host, ups[2].port)
+    with_case(check)
+
+
+def test_upload_fans_out_to_every_instance():
+    def check(c, ups):
+        status, data = c.upload("h3-in.png")
+        assert status == 200
+        assert json.loads(data.decode("utf-8"))["name"] == "h3-in.png"
+        assert [u.hits["/upload/image"] for u in ups] == [1, 1, 1], "素材必须每张卡都有"
+        assert all("h3-in.png" in u.uploads for u in ups)
+        assert sorted(shim.STATE["assets"]["h3-in.png"]) == sorted(u.key for u in ups)
+    with_case(check)
+
+
+def test_renamed_upload_excludes_that_instance():
+    def check(c, ups):
+        # C 上已经有同名文件 → 这次上传在 C 被静默改名，C 其实没有 h3-in.png 这张图
+        ups[2].uploads = {"h3-in.png"}
+        ups[2].rename_upload = True
+        assert c.upload("h3-in.png")[0] == 200
+        assert "h3-in_0001.png" in ups[2].uploads and "h3-in_0001.png" not in ups[0].uploads
+        assert shim.STATE["assets"]["h3-in.png"] == [ups[0].key, ups[1].key]
+        status, pid = c.submit("client-7", image="h3-in.png")
+        assert status == 200, "选到没这张图的实例会被上游 400"
+        # 不看素材归属时 C 显存最松会被选中；滤掉 C 后只剩 B（A 在忙）
+        assert pid.startswith("B-"), f"最松的 C 其实没有这张图：{pid}"
+        assert ups[2].hits["/prompt"] == 0
+    with_case(check)
+
+
+def test_fixed_policy_pins_primary_and_probes_nothing():
+    def check(c, ups):
+        status, pid = c.submit("client-1")
+        assert status == 200 and pid.startswith("A-")
+        assert [u.hits["/prompt"] for u in ups] == [1, 0, 0]
+        assert sum(c.hit("/queue")) == 0 and c.hit("/system_stats")[1:] == [0, 0], \
+            "fixed 不该产生探测流量"
+    with_case(check, policy="fixed")
+
+
+def test_unreachable_instance_is_skipped():
+    def check(c, ups):
+        with socket.socket() as dead:
+            dead.bind(("127.0.0.1", 0))
+            dead_port = dead.getsockname()[1]   # 绑过但没 listen → 连接被拒
+        shim.EXTRA_UPSTREAMS = [(u.host, u.port) for u in ups] + [("127.0.0.1", dead_port)]
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        status, pid = c.submit("client-1")
+        assert status == 200 and pid, "一路挂了不该把整次提交带走"
+        assert shim._key(shim.find_prompt(pid)) != f"127.0.0.1:{dead_port}"
+    with_case(check)
+
+
+def test_probe_is_cached_across_polls():
+    def check(c, ups):
+        for _ in range(3):
+            shim._pick(reason="")
+        assert all(h == 1 for h in c.hit("/queue")), c.hit("/queue")
+        shim._probe(force=True)
+        assert all(h == 2 for h in c.hit("/queue")), "force 必须真的重新探"
+    with_case(check)
+
+
+def test_system_stats_still_rewrites_only_four_fields():
+    def check(c, ups):
+        status, data = c.get("/system_stats")
+        assert status == 200
+        d = json.loads(data.decode("utf-8"))
+        assert d["system"]["os"] == "win32" and d["system"]["embedded_python"] is True
+        assert d["system"]["pytorch_version"] == "2.13.0+cu130"
+        dev = d["devices"][0]
+        assert dev["type"] == "cuda" and dev["vram_total"] > 0
+        assert dev["name"].startswith("cuda:0 "), "设备名保留真实上游的，便于观察"
+    with_case(check)
+
+
+def test_bare_history_aggregates_all_instances():
+    def check(c, ups):
+        done = {"status_str": "success", "completed": True}
+        ups[0].history["pid-A"] = {"outputs": {}, "status": done}
+        ups[1].history["pid-B"] = {"outputs": {}, "status": done}
+        status, data = c.get("/history")
+        hist = json.loads(data.decode("utf-8"))
+        assert status == 200 and {"pid-A", "pid-B"} <= set(hist), "裸 /history 只看得到一张卡"
+        assert shim.find_prompt("pid-A") == (ups[0].host, ups[0].port)
+        assert shim.find_prompt("pid-B") == (ups[1].host, ups[1].port)
+    with_case(check)
+
+
+if __name__ == "__main__":
+    fns = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for name, fn in fns:
+        fn()
+        print(f"✅ {name}")
+    print(f"\n{len(fns)} 项通过（多实例选路与实例亲和）")

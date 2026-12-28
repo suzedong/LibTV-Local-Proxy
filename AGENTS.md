@@ -27,6 +27,8 @@
 受管安装树      ~/Library/Application Support/LibTV/local-h3/
 受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
 受管 proxy 副本  local-h3/proxy/{proxy,shim}.py                ← LaunchAgent 跑这份，不是仓库那份（TCC）
+上游集群 sidecar  local-h3/shim-upstream.json                   ← 缺省即用内置三实例（8000/8001/8002, vram_free）
+亲和表          local-h3/shim-routes.json                      ← prompt/client/artifact/assets 归属 + 已回写命名空间（0600）
 任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
 事件流 / 主进程日志  ~/Library/Application Support/LibTV/logs/
                     （h3-shim.log、h3-proxy.log、h3-shim.err.log 与主进程 main*.log **同一目录**；
@@ -82,6 +84,11 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - history：产物项键集**恰好** `{filename, subfolder, type}`（远端多带 `id`/`metadata` → 每次轮询被拒、任务永远 running）；`outputs` 键 ⊆ `{92} ∪ LoadVideo 节点`。
 - 产物落盘：**先落盘再返回 `/history`**；临时文件建在 `outputs/` 之外再 `os.replace`；0600、`nlink==1`、命名空间目录内恰好 1 个文件；文件名不可改写（完成凭证绑它）。
 - 不改 graph、不改产物名、不注册自定义节点。
+- 多实例（DESIGN §11.1）：`history`/产物/输入素材都是**实例本地**的 → 一台用过的 `prompt_id`/`client_id`/产物坐标
+  必须回到那台（`shim-routes.json`），别按显存重新分配；`/upload` 必须 fan-out，ComfyUI 撞名会静默改名
+  （`foo_0001.png`），改名即说明那台没有这张图 → 从候选里剔掉，否则 `/prompt` 被上游 400。
+- 探测只许只读（`/queue`、`/system_stats`）且必须带 TTL（`PROBE_TTL`）：主进程每 ~2 s 轮询 `/history`，
+  没缓存就会把每次轮询放大成三路上游请求。
 
 ## 可观测层约定
 
@@ -95,8 +102,10 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 ## 改动的门禁
 
 - 改补丁 → 只改 `patch/patch_asar.py`（锚点单一事实源）；LibTV 升级后先 `python3 patch/verify_patch.py` 看 DRIFT，修完 `--record` 重写基线，再重部署。
-- 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）。
-- 任何改动后：6 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）；
+  **只改 shim 不用 `--deploy`** —— `--deploy` 是覆盖 app 副本里的 asar，运行中的副本会被闸门拒。
+  改完 `shim.py`/`proxy.py` 还要 `python3 ctl.py install-service --force`：通路 2 的 LaunchAgent 跑的是受管副本（TCC）。
+- 任何改动后：7 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
   成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 触发那一步用 `ctl generate`
@@ -120,6 +129,11 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
 - `open <副本>` 对一份**新拷贝**的 bundle 要先过 syspolicyd 评估 + `local-h3` 重建，进程可能 2 分钟后才出现；
   `ctl launch` 的等待窗口已放到 180 s，别在脚本里自己 `sleep 5` 就判失败。
 - LibTV 自动更新会覆盖 `Contents/Resources/app.asar`：`doctor` 比对 `vendor` 与 `/Applications` 的 sha，不同就先刷新 vendor 备份。
+- 「终态」≠「已交付」：台账 `phase=succeeded` 之后 `deliveredAtMs` 还会晚几秒才写。`ctl generate` 因此会
+  继续轮询到 `--wait` 结束才判；`ctl smoke` 的「心跳 `backfilled` 峰值」要等过一个 30 s 心跳周期再跑，
+  否则产物明明已落盘却读到 0（attempt #19 实测：刚跑完就判 → 假 ❌ + 假 WARN）。
+- `verify_patch` 里「受管 python.exe == 工作区 shim.py」的 DRIFT **不是补丁漂移**，不阻断 `ctl build`
+  （build 末尾的 `deploy_shim` 就是消除它的）；把它算进漂移会让「改 shim → build」这条路径死锁。
 - 远端 8002 显存常吃紧（曾 1.0/24.0 GB free）；两条通路共用同一批 4090。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
 - `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配，且被补丁 #4 放行的 `GetVideoComponents` 会额外产生输出项。

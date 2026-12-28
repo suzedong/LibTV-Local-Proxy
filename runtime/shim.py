@@ -26,12 +26,24 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM_HOST = os.environ.get("H3_SHIM_UPSTREAM", "10.203.3.52")
 UPSTREAM_PORT = int(os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000"))
 # 主进程 spawn 时会清洗环境变量，指定实例改用 sidecar：local-h3/shim-upstream.json
 UPSTREAM_CONFIG = os.path.expanduser("~/Library/Application Support/LibTV/local-h3/shim-upstream.json")
+# 集群的其余成员。UPSTREAM_HOST/PORT 恒为「主选」——测试和旧版单值 sidecar 只改这两个
+# 全局量就能生效，不必知道集群的存在（EXTRA_UPSTREAMS 为空 = 改动前的单上游行为）。
+EXTRA_UPSTREAMS = []            # [(host, port), …]
+UPSTREAM_POLICY = "vram_free"   # vram_free | fixed（fixed = 只用主选，不探测）
+# 生产 spawn 既没有 sidecar 也没有环境变量（主进程清洗环境），靠内置集群把三张 4090 都用起来
+DEFAULT_CLUSTER = [("10.203.3.52", p) for p in (8000, 8001, 8002)]
+# 亲和表 + BACKFILLED 的落盘处（§11.1/§11.2）：shim 重启后仍能取到产物。
+# 测试用 H3_ROUTE_FILE 指到临时目录，别把回归状态写进受管目录。
+ROUTE_FILE = os.environ.get("H3_ROUTE_FILE") or os.path.join(
+    os.path.dirname(UPSTREAM_CONFIG), "shim-routes.json")
+PROBE_TTL = 2.0                 # 没有它，LibTV 每次 history 轮询都会变成三路 /queue + /system_stats
 
 OUTPUTS_DIR = None          # 来自 --output-directory
 H3_DEBUG_DIR = "/tmp/h3_probe"   # 置空即关闭取证落盘
@@ -124,7 +136,8 @@ def heartbeat(interval: float = 30.0) -> None:
     """没有心跳，「空闲」和「死了」在 TUI 上就永远分不清。"""
     while True:
         time.sleep(interval)
-        ev("heartbeat", dict(STATS, norm=NORM or None))
+        ev("heartbeat", dict(STATS, norm=NORM or None,
+                             cluster=[_key(u) for u in cluster()], policy=UPSTREAM_POLICY))
 
 
 def u32be(n: int) -> bytes:
@@ -176,15 +189,20 @@ def read_bootstrap() -> dict:
 
 
 def fetch_nodes() -> list:
-    try:
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=15)
-        conn.request("GET", "/object_info")
-        resp = conn.getresponse()
-        body = resp.read()
-        conn.close()
-        return list(json.loads(body).keys())
-    except Exception as e:
-        ev("object_info.failed", {"err": str(e)}, "warn")
+    # 三张卡的节点集相同（同一份 ComfyUI），逐个试到第一个能答的
+    last_err = None
+    for u in cluster():
+        try:
+            conn = http.client.HTTPConnection(u[0], u[1], timeout=15)
+            conn.request("GET", "/object_info")
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            return list(json.loads(body).keys())
+        except Exception as e:
+            last_err = f"{_key(u)}: {e}"
+    if last_err:
+        ev("object_info.failed", {"err": last_err}, "warn")
         # 兜底：报告 catalog requiredNodes（升序）
         return sorted([
             "BasicGuider", "BasicScheduler", "CLIPLoader", "ComfyMathExpression",
@@ -218,18 +236,262 @@ SIGNED_HEADERS = {
 
 
 def _apply_upstream_config():
-    """sidecar 优先于环境变量，用于指定跑在哪台 4090 上。"""
-    global UPSTREAM_HOST, UPSTREAM_PORT
+    """上游集合：sidecar > 环境变量 > 内置集群。
+
+    sidecar 两种形态都吃：
+      旧 {"host":…,"port":…}            → 钉死单实例（policy 自动 fixed）
+      新 {"upstreams":[{host,port},…],
+          "policy":"vram_free"|"fixed"} → 集群
+    显式给了 H3_SHIM_UPSTREAM[_PORT] 也视为「钉死单实例」——测试与被隧道进去的单机就靠这个。
+    """
+    global UPSTREAM_HOST, UPSTREAM_PORT, EXTRA_UPSTREAMS, UPSTREAM_POLICY
+    pinned = bool(os.environ.get("H3_SHIM_UPSTREAM") or os.environ.get("H3_SHIM_UPSTREAM_PORT"))
+    cfg = None
     try:
         with open(UPSTREAM_CONFIG, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
     except FileNotFoundError:
-        return
+        cfg = None
     except Exception as e:
         ev("upstream_config.error", {"path": UPSTREAM_CONFIG, "err": str(e)}, "warn")
+    if isinstance(cfg, dict):
+        ups = cfg.get("upstreams")
+        if isinstance(ups, list) and ups:
+            EXTRA_UPSTREAMS = []
+            for i, item in enumerate(ups):
+                try:
+                    h, p = str(item["host"]), int(item["port"])
+                except Exception:
+                    ev("upstream_config.error", {"path": UPSTREAM_CONFIG, "entry": item}, "warn")
+                    continue
+                if i == 0:
+                    UPSTREAM_HOST, UPSTREAM_PORT = h, p
+                elif (h, p) != (UPSTREAM_HOST, UPSTREAM_PORT):
+                    EXTRA_UPSTREAMS.append((h, p))
+            UPSTREAM_POLICY = str(cfg.get("policy") or "vram_free")
+            return
+        UPSTREAM_HOST = str(cfg.get("host") or UPSTREAM_HOST)
+        UPSTREAM_PORT = int(cfg.get("port") or UPSTREAM_PORT)
+        EXTRA_UPSTREAMS = []
+        UPSTREAM_POLICY = "fixed"
         return
-    UPSTREAM_HOST = str(cfg.get("host") or UPSTREAM_HOST)
-    UPSTREAM_PORT = int(cfg.get("port") or UPSTREAM_PORT)
+    if pinned:
+        EXTRA_UPSTREAMS = []
+        UPSTREAM_POLICY = "fixed"
+        return
+    # 生产形态：主进程清洗了环境，也没有 sidecar → 默认就是三张卡
+    UPSTREAM_HOST, UPSTREAM_PORT = DEFAULT_CLUSTER[0]
+    EXTRA_UPSTREAMS = list(DEFAULT_CLUSTER[1:])
+    UPSTREAM_POLICY = os.environ.get("H3_SHIM_UPSTREAM_POLICY", "vram_free")
+
+
+# ---- 集群选路与实例亲和（DESIGN §11.1）------------------------------------
+# 只决定「这次请求发到哪个实例」：不改 graph、不改产物名、不注册节点，
+# 所以 attestation / graphDigest / 完成凭证链完全不受影响。
+# 探测只读 GET /queue 与 GET /system_stats —— 绝不 POST launch_comfyui / stop_comfyui。
+
+def _key(u) -> str:
+    return f"{u[0]}:{u[1]}"
+
+
+def cluster() -> list:
+    """主选恒取 UPSTREAM_HOST/PORT，其余成员追加在后。"""
+    return [(UPSTREAM_HOST, UPSTREAM_PORT)] + [tuple(u) for u in EXTRA_UPSTREAMS]
+
+
+# 亲和表：prompt_id / client_id / 产物坐标 / 输入素材在哪个实例上 → 实例
+_state_lock = threading.RLock()
+STATE = {"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}, "backfilled": []}
+
+
+def _in_cluster(k: str):
+    for u in cluster():
+        if _key(u) == k:
+            return u
+    return None
+
+
+def _lookup(table: str, k: str):
+    with _state_lock:
+        u = _in_cluster(STATE[table].get(k))
+    if u is None:
+        with _state_lock:
+            STATE[table].pop(k, None)
+    return u
+
+
+def _bind(table: str, k: str, u) -> None:
+    if not k or u is None:
+        return
+    with _state_lock:
+        STATE[table][k] = _key(u)
+    _save_state()
+
+
+def find_prompt(prompt_id: str):
+    return _lookup("prompts", prompt_id)
+
+
+def find_client(client_id: str):
+    return _lookup("clients", client_id)
+
+
+def find_artifact(subfolder: str, filename: str):
+    return _lookup("artifacts", f"{subfolder}/{filename}")
+
+
+def bind_prompt(prompt_id: str, u) -> None:
+    _bind("prompts", prompt_id, u)
+
+
+def bind_client(client_id: str, u) -> None:
+    _bind("clients", client_id, u)
+
+
+def bind_artifact(subfolder: str, filename: str, u) -> None:
+    _bind("artifacts", f"{subfolder}/{filename}", u)
+
+
+def note_asset(filename: str, u) -> None:
+    """记下「这个实例上确实有叫这个名字的输入素材」。
+    ComfyUI 撞名会静默改名（name_0001.png），三实例各存各的 → 选路必须只挑持有原件的那个。"""
+    if not filename or u is None:
+        return
+    with _state_lock:
+        hosts = STATE["assets"].setdefault(filename, [])
+        if _key(u) not in hosts:
+            hosts.append(_key(u))
+    _save_state()
+
+
+def _asset_hosts(names) -> list:
+    with _state_lock:
+        tables = {n: list(STATE["assets"].get(n) or []) for n in names}
+    return [u for u in cluster() if all(_key(u) in tables[n] for n in names if tables[n])]
+
+
+def _load_state() -> None:
+    """重启后亲和表与「已回写」集合必须活着，否则 /history 未命中、产物重复下载。"""
+    global BACKFILLED
+    try:
+        with open(ROUTE_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return
+    except Exception as exc:
+        ev("routes.load_error", {"path": ROUTE_FILE, "err": str(exc)}, "warn")
+        return
+    if isinstance(raw, dict):
+        with _state_lock:
+            for k in ("prompts", "clients", "artifacts", "assets"):
+                if isinstance(raw.get(k), dict):
+                    STATE[k] = raw[k]
+            if isinstance(raw.get("backfilled"), list):
+                BACKFILLED = {tuple(x) for x in raw["backfilled"]
+                              if isinstance(x, (list, tuple)) and len(x) == 2}
+        ev("routes.loaded", {"path": ROUTE_FILE, "prompts": len(STATE["prompts"]),
+                             "clients": len(STATE["clients"]), "backfilled": len(BACKFILLED)})
+
+
+def _save_state() -> None:
+    """小文件 + 原子替换；按插入序剪掉最早绑定的条目，防止无限膨胀。"""
+    with _state_lock:
+        if not any(STATE[k] for k in ("prompts", "clients", "artifacts", "assets")) and not BACKFILLED:
+            return  # 什么都没路由过就别在受管目录里留文件（测试与纯函数调用不该污染现场）
+        for table, cap in (("prompts", 500), ("clients", 64), ("artifacts", 500), ("assets", 200)):
+            STATE[table] = dict(list(STATE[table].items())[-cap:])
+        STATE["backfilled"] = sorted(BACKFILLED)
+        blob = json.dumps(STATE, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    try:
+        d = os.path.dirname(ROUTE_FILE)
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".shim-routes-", dir=d)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ROUTE_FILE)
+    except OSError as exc:
+        ev("routes.save_error", {"path": ROUTE_FILE, "err": str(exc)}, "warn")
+
+
+_probe_lock = threading.Lock()
+_PROBE = {"ts": 0.0, "data": {}}
+
+
+def _get_json(u, path: str, timeout: float = 4.0):
+    try:
+        conn = http.client.HTTPConnection(u[0], u[1], timeout=timeout)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return json.loads(body) if resp.status == 200 else None
+    except Exception:
+        return None
+
+
+def _probe(force: bool = False) -> dict:
+    """每个实例 {"reachable","idle","vram_free"}；并发探、带 TTL。"""
+    now = time.time()
+    with _probe_lock:
+        if not force and now - _PROBE["ts"] < PROBE_TTL:
+            return _PROBE["data"]
+
+        def one(u):
+            q = _get_json(u, "/queue")
+            s = _get_json(u, "/system_stats")
+            if q is None or s is None:
+                return _key(u), {"reachable": False, "idle": False, "vram_free": 0}
+            busy = len(q.get("queue_pending") or []) + len(q.get("queue_running") or [])
+            devs = s.get("devices") or []
+            vram = devs[0].get("vram_free") if devs and isinstance(devs[0], dict) else 0
+            return _key(u), {"reachable": True, "idle": busy == 0, "vram_free": int(vram or 0)}
+
+        with ThreadPoolExecutor(max_workers=max(1, len(cluster()))) as pool:
+            data = dict(pool.map(one, cluster()))
+        _PROBE["ts"] = now
+        _PROBE["data"] = data
+        return data
+
+
+def _graph_assets(obj: dict) -> list:
+    """graph 里 LoadImage/LoadVideo/LoadAudio 引用的输入文件名 —— 选路时要求实例确实持有它们。"""
+    graph = obj.get("prompt") if isinstance(obj, dict) else None
+    if not isinstance(graph, dict):
+        return []
+    names = set()
+    for node in graph.values():
+        if not isinstance(node, dict) or node.get("class_type") not in ("LoadImage", "LoadVideo", "LoadAudio"):
+            continue
+        for v in (node.get("inputs") or {}).values():
+            if isinstance(v, str) and "." in v:
+                names.add(v)
+    return sorted(names)
+
+
+def _pick(assets=(), sticky=None, reason: str = "") -> tuple:
+    """vram_free：先滤掉没有输入素材的实例，再优先空闲（queue 为空），再比显存。
+    fixed / 单上游：直接用主选，不产生任何探测流量。"""
+    cs = cluster()
+    if len(cs) == 1 or UPSTREAM_POLICY == "fixed":
+        return sticky or cs[0]
+    cands = _asset_hosts(assets) or cs
+    if sticky is not None and any(_key(u) == _key(sticky) for u in cands):
+        return sticky
+    pr = _probe()
+    live = [u for u in cands if pr.get(_key(u), {}).get("reachable")]
+    if not live:
+        ev("upstream.unreachable", {"reason": reason, "cluster": [_key(u) for u in cs]}, "warn")
+        return cands[0]
+    pool = [u for u in live if pr[_key(u)]["idle"]] or live
+    best = max(pool, key=lambda u: pr[_key(u)]["vram_free"])
+    if reason:
+        ev("route.selected", {"reason": reason, "upstream": _key(best), "policy": UPSTREAM_POLICY,
+                              "assets": list(assets) or None,
+                              "candidates": {k: (v["idle"], v["vram_free"] // (1024 ** 2))
+                                             for k, v in pr.items()}})
+    return best
+
 
 
 def _output_items(hist: dict):
@@ -320,8 +582,32 @@ def _normalize_upload(data: bytes) -> bytes:
     return json.dumps(keep).encode("utf-8") if keep != obj else data
 
 
-def _backfill_outputs(data: bytes):
-    """把远端产物落到受管 outputs 目录，主进程只认本地普通文件（nlink==1）。"""
+_backfill_lock = threading.Lock()
+_backfill_guards = {}     # 命名空间目录 → Lock；ThreadingHTTPServer 下并发写同一目录会破坏
+                          # 「目录内恰好 1 个文件」和 os.replace 的原子性（§11.2）
+
+
+def _guard(target_dir: str):
+    with _backfill_lock:
+        return _backfill_guards.setdefault(target_dir, threading.Lock())
+
+
+def _fetch_view(u, subfolder: str, filename: str):
+    query = "/view?type=output&filename=" + urllib.parse.quote(filename)
+    if subfolder:
+        query += "&subfolder=" + urllib.parse.quote(subfolder)
+    conn = http.client.HTTPConnection(u[0], u[1], timeout=300)
+    conn.request("GET", query)
+    resp = conn.getresponse()
+    blob = resp.read()
+    status = resp.status
+    conn.close()
+    return status, blob
+
+
+def _backfill_outputs(data: bytes, u=None):
+    """把远端产物落到受管 outputs 目录，主进程只认本地普通文件（nlink==1）。
+    产物只存在于跑出它的那个实例 → 按亲和表取，取不到再轮询其余实例（§11.1）。"""
     if not OUTPUTS_DIR:
         return
     try:
@@ -334,22 +620,33 @@ def _backfill_outputs(data: bytes):
         key = (subfolder, filename)
         if key in BACKFILLED:
             continue
+        bound = find_artifact(subfolder, filename) or u
+        order, seen = [], set()
+        for cand in ([bound] if bound else []) + cluster():
+            if cand is not None and _key(cand) not in seen:
+                seen.add(_key(cand))
+                order.append(cand)
         target_dir = os.path.join(OUTPUTS_DIR, subfolder) if subfolder else OUTPUTS_DIR
         target = os.path.join(target_dir, filename)
-        if os.path.isfile(target):
-            BACKFILLED.add(key)
-            continue
-        query = "/view?type=output&filename=" + urllib.parse.quote(filename)
-        if subfolder:
-            query += "&subfolder=" + urllib.parse.quote(subfolder)
-        try:
-            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300)
-            conn.request("GET", query)
-            resp = conn.getresponse()
-            blob = resp.read()
-            conn.close()
-            if resp.status != 200 or not blob:
-                ev("output.fetch_failed", {"filename": filename, "status": resp.status}, "warn")
+        with _guard(target_dir):
+            if os.path.isfile(target):
+                BACKFILLED.add(key)
+                _save_state()
+                continue
+            blob, src = None, None
+            for cand in order:
+                try:
+                    status, got = _fetch_view(cand, subfolder, filename)
+                except Exception as e:
+                    ev("output.backfill_error", {"filename": filename, "upstream": _key(cand),
+                                                 "err": str(e)}, "warn")
+                    continue
+                if status == 200 and got:
+                    blob, src = got, cand
+                    break
+                ev("output.fetch_failed", {"filename": filename, "status": status,
+                                           "upstream": _key(cand)}, "warn")
+            if blob is None:
                 continue
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
             # 临时文件放在 outputs 之外，避免破坏「命名空间内唯一文件」校验
@@ -359,11 +656,10 @@ def _backfill_outputs(data: bytes):
             os.chmod(tmp, 0o600)
             os.replace(tmp, target)
             BACKFILLED.add(key)
+            bind_artifact(subfolder, filename, src)
             STATS["backfilled"] += 1
-            ev("output.backfilled", {"target": target, "bytes": len(blob),
+            ev("output.backfilled", {"target": target, "bytes": len(blob), "upstream": _key(src),
                                      "sha8": hashlib.sha256(blob).hexdigest()[:8]})
-        except Exception as e:
-            ev("output.backfill_error", {"filename": filename, "err": str(e)}, "warn")
 
 
 
@@ -379,39 +675,169 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
 
-    def _proxy(self, body: bytes):
-        path = self.path.split("?")[0]
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300)
-        headers = {k: v for k, v in self.headers.items()
-                   if k.lower() not in SIGNED_HEADERS and k.lower() not in ("host", "connection", "upgrade")}
+    def _reply(self, status: int, reason, hdrs, data: bytes):
+        # Content-Length 必须自己算：keep-alive 语义是 §3.3 绑定连接的前提
+        self.send_response(status, reason)
+        for k, v in hdrs:
+            if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _roundtrip(self, u, body: bytes):
+        """一次上游往返（转发前剥掉 6 个签名头）→ (status, reason, headers, data)。"""
+        conn = http.client.HTTPConnection(u[0], u[1], timeout=300)
         try:
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in SIGNED_HEADERS
+                       and k.lower() not in ("host", "connection", "upgrade")}
             conn.request(self.command, self.path, body=body or None, headers=headers)
             resp = conn.getresponse()
-            data = resp.read()
+            return resp.status, resp.reason, resp.getheaders(), resp.read()
+        finally:
+            conn.close()
+
+    def _probe_history(self, pid: str):
+        """亲和表未命中（shim 重启过）：并发问每个实例「这个 prompt 在你那儿吗」，
+        取首个含该 key 者 —— history 是实例本地的，猜错就是永远 pending。"""
+        def one(u):
+            d = _get_json(u, "/history/" + urllib.parse.quote(pid), timeout=10)
+            return u if isinstance(d, dict) and d.get(pid) else None
+        with ThreadPoolExecutor(max_workers=max(1, len(cluster()))) as pool:
+            for hit in pool.map(one, cluster()):
+                if hit is not None:
+                    return hit
+        return None
+
+    def _route(self, path: str, body: bytes) -> tuple:
+        """这次请求该发给哪个实例；顺带把 client_id 记进 self._cid 供提交后绑定。"""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        self._cid = (qs.get("clientId") or qs.get("client_id") or [""])[0]
+        if self.command == "POST" and path == "/prompt":
+            try:
+                obj = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                obj = {}
+            self._cid = str(obj.get("client_id") or self._cid)
+            return _pick(assets=_graph_assets(obj), sticky=find_client(self._cid), reason="prompt")
+        if self.command == "GET" and path.startswith("/history/"):
+            pid = path[len("/history"):].strip("/")
+            u = find_prompt(pid)
+            if u is None:
+                u = self._probe_history(pid)
+                if u is not None:
+                    bind_prompt(pid, u)
+                    ev("history.route_recovered", {"prompt_id": pid, "upstream": _key(u)})
+            return u or _pick(reason="history-miss")
+        if path == "/view":
+            sub = (qs.get("subfolder") or [""])[0]
+            fn = (qs.get("filename") or [""])[0]
+            self._artifact = (sub, fn)
+            return find_artifact(sub, fn) or _pick(reason="view")
+        # 其余（/object_info、/extensions、裸 /history…）跟着当前会话走，保证同一实例视角
+        return find_client(self._cid) or _pick()
+
+    def _fanout_upload(self, body: bytes):
+        """上传时还不知道后面会选哪个实例，而输入素材必须存在于真正跑图的那个
+        → 每个实例都存一份，并把「哪个实例确实持有这个文件名」记进亲和表。
+        ComfyUI 撞名会静默改名（name_0001.png），三实例各存各的 → 只认名字对得上的。"""
+        def one(u):
+            try:
+                return (u,) + self._roundtrip(u, body)
+            except OSError as exc:
+                return (u, 502, "Bad Gateway", [], str(exc).encode())
+        with ThreadPoolExecutor(max_workers=max(1, len(cluster()))) as pool:
+            outs = {_key(r[0]): r for r in pool.map(one, cluster())}
+        ok = [v for v in outs.values() if v[1] == 200]
+        if not ok:
+            STATS["upstream_errors"] += 1
+            ev("upstream.error", {"method": "POST", "path": "/upload", "err": "所有实例都失败",
+                                  "cluster": [_key(u) for u in cluster()]}, "error")
+        names = {}
+        for u, st, _reason, _hdrs, data in outs.values():
+            if st != 200:
+                continue
+            try:
+                nm = json.loads(data.decode("utf-8")).get("name")
+            except Exception:
+                nm = None
+            if nm:
+                note_asset(str(nm), u)
+                names.setdefault(str(nm), []).append(_key(u))
+        if len(names) > 1:
+            ev("upload.name_divergence", {"names": names}, "warn")
+        u, status, reason, hdrs, data = (ok or list(outs.values()))[0]
+        raw = data
+        data = _normalize_upload(data)
+        STATS["requests"] += 1
+        STATS["uploads"] += 1
+        STATS["last_path"], STATS["last_status"] = "upload", status
+        if H3_DEBUG_DIR:
+            _dump(os.path.join(H3_DEBUG_DIR, "upload_raw.json"), raw)
+            _dump(os.path.join(H3_DEBUG_DIR, "upload.json"), data)
+        if raw != data:
+            ev("upload.normalized", {"status": status,
+                                     "dropped_keys": NORM.get("upload_dropped_keys"),
+                                     "asset_dropped": NORM.get("upload_asset_dropped")})
+        ev("http.request", {"method": "POST", "path": "upload", "status": status,
+                            "upstream": _key(u), "fanout": sorted(outs)})
+        self._reply(status, reason, hdrs, data)
+
+    def _history_all(self):
+        """裸 /history 在多实例下必须聚合，否则 LibTV 只看得到一张卡的历史。"""
+        merged = {}
+        for u in cluster():
+            d = _get_json(u, self.path, timeout=30)
+            if isinstance(d, dict):
+                for pid in d:
+                    bind_prompt(pid, u)
+                merged.update(d)
+        data = _normalize_history(json.dumps(merged).encode("utf-8"))
+        STATS["requests"] += 1
+        STATS["history_polls"] += 1
+        STATS["last_path"], STATS["last_status"] = "history", 200
+        _backfill_outputs(data)
+        ev("http.request", {"method": "GET", "path": "history", "status": 200,
+                            "entries": len(merged), "cluster": [_key(u) for u in cluster()]})
+        self._reply(200, "OK", [("Content-Type", "application/json")], data)
+
+    def _proxy(self, body: bytes, u: tuple):
+        path = self.path.split("?")[0]
+        try:
+            status, reason, hdrs, data = self._roundtrip(u, body)
         except OSError as exc:
             STATS["upstream_errors"] += 1
             ev("upstream.error", {"method": self.command, "path": path, "err": str(exc),
-                                  "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"}, "error")
+                                  "upstream": _key(u)}, "error")
             raise
         cls = _path_class(path)
         STATS["requests"] += 1
-        STATS["last_path"], STATS["last_status"] = cls, resp.status
+        STATS["last_path"], STATS["last_status"] = cls, status
         if H3_DEBUG_DIR and self.command == "POST" and path == "/prompt":
             _dump(os.path.join(H3_DEBUG_DIR, "prompt.json"), body)
         if H3_DEBUG_DIR and self.command == "GET" and path.startswith("/history/"):
             _dump(os.path.join(H3_DEBUG_DIR, "history.json"), data)
+        # /view：产物坐标的亲和丢了（重启过 / 表被剪）就按其余实例轮询补一次；
+        # 取到了就把坐标绑到真正持有它的实例，后续预览不再重复探测
+        if cls == "view":
+            sub, fn = getattr(self, "_artifact", ("", ""))
+            if status != 200:
+                for other in cluster():
+                    if _key(other) == _key(u):
+                        continue
+                    try:
+                        st2, r2, h2, d2 = self._roundtrip(other, body)
+                    except OSError:
+                        continue
+                    if st2 == 200 and d2:
+                        status, reason, hdrs, data, u = st2, r2, h2, d2, other
+                        ev("view.route_recovered", {"filename": fn, "upstream": _key(other)})
+                        break
+            if fn and status == 200:
+                bind_artifact(sub, fn, u)
         # 归一化必须与调试落盘解耦：关掉取证时契约照样要守
-        if cls == "upload":
-            raw = data
-            data = _normalize_upload(data)
-            if H3_DEBUG_DIR:
-                _dump(os.path.join(H3_DEBUG_DIR, "upload_raw.json"), raw)
-                _dump(os.path.join(H3_DEBUG_DIR, "upload.json"), data)
-            STATS["uploads"] += 1
-            if raw != data:
-                ev("upload.normalized", {"status": resp.status,
-                                         "dropped_keys": NORM.get("upload_dropped_keys"),
-                                         "asset_dropped": NORM.get("upload_asset_dropped")})
         if self.command == "GET" and path.startswith("/history"):
             STATS["history_polls"] += 1
             raw = data
@@ -420,8 +846,8 @@ class Handler(BaseHTTPRequestHandler):
                 ev("history.normalized", {"dropped_keys": NORM.get("history_dropped_keys"),
                                           "bytes": len(raw) - len(data)})
         # 产物必须在主进程读到 completed 历史之前落到本地磁盘
-        if self.command == "GET" and resp.status == 200 and self.path.split("?")[0].startswith("/history"):
-            _backfill_outputs(data)
+        if self.command == "GET" and status == 200 and path.startswith("/history"):
+            _backfill_outputs(data, u)
         if cls == "prompt":
             pid = None
             try:
@@ -430,24 +856,21 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             STATS["prompts"] += 1
             STATS["last_prompt_id"] = pid
-            ev("prompt.submitted" if resp.status == 200 else "prompt.rejected",
-               {"prompt_id": pid, "status": resp.status}, "info" if resp.status == 200 else "error")
-        ev("http.request", {"method": self.command, "path": cls, "status": resp.status,
-                            "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"})
-        self.send_response(resp.status, resp.reason)
-        for k, v in resp.getheaders():
-            if k.lower() in ("transfer-encoding", "connection", "content-length"):
-                continue
-            self.send_header(k, v)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-        conn.close()
+            if status == 200 and pid:
+                bind_prompt(str(pid), u)
+                bind_client(self._cid, u)     # 之后 /ws、/history、/view 都回到这个实例
+            ev("prompt.submitted" if status == 200 else "prompt.rejected",
+               {"prompt_id": pid, "status": status, "upstream": _key(u)},
+               "info" if status == 200 else "error")
+        ev("http.request", {"method": self.command, "path": cls, "status": status,
+                            "upstream": _key(u)})
+        self._reply(status, reason, hdrs, data)
 
     # ---- routes --------------------------------------------------------
     def _handle(self):
         path = self.path.split("?")[0]
         body = self._read_body()
+        self._cid = ""
 
         if path == "/.libtv/h3/challenge":
             STATS["challenges"] += 1
@@ -466,12 +889,33 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/system_stats":
+            # qu() 只看 devices[0]/os/python 这几项；取哪个实例都行，但要取「当前最优」那个，
+            # 并且保留它的真实显存数字便于观察。改写只碰 §3.5 那 4 个字段。
             STATS["system_stats"] += 1
-            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=15)
-            conn.request("GET", self.path)
-            resp = conn.getresponse()
-            data = rewrite_system_stats(resp.read())
-            conn.close()
+            chosen = _pick()
+            order = [chosen] + [x for x in cluster() if _key(x) != _key(chosen)]
+            data = None
+            for u in order:
+                try:
+                    conn = http.client.HTTPConnection(u[0], u[1], timeout=15)
+                    conn.request("GET", self.path)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    conn.close()
+                    if resp.status == 200:
+                        data = rewrite_system_stats(raw)
+                        STATS["last_path"], STATS["last_status"] = "system_stats", 200
+                        ev("http.request", {"method": "GET", "path": "system_stats", "status": 200,
+                                            "upstream": _key(u)})
+                        break
+                except OSError as exc:
+                    STATS["upstream_errors"] += 1
+                    ev("upstream.error", {"method": "GET", "path": "system_stats", "err": str(exc),
+                                          "upstream": _key(u)}, "error")
+            if data is None:
+                STATS["last_path"], STATS["last_status"] = "system_stats", 502
+                self.send_error(502)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -479,7 +923,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
-        self._proxy(body)
+        if path.startswith("/upload"):
+            self._fanout_upload(body)
+            return
+
+        if self.command == "GET" and path == "/history" and len(cluster()) > 1:
+            self._history_all()
+            return
+
+        self._proxy(body, self._route(path, body))
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _handle
 
@@ -511,9 +963,14 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _ws_tunnel(self):
-        s = SESSION
+        # WS 升级时拿不到 prompt_id，只能靠 clientId 认会话 → 这里就是亲和绑定的起点
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        cid = (qs.get("clientId") or qs.get("client_id") or [""])[0]
+        u = find_client(cid) or _pick(reason="ws")
+        bind_client(cid, u)
+        ev("ws.routed", {"client": cid[:8], "upstream": _key(u)})
         # 转发 upgrade 请求（剥离签名头）
-        upstream = socket.create_connection((UPSTREAM_HOST, UPSTREAM_PORT), timeout=15)
+        upstream = socket.create_connection((u[0], u[1]), timeout=15)
         lines = [f"{self.command} {self.path} HTTP/1.1"]
         for k, v in self.headers.items():
             if k.lower() in SIGNED_HEADERS or k.lower() in ("host",):
@@ -522,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = "Upgrade"
             lines.append(f"{k}: {v}")
         if not any(h.lower() == "host" for h in []):
-            lines.insert(1, f"Host: {UPSTREAM_HOST}:{UPSTREAM_PORT}")
+            lines.insert(1, f"Host: {_key(u)}")
         upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
 
         # 读上游 101 响应头
@@ -573,6 +1030,7 @@ def main():
         if a == "--output-directory" and i + 1 < len(argv):
             OUTPUTS_DIR = argv[i + 1]
     _apply_upstream_config()
+    cluster_note = [_key(u) for u in cluster()]
     if H3_DEBUG_DIR:
         try:
             os.makedirs(H3_DEBUG_DIR, exist_ok=True)
@@ -583,7 +1041,9 @@ def main():
         sys.stderr = open(ERR_PATH, "a", buffering=1)   # traceback 兜底；事件流另走 h3-shim.log
     except OSError:
         pass
+    _load_state()   # 亲和表 + 已回写集合跨进程活着：重启后仍能取到产物、不重复下载
     ev("start", {"pid": os.getpid(), "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+                 "cluster": cluster_note, "policy": UPSTREAM_POLICY, "routes": ROUTE_FILE,
                  "outputs": OUTPUTS_DIR, "debug_dir": H3_DEBUG_DIR,
                  # 主进程 spawn 时一定给 --output-directory；没有它就是我方手工/测试起的。
                  # ctl explain 靠这个标记把非生产事件从证据里剔除（手工 shim 会与受管实例抢同一个 local-h3）

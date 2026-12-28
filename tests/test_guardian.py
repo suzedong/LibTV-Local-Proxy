@@ -105,6 +105,8 @@ def main():
         pass_fds=(3,),
         env={**os.environ, "H3_SHIM_UPSTREAM": os.environ.get("H3_SHIM_UPSTREAM", "10.203.3.52"),
              "H3_SHIM_UPSTREAM_PORT": os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000"),
+             # 亲和表也不能进受管 local-h3：真 shim 重启后会把这些测试路由当回事
+             "H3_ROUTE_FILE": os.path.join(log_dir, "h3_test_routes.json"),
              "H3_LOG_DIR": log_dir},
     )
     os.close(rep_w0)

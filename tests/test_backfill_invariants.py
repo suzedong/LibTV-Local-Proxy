@@ -20,6 +20,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 测试事件绝不能进生产日志（explain 会把它们当生产证据）；必须在 import shim 之前设
 os.environ.setdefault("H3_LOG_DIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs"))
+# 亲和表也一样：绝不能把测试路由写进受管 local-h3（真 shim 重启后会当回事）
+os.environ.setdefault("H3_ROUTE_FILE",
+                      os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_routes.json"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime"))
 import shim
 
@@ -77,10 +80,13 @@ class _Case:
         self.outputs = os.path.join(self.root, "outputs")
         os.makedirs(self.outputs, mode=0o700)
         self.saved = (shim.OUTPUTS_DIR, shim.BACKFILLED, shim.UPSTREAM_HOST,
-                      shim.UPSTREAM_PORT, shim.tempfile.mkstemp)
+                      shim.UPSTREAM_PORT, shim.tempfile.mkstemp, shim.ROUTE_FILE,
+                      list(shim.EXTRA_UPSTREAMS))
         shim.OUTPUTS_DIR = self.outputs
         shim.BACKFILLED = set()
         shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = "127.0.0.1", server.port
+        shim.ROUTE_FILE = os.path.join(self.root, "shim-routes.json")
+        shim.EXTRA_UPSTREAMS = []
         self.mkstemp_dirs = []
         real = tempfile.mkstemp
 
@@ -99,6 +105,7 @@ class _Case:
     def close(self):
         shim.tempfile = self._real_tempfile
         shim.OUTPUTS_DIR, shim.BACKFILLED, shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = self.saved[:4]
+        shim.ROUTE_FILE, shim.EXTRA_UPSTREAMS = self.saved[5], list(self.saved[6])
         for dirpath, _dirs, files in os.walk(self.root):
             for f in files:
                 os.unlink(os.path.join(dirpath, f))

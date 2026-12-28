@@ -199,7 +199,12 @@ def main() -> int:
         rows.extend(rt if isinstance(rt, list) else [rt])
 
     for target, rows in targets.items():
-        bad = [r for r in rows if r["status"] not in ("PATCHED", "PATCHABLE", "OK")]
+        # runtime 行是「部署态」信号（受管 shim ≠ 工作区 shim），不是补丁锚点漂移：
+        # 它由 ctl build 末尾的 deploy_shim 消除。把它算进漂移会让文档规定的
+        # 「改 runtime/shim.py → ctl build」死锁（build 永远进不到部署那一步）。
+        bad = [r for r in rows if r["scope"] != "runtime"
+               and r["status"] not in ("PATCHED", "PATCHABLE", "OK")]
+        pending = [r for r in rows if r["scope"] == "runtime" and r["status"] != "OK"]
         drift += len(bad)
         if not args.json:
             print(f"\n目标：{target}   版本：{app_version_for(target) or '未知'}")
@@ -209,7 +214,9 @@ def main() -> int:
                       f" old={r['old']} new={r['new']}{extra}")
             print(("无漂移。" if not bad else f"❌ {len(bad)} 处漂移：补丁需重写（DESIGN.md §6）。")
                   + ("  全部锚点未打补丁 → 可重放 patch_asar.py。"
-                     if all(r["status"] == "PATCHABLE" for r in rows if r["scope"] != "runtime") else ""))
+                     if all(r["status"] == "PATCHABLE" for r in rows if r["scope"] != "runtime") else "")
+                  + ("\n   ↳ 受管 shim ≠ 工作区 shim：待部署（ctl build 打包后会部署并 pkill 重载），"
+                     "不阻断本次构建" if pending else ""))
 
     snap = {"app_version": next((app_version_for(t) for t in asars if app_version_for(t)), None),
             "targets": {t: {"sha256": sha256_file(t) if t.endswith(".asar") else None,
