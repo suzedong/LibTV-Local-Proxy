@@ -881,17 +881,20 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 python3 ctl.py design-up --prepare-only   # 只预置 current.json/.ready/userdata
 python3 ctl.py design-up                  # 预置并常驻 18188；默认上游 8000/8001/8002
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3 status [--json]
-python3 ctl.py design-h3 enable        # 可逆派生图 + featured installs；先可用 --dry-run
-python3 ctl.py design-h3 preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
-python3 ctl.py design-h3 preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
-python3 ctl.py design-h3 disable       # 只移除自有 template 映射，保留工作流文件
+python3 ctl.py design-models status-all [--json]
+python3 ctl.py design-models enable-all    # 28 个官方视频/图片/音频变体
+python3 ctl.py design-models disable-all   # 只移除自有 template 映射，保留工作流文件
+python3 ctl.py design-models preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
+python3 ctl.py design-models preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
 python3 ctl.py design-down                # 停我方反代，恢复/删除 backend-state.json
 python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-proxy 的 current/.ready
 ```
 
-2026-12-28 将命令组 `design-h3-i2v` 更名为 `design-h3`，旧名仍作为 argparse 别名可用。
-`status/enable/disable` 仍只操作原 I2V，`status-all/enable-all/disable-all` 覆盖全部 15 个视频变体。
+2026-12-28 最终移除单 I2V 的 `status/enable/disable` 和 `design-h3-i2v` 旧命令别名，
+视频阶段只保留覆盖全部 15 个官方变体的 `status-all/enable-all/disable-all`
+（随后扩为 28 个，见下）。BF16 I2V 的旧文件
+`design-h3-i2v-remote.json` 已改名为 `design-h3-full-i2v-remote.json`，featured mapping
+同步切换；迁移前 installs 备份在 `/tmp/featured-workflow-installs.before-h3-full-i2v-rename.json`。
 
 - 安装目录不是简单的 `backend-<version>`：按
   `base64url(sha256(version + NUL + buildId + NUL + target)[:4])` 计算；当前
@@ -987,10 +990,45 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   `POST /__main/comfyui/model-availability` 检查，扫描的是 `model-paths.json` 注册的本地根，
   不是远端 `/models/loras`；只部署远端时三个 template 仍为 missing。把同一份真实文件复制到
   `~/.hub/plugin-data/comfyui/h3-preflight-models/loras/` 后，bridge 返回
-  `readiness=ready / missing=[]`。最终 `ctl.py design-h3 status-all --json`：
+  `readiness=ready / missing=[]`。最终 `status-all`：
   15/15 mapped、mappingValid、graphMatches、installed、selectable、ready，
   所有 `dependencyAvailability` 均为 true。此次只验证下载、哈希、部署和依赖识别，
   未发起 LoRA 生成，不能据此声称三种 LoRA 图的采样/产物链已通过。
+- 2026-12-28 把 L2 从 15 个 H3 视频扩到 **28 个官方模板**：新增 Music 3 1 个、Qwen Image 8 个
+  （标准/Turbo × T2I/edit × int8/BF16）和 H3 Image 4 个（int8/BF16 × T2I/edit）。
+  新图的 loader 名与远端一致，因此 `swapLoaders=false`、官方 graph 原样安装；两张 H3 Image edit
+  没有 subgraph，`rootWidgets=null`。命令组随之改为 `design-models`，`*-all` 均覆盖 28 项，
+  不保留 `design-h3`/`design-h3-i2v` 旧入口。`enable-all` 实际只新增 13 项，随后
+  `preflight-enable` 为 26 个唯一依赖补齐 marker。最终 status：28/28 mapped、mappingValid、
+  graphMatches、installed、selectable、ready，preflight missing=0。
+- 同次对 8000/8001/8002 做只读 `/object_info` 核对，**本地 ready 不等于远端权重齐全**。
+  新增 13 项中可立即找到全部 loader 模型的只有：Music 3、Qwen Image 2.1 int8 edit、
+  H3 Image int8 T2I/edit。其余 9 项共缺 7 个文件；体积由 hf-mirror HEAD 取得，合计约
+  **145.51 GiB**，当时未下载：
+
+  | 缺失文件 | GiB | 影响 |
+  | --- | ---: | --- |
+  | `qwen3vl_32b_minimax_h3_bf16.safetensors` | 47.97 | H3 Image BF16 T2I/edit |
+  | `minimax_h3_image_pruned_bf16.safetensors` | 37.47 | H3 Image BF16 T2I/edit |
+  | `qwen3.5_9b_bf16.safetensors` | 17.98 | H3 Image BF16 T2I/edit |
+  | `qwen_image_2.1_bf16.safetensors` | 13.25 | Qwen BF16 T2I/edit |
+  | `qwen_image_2.1_turbo_bf16.safetensors` | 13.25 | Qwen Turbo BF16 T2I/edit |
+  | `qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors` | 8.82 | 4 个 Qwen T2I |
+  | `qwen_image_2.1_turbo_int8_convrot.safetensors` | 6.76 | 2 个 Qwen Turbo int8 |
+
+  若只补齐 int8 Qwen 的两个文件，约 **15.58 GiB**，可让标准/Turbo int8 的 T2I/edit 共 4 项
+  具备全部远端 loader 模型；BF16 与 H3 Image BF16 仍缺。上述是模型存在性核对，不是采样验证。
+  两个 int8 文件的官方 SHA-256 分别为：
+  `8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c`（7,256,787,829 B）和
+  `9182abae56fe05459840a86d22abd21f972061c92fce032630af680c8c5178d3`（9,471,072,252 B）。
+  HF 镜像当时返回 429，改用官方目录给出的 ModelScope `Comfy-Org/Qwen-Image-2.1`；
+  仍按上述官方哈希验收，不能只信文件名或 CDN 路径。随后按用户选择只补这两个 int8 文件，
+  二者的实际下载字节数与 SHA-256 均同上，校验通过后才移入
+  `C:\Users\Lenovo\ComfyUI-Shared\models\{diffusion_models,text_encoders}`；
+  8000/8001/8002 均立即识别。逐实例复核 13 项的全部 `modelDependencies` 后，
+  **7 项在三台都齐全**：Music 3、Qwen int8 标准/Turbo 的 T2I/edit、H3 Image int8 T2I/edit。
+  剩余 **6 个 BF16 变体**只缺前 5 个 BF16 文件，约 **129.93 GiB**；两个 int8 文件已不在缺口。
+  这仍是模型存在性结论，未发起图片或音频采样。
 - 2026-12-28 获明确授权后验证 internal direct run：先对
   `user:ZGVzaWduLWgzLWZ1bGwtdDJ2LXJlbW90ZS5qc29u` 做 `/workflows/preflight`，返回
   `ready=true / issues=[] / source_sha256=cdf25d49…`，默认 16:9、5 s、0.4 MP。随后只 POST 一次
@@ -1013,7 +1051,7 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 15 个官方 installs、派生图冻结与 8 个基础模型预检；真实 fal LoRA 已同时部署到远端共享目录和 Mac 桌面检查根，最终 15 项全部 installed/selectable/ready、依赖缺失为 0。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 尚未做生成验证，不要把 readiness 当生成成功 |
+| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 28 个官方 installs、派生图冻结与 26 个唯一依赖预检；真实 fal LoRA 已同时部署到远端共享目录和 Mac 桌面检查根，最终 28 项全部 installed/selectable/ready、桌面依赖缺失为 0。补入两个 Qwen int8 权重后仍有 6 个 BF16 变体缺远端权重，不能凭 ready 认定可生成。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 与新增图片/音频尚未做生成验证，不要把 readiness 当生成成功 |
 | 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |

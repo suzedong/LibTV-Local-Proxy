@@ -40,10 +40,6 @@ DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundle
 DEFAULT_UPSTREAMS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
 DEFAULT_PORT = 18188
 DEFAULT_GATEWAY = "http://127.0.0.1:8001"
-H3_WORKFLOW_ID = "template:bWluaW1heF9oM19iZjE2X2kydg"
-H3_EXPECTED_SOURCE_SHA256 = "bd893e8e1f20d57b4e348cc7ff22fb955dfdf040ae7e718c8f1b53bf33930cd1"
-H3_OFFICIAL_GRAPH_SHA256 = "e8d248bf092ad907b2b01a5f89e1cdb9081a7596d89b9d43a9e72be49d10e4d6"
-H3_LOCAL_FILENAME = "design-h3-i2v-remote.json"
 H3_MODEL_SWAPS = {
     6: ("UNETLoader", "minimax_h3_fl2va_bf16.safetensors",
         "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "unet_name"),
@@ -95,7 +91,7 @@ H3_VARIANT_ROWS = (
     ("minimax_h3_bf16_t2v", "design-h3-full-t2v-remote.json",
      "261af022c04ff9794f8f207af34e49e09e5751b6543cf274d9f6a501680d69f7",
      "5c5af12f00c88dffd48e55ef78d79fc6f5ada36e0b8fd09c9fe515d64ac6296e", 5),
-    ("minimax_h3_bf16_i2v", "design-h3-i2v-remote.json",
+    ("minimax_h3_bf16_i2v", "design-h3-full-i2v-remote.json",
      "e8d248bf092ad907b2b01a5f89e1cdb9081a7596d89b9d43a9e72be49d10e4d6",
      "bd893e8e1f20d57b4e348cc7ff22fb955dfdf040ae7e718c8f1b53bf33930cd1", 5),
     ("minimax_h3_bf16_r2v", "design-h3-full-r2v-remote.json",
@@ -114,16 +110,74 @@ H3_VARIANT_ROWS = (
 H3_VARIANTS = {
     h3_template_id(row[0]): {
         "templateName": row[0], "filename": row[1], "officialSha256": row[2],
-        "sourceSha256": row[3], "rootWidgets": row[4],
+        "sourceSha256": row[3], "rootWidgets": row[4], "swapLoaders": True,
     }
     for row in H3_VARIANT_ROWS
 }
+MEDIA_VARIANT_ROWS = [
+    ('audio_minimax_music_3', 'design-music3-t2music-remote.json',
+     '16c23300a72739f91c2747dfdee4c8d817abe1c4ab7a73595d2570ef58721bfa', 8),
+    ('image_qwen_image_2_1_t2i', 'design-qwen-image-2.1-t2i-remote.json',
+     '3193ee63ff42d872408f5356c18b15c824d6dfda89f4b9a1817189ad04a58124', 18),
+    ('image_qwen_image_2_1_image_edit', 'design-qwen-image-2.1-edit-remote.json',
+     '2816d7e0f8278897bb90f9ac4ea8b4c59a62e2e083fc207240a71592f845cb7d', 20),
+    ('image_qwen_image_2_1_turbo_t2i', 'design-qwen-image-2.1-turbo-t2i-remote.json',
+     'd760b1cde8623ec11992014fb5929fe665897ec0c7e02febda36434695721e64', 15),
+    ('image_qwen_image_2_1_turbo_image_edit', 'design-qwen-image-2.1-turbo-edit-remote.json',
+     'a4d74e94ce82430608707404afa8977586cdc75b9e6f16cd3bd6f030d007c522', 18),
+    ('image_qwen_image_2_1_t2i_bf16', 'design-qwen-image-2.1-bf16-t2i-remote.json',
+     '8e49e86cfd6dc9cb4b3eeaefb2d070e9c08b7e18ddc92520b8649d5c5fcc8eab', 18),
+    ('image_qwen_image_2_1_image_edit_bf16', 'design-qwen-image-2.1-bf16-edit-remote.json',
+     'b51c0036d54f8afd63a2c21a8055b9aa4d38616390bb3b2b9d7c87e5f32f2875', 20),
+    ('image_qwen_image_2_1_turbo_t2i_bf16', 'design-qwen-image-2.1-turbo-bf16-t2i-remote.json',
+     '9811a2d6555e82f8ec3534d845698f9d92ce27ea16ede7a408006f82cd64983b', 15),
+    ('image_qwen_image_2_1_turbo_image_edit_bf16', 'design-qwen-image-2.1-turbo-bf16-edit-remote.json',
+     'a0b83ec2fcc004cb29029d600363ae8bc08edb05ea4c995b5b18d90b19136abf', 18),
+    ('image_minimax_h3_image_t2i', 'design-h3-image-int8-t2i-remote.json',
+     '4af66d02cc1c4f7dc2152a9af497b1a15330666b8fd7695b788096ee8c1d517e', 11),
+    ('image_minimax_h3_image_edit', 'design-h3-image-int8-edit-remote.json',
+     '1595ac2d86107fe74f2fd851eea9c8d93ce85f0dfa8301a59b0f5f9f987fe71c', None),
+    ('image_minimax_h3_image_t2i_bf16', 'design-h3-image-bf16-t2i-remote.json',
+     'd1f149bceb7874d8ad329722e742e05bb46016042365585c1fefbb272a4887d7', 11),
+    ('image_minimax_h3_image_edit_bf16', 'design-h3-image-bf16-edit-remote.json',
+     '3b33db17b4f5b18c9f41c5f9950d5c657aff6a033607847c6b897953721d7de2', None),
+]
+MEDIA_VARIANTS = {
+    h3_template_id(row[0]): {
+        "templateName": row[0], "filename": row[1], "officialSha256": row[2],
+        "sourceSha256": row[2], "rootWidgets": row[3], "swapLoaders": False,
+    }
+    for row in MEDIA_VARIANT_ROWS
+}
+DESIGN_VARIANTS = {**H3_VARIANTS, **MEDIA_VARIANTS}
+MEDIA_DEPENDENCIES = (
+    ('diffusion_models', 'minimax_h3_image_pruned_bf16.safetensors'),
+    ('diffusion_models', 'minimax_h3_image_pruned_int8_convrot.safetensors'),
+    ('diffusion_models', 'minimax_music3_dit_fp16.safetensors'),
+    ('diffusion_models', 'qwen_image_2.1_bf16.safetensors'),
+    ('diffusion_models', 'qwen_image_2.1_int8_convrot.safetensors'),
+    ('diffusion_models', 'qwen_image_2.1_turbo_bf16.safetensors'),
+    ('diffusion_models', 'qwen_image_2.1_turbo_int8_convrot.safetensors'),
+    ('text_encoders', 'minimax_music3_text_encoder_pruned_int8_convrot.safetensors'),
+    ('text_encoders', 'qwen3.5_9b_bf16.safetensors'),
+    ('text_encoders', 'qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors'),
+    ('text_encoders', 'qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors'),
+    ('text_encoders', 'qwen3.5_9b_w4a8_gptq.safetensors'),
+    ('text_encoders', 'qwen3vl_32b_minimax_h3_bf16.safetensors'),
+    ('text_encoders', 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'),
+    ('text_encoders', 'qwen3vl_8b_bf16.safetensors'),
+    ('text_encoders', 'qwen3vl_8b_int8_convrot.safetensors'),
+    ('vae', 'minimax_h3_image_vae_fp16.safetensors'),
+    ('vae', 'minimax_music3_dav.safetensors'),
+    ('vae', 'qwen_image_2.1_vae_bf16.safetensors'),
+)
 H3_ALL_DEPENDENCIES = H3_OFFICIAL_DEPENDENCIES + (
     ("diffusion_models", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
     ("diffusion_models", "minimax_h3_ref2va_bf16.safetensors"),
     ("diffusion_models", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
     ("text_encoders", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
 )
+DESIGN_ALL_DEPENDENCIES = tuple(dict.fromkeys(H3_ALL_DEPENDENCIES + MEDIA_DEPENDENCIES))
 H3_PREFLIGHT_DIRNAME = "h3-preflight-models"
 H3_PREFLIGHT_MARKER = "libtv-h3-preflight-v1"
 LOG_PATH = os.path.join(DEFAULT_DATA_DIR, "design-proxy.jsonl")
@@ -189,7 +243,7 @@ def json_document(value) -> dict:
     raise DesignError("JSON 文档必须是 object 或文件路径")
 
 
-def featured_item(catalog: dict, workflow_id: str = H3_WORKFLOW_ID) -> dict:
+def featured_item(catalog: dict, workflow_id: str) -> dict:
     workflows = catalog.get("workflows")
     if workflows is None and catalog.get("id") == workflow_id:
         return catalog
@@ -201,20 +255,6 @@ def featured_item(catalog: dict, workflow_id: str = H3_WORKFLOW_ID) -> dict:
     raise DesignError(f"featured catalog 缺 {workflow_id}")
 
 
-def h3_fetch_inputs(gateway: str = DEFAULT_GATEWAY, detail_path: str = "",
-                    zh_path: str = "", en_path: str = "",
-                    workflow_id: str = H3_WORKFLOW_ID) -> tuple[dict, dict, dict]:
-    gateway = gateway.rstrip("/")
-    quoted = urllib.parse.quote(workflow_id, safe="")
-    detail = (json_document(detail_path) if detail_path else fetch_json(
-        f"{gateway}/api/comfyui/workflows/{quoted}?include_graph=true"))
-    zh = (json_document(zh_path) if zh_path else fetch_json(
-        f"{gateway}/api/comfyui/featured-workflows?locale=zh"))
-    en = (json_document(en_path) if en_path else fetch_json(
-        f"{gateway}/api/comfyui/featured-workflows?locale=en"))
-    return detail, featured_item(zh, workflow_id), featured_item(en, workflow_id)
-
-
 def _localized(zh: dict, en: dict, key: str):
     values = {}
     if isinstance(zh.get(key), str) and zh[key]:
@@ -224,8 +264,7 @@ def _localized(zh: dict, en: dict, key: str):
     return values or None
 
 
-def official_h3_metadata(zh: dict, en: dict,
-                        workflow_id: str = H3_WORKFLOW_ID) -> dict:
+def official_h3_metadata(zh: dict, en: dict, workflow_id: str) -> dict:
     """把两种语言的 API 展示项还原成 installs 需要的 Apollo definition 快照。"""
     runtime_keys = {"installed", "selectable", "readiness", "dependencyAvailability",
                     "reason", "source", "name"}
@@ -286,13 +325,14 @@ def graph_sha256(graph: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def h3_local_workflow_id(filename: str = H3_LOCAL_FILENAME) -> str:
+def h3_local_workflow_id(filename: str) -> str:
     digest = base64.urlsafe_b64encode(filename.encode("utf-8")).decode("ascii").rstrip("=")
     return "user:" + digest
 
 
-def derive_h3_graph(official: dict, root_widgets: int = 5) -> dict:
-    """只替换扩散/文本 encoder；根 subgraph 的 widgets 与采样结构原样保留。"""
+def derive_h3_graph(official: dict, root_widgets: int = 5,
+                    swap_loaders: bool = True) -> dict:
+    """H3 视频替换 encoder；图片/音频可原样保留官方图。"""
     graph = copy_json(official.get("graph"))
     if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
         raise DesignError("官方详情缺 graph.nodes")
@@ -300,6 +340,14 @@ def derive_h3_graph(official: dict, root_widgets: int = 5) -> dict:
     if not isinstance(subgraphs, list):
         raise DesignError("官方 graph.definitions.subgraphs 不是数组")
     nodes = [node for subgraph in subgraphs for node in subgraph.get("nodes") or []]
+    if not swap_loaders:
+        if root_widgets is not None:
+            subgraph_ids = {subgraph.get("id") for subgraph in subgraphs}
+            roots = [node for node in graph["nodes"] if node.get("type") in subgraph_ids]
+            if len(roots) != 1 or len(roots[0].get("widgets_values") or []) != root_widgets:
+                raise DesignError(
+                    f"官方根参数 subgraph 不是预期的 {root_widgets} widgets 布局，拒绝安装")
+        return graph
     unet_swaps = {
         "minimax_h3_fl2va_bf16.safetensors":
             "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
@@ -342,8 +390,12 @@ def copy_json(value):
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
-def h3_paths(data_dir: str, filename: str = H3_LOCAL_FILENAME) -> dict:
-    data_dir = os.path.abspath(os.path.expanduser(data_dir))
+def h3_data_dir(data_dir: str) -> str:
+    return os.path.abspath(os.path.expanduser(data_dir))
+
+
+def h3_paths(data_dir: str, filename: str) -> dict:
+    data_dir = h3_data_dir(data_dir)
     return {
         "dataDir": data_dir,
         "workflowPath": os.path.join(
@@ -355,7 +407,8 @@ def h3_paths(data_dir: str, filename: str = H3_LOCAL_FILENAME) -> dict:
 
 def enable_h3_workflow(data_dir: str, workflow_id: str, official: dict, zh: dict, en: dict,
                        apply: bool, expected_official_sha: str, expected_source_sha: str,
-                       filename: str, root_widgets: int = 5) -> dict:
+                       filename: str, root_widgets: int = 5,
+                       swap_loaders: bool = True) -> dict:
     paths = h3_paths(data_dir, filename)
     official_hash = graph_sha256(official["graph"])
     if official_hash != expected_official_sha:
@@ -365,7 +418,7 @@ def enable_h3_workflow(data_dir: str, workflow_id: str, official: dict, zh: dict
     if official.get("source_sha256") not in (None, official_hash):
         raise DesignError("官方详情 source_sha256 与 graph 重算结果不一致")
 
-    graph = derive_h3_graph(official, root_widgets)
+    graph = derive_h3_graph(official, root_widgets, swap_loaders)
     derived_hash = graph_sha256(graph)
     metadata = official_h3_metadata(zh, en, workflow_id)
     entry = {
@@ -419,16 +472,7 @@ def enable_h3_workflow(data_dir: str, workflow_id: str, official: dict, zh: dict
     return result
 
 
-def enable_h3_i2v(data_dir: str, official: dict, zh: dict, en: dict,
-                  apply: bool, expected_official_sha: str = H3_OFFICIAL_GRAPH_SHA256) -> dict:
-    variant = H3_VARIANTS[H3_WORKFLOW_ID]
-    return enable_h3_workflow(
-        data_dir, H3_WORKFLOW_ID, official, zh, en, apply, expected_official_sha,
-        H3_EXPECTED_SOURCE_SHA256, H3_LOCAL_FILENAME, variant["rootWidgets"])
-
-
-def h3_workflow_status(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
-                       filename: str = H3_LOCAL_FILENAME,
+def h3_workflow_status(data_dir: str, workflow_id: str, filename: str,
                        include_preflight: bool = True) -> dict:
     paths = h3_paths(data_dir, filename)
     result = {**paths, "workflowId": workflow_id,
@@ -463,12 +507,8 @@ def h3_workflow_status(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
     return result
 
 
-def h3_i2v_status(data_dir: str) -> dict:
-    return h3_workflow_status(data_dir)
-
-
-def disable_h3_workflow(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
-                        filename: str = H3_LOCAL_FILENAME, apply: bool = False) -> dict:
+def disable_h3_workflow(data_dir: str, workflow_id: str, filename: str,
+                        apply: bool = False) -> dict:
     paths = h3_paths(data_dir, filename)
     if not os.path.isfile(paths["installsPath"]):
         return {**paths, "workflowId": workflow_id,
@@ -485,10 +525,6 @@ def disable_h3_workflow(data_dir: str, workflow_id: str = H3_WORKFLOW_ID,
         atomic_json(paths["installsPath"], installs)
     return {**paths, "workflowId": workflow_id, "removed": True, "applied": apply,
             "workflowKept": paths["workflowPath"]}
-
-
-def disable_h3_i2v(data_dir: str, apply: bool) -> dict:
-    return disable_h3_workflow(data_dir, H3_WORKFLOW_ID, H3_LOCAL_FILENAME, apply)
 
 
 def _atomic_bytes(path: str, value: bytes) -> None:
@@ -508,7 +544,7 @@ def _atomic_bytes(path: str, value: bytes) -> None:
 
 
 def preflight_model_root(data_dir: str) -> str:
-    return os.path.join(h3_paths(data_dir)["dataDir"], H3_PREFLIGHT_DIRNAME)
+    return os.path.join(h3_data_dir(data_dir), H3_PREFLIGHT_DIRNAME)
 
 
 def preflight_placeholder_bytes() -> bytes:
@@ -545,7 +581,7 @@ def preflight_marker(path: str) -> str | None:
 
 
 def _read_preflight_config(data_dir: str) -> tuple[str, dict]:
-    path = os.path.join(h3_paths(data_dir)["dataDir"], "model-paths.json")
+    path = os.path.join(h3_data_dir(data_dir), "model-paths.json")
     config = read_json(path)
     directories = config.get("directories")
     if (config.get("schemaVersion") != 1 or not isinstance(directories, list)
@@ -556,7 +592,7 @@ def _read_preflight_config(data_dir: str) -> tuple[str, dict]:
 
 def _preflight_files(root: str) -> list[dict]:
     files = []
-    for directory, name in H3_ALL_DEPENDENCIES:
+    for directory, name in DESIGN_ALL_DEPENDENCIES:
         path = os.path.join(root, directory, name)
         state = "missing"
         if os.path.isfile(path):
@@ -581,7 +617,7 @@ def h3_preflight_status(data_dir: str) -> dict:
 
 
 def enable_h3_preflight(data_dir: str, apply: bool) -> dict:
-    data_dir = h3_paths(data_dir)["dataDir"]
+    data_dir = h3_data_dir(data_dir)
     path, config = _read_preflight_config(data_dir)
     root = preflight_model_root(data_dir)
     if os.path.islink(root):
@@ -614,7 +650,7 @@ def enable_h3_preflight(data_dir: str, apply: bool) -> dict:
 
 
 def disable_h3_preflight(data_dir: str, apply: bool) -> dict:
-    data_dir = h3_paths(data_dir)["dataDir"]
+    data_dir = h3_data_dir(data_dir)
     root = preflight_model_root(data_dir)
     path = os.path.join(data_dir, "model-paths.json")
     config = None

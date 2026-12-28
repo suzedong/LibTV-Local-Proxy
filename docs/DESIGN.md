@@ -743,11 +743,11 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 ```bash
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3 status-all [--json]
-python3 ctl.py design-h3 enable-all [--dry-run|--json]
-python3 ctl.py design-h3 disable-all [--dry-run|--json]
-python3 ctl.py design-h3 preflight-enable [--dry-run|--json]
-python3 ctl.py design-h3 preflight-disable [--dry-run|--json]
+python3 ctl.py design-models status-all [--json]
+python3 ctl.py design-models enable-all [--dry-run|--json]
+python3 ctl.py design-models disable-all [--dry-run|--json]
+python3 ctl.py design-models preflight-enable [--dry-run|--json]
+python3 ctl.py design-models preflight-disable [--dry-run|--json]
 python3 ctl.py design-down [--purge-state]
 ```
 
@@ -761,40 +761,49 @@ bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号�
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
 亲和映射只在内存，且不聚合 `/queue`、不复制上传；当前承诺边界是单 Design 编辑器/单 client。
 
-H3 的 L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的
-turbo 图。`H3_VARIANT_ROWS` 是 15 个官方 template 的唯一版本表：满血、轻量、两种 IR 2K 和
-fal LoRA，各含 T2V/I2V/R2V；每行固定官方 canonical graph SHA、注册源 SHA、本地文件名和根
-widget 数。`enable-all` 先完整预检全部派生和冲突再落盘，任一未知图或冲突都不写入。
-CLI 只有 `status-all/enable-all/disable-all/preflight-*`，不再保留单 I2V 特殊命令或旧命令别名。
-BF16 I2V 只是 15 项之一，统一使用 `design-h3-full-i2v-remote.json`，不设特殊路径。
-后续 H3 图片/音频模板继续归入 `design-h3`，不再把 `i2v` 当作整个命令组的范围。
+L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的 turbo 图。
+`DESIGN_VARIANTS` 是 **28 个官方 template** 的版本表：`H3_VARIANTS` 为 15 个视频图（满血、
+轻量、两种 IR 2K、fal LoRA，各含 T2V/I2V/R2V），`MEDIA_VARIANTS` 为 12 个图片图和
+1 个 Music 3 音频图。每行固定官方 canonical graph SHA、注册源 SHA、本地文件名、根 widget 数
+以及是否替换 loader。`enable-all` 先完整预检全部派生和冲突再落盘，任一未知图或冲突都不写入。
+CLI 统一为 `design-models`，只有 `status-all/enable-all/disable-all/preflight-*`，
+不保留单 I2V 特殊命令或旧命令别名。
 
-派生只替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va 与 BF16 CLIP 改为远端实有的
-int8/NVFP4 名称，已经是 int8/NVFP4 的图保持不变；保留采样、连线和根 widgets（普通图 5 个，
-IR 2K 图 4 个）。`graph_sha256` 记派生图哈希，installs 的 `source_sha256` 仍记注册能力要求的
-官方 raw template SHA，二者不能混用。`disable-all` 只删除本实现拥有的 template 映射并保留
-工作流文件；已有同路径异内容文件、未知官方图哈希或映射到其他 local id 时拒绝覆盖。
+H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va 与 BF16 CLIP 改为远端
+实有的 int8/NVFP4 名称，已经是 int8/NVFP4 的图保持不变；普通图根 widgets 为 5 个，IR 2K 为
+4 个。图片/音频的官方 loader 名与远端一致，`swapLoaders=false`，图原样保留；没有 subgraph 的
+图片编辑图允许 `rootWidgets=null`。`graph_sha256` 记派生图哈希，installs 的
+`source_sha256` 记注册能力要求的官方 raw template SHA，二者不能混用。`disable-all` 只删除
+本实现拥有的 28 个 template 映射并保留工作流文件；已有同路径异内容文件、未知官方图哈希或
+映射到其他 local id 时拒绝覆盖。
 
 `enable-all` 只代表 **installed**；网关另查各 template 的 `modelDependencies`。
-`preflight-enable` 在 `<data-dir>/h3-preflight-models/` 为 8 个基础模型创建带
-`libtv_h3_preflight` metadata 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
+`preflight-enable` 在 `<data-dir>/h3-preflight-models/` 为 `DESIGN_ALL_DEPENDENCIES` 中的
+26 个唯一依赖补齐带 marker 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
 `model-paths.json` 的 `directories`；原配置备份为 `model-paths.json.libtv-h3-preflight-backup`。
 它不是真实权重，只通过桌面存在/完整性检查；实际执行仍由远端提供模型。fal LoRA 不使用 marker；
 2026-12-28 已把真实 LoRA 放入 `<data-dir>/h3-preflight-models/loras/` 供桌面扫描。
-`preflight-disable` 先移除自有根目录，只删除 8 个带 marker 的基础模型，同名真实 LoRA 保留；
+`preflight-disable` 只删除带本实现 marker 的文件，同名真实文件（含 LoRA）保留；
 不会改动 `activeDirectory`。
 
 2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
 但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
 `h3-realism-people-t2v-i2v-r2v.safetensors` 为 missing。同日补齐该文件后，
-`python3 ctl.py design-h3 status-all --json` 复检为 **15/15 mapped、graphMatches、
-installed、selectable、ready，缺失依赖为空**。真实文件大小 131,229,656 B，
+随后复检为 **15/15 mapped、graphMatches、installed、selectable、ready，缺失依赖为空**。
+真实文件大小 131,229,656 B，
 sha256 `acc529601d2da117fb81179e76c56e488a3beab1171659d305f04fa3655b787e`；
 远端三台实例共享目录为 `C:\Users\Lenovo\ComfyUI-Shared\models\loras`，
 8000/8001/8002 的 `/models/loras` 均已识别。Design 桌面依赖检查扫描的是 Mac 本地注册根，
 因此同一份真实文件也必须存在于 `<data-dir>/h3-preflight-models/loras/`；仅部署远端不会让
 gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读取 catalog。
 **readiness 只证明安装与依赖齐全，不证明 LoRA 图已完成采样验证。**
+同日加入 12 个 Qwen/H3 Image 与 1 个 Music 3 后，`design-models status-all` 为
+**28/28 mapped、mappingValid、graphMatches、installed、selectable、ready**，桌面预检 missing=0。
+但三台远端 `/object_info` 只读核对显示，新增 13 项初次只有 Music 3、Qwen Image int8 edit、
+H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
+**7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体仍缺 5 个文件。
+不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `RESEARCH.md`。
+
 画布卡片的两次 `/run` 均未到达
 ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 调用
 `/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 直达成功：一次 `POST /prompt`
@@ -814,7 +823,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 | 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed`；**N1 后首跑 attempt #19**（内置三实例 + `policy=vram_free`，不再固定 `:8000`）：`route.selected{reason:"ws"}` 按 `[空闲, 显存]` 选 `:8000`（22847 MiB vs 1088/1252），`ws.routed → prompt.submitted → 每次 /history 轮询` 全程同实例，smoke 0 提醒；**attempt #20 实测**：`ctl generate` 提交 18:32:17 → `route.selected{reason:"ws"}` → `:8000`，终态 `succeeded/published/delivered=True`，产物 `4c49102f-…/video_00001_.mp4` 8,487,929 B（`0600`/nlink=1/目录内唯一/sha `50c5877a` == 事件），成片回流 `视频_11.mp4`；同一 shim 进程连做两次（#19/#20），心跳 `backfilled` 峰值升到 2；**#21 = sidecar 钉死 `:8001` + `policy=fixed`**（不探测）在只剩 1.06 GB free 的卡上真跑：`generation=3`、产物 4,011,519 B / sha `ec2db13f`、回流 `视频_12.mp4`、smoke 0 提醒 → 钉死一台这条配置路径与「显存吃紧」都不是阻断项（§11.2） | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（attempt 在飞时「发送」变「处理中」，见 §11.2） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；15 变体版本表、fl2va/ref2va 与 int8/NVFP4 loader 替换、双哈希/幂等/拒绝覆盖/只删自有映射；8 项预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；真实 fal LoRA 补齐后，15 个 H3 模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，依赖缺失为空 | 8 个基础模型占位权重只用于预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证 |
+| Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；28 个模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，桌面依赖缺失为空 | 26 个依赖的本地 marker 只用于桌面预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证；新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样，且 6 个 BF16 变体仍缺远端权重 |
 
 **仍要补的测试**：
 1. ~~`test_multi_upstream_routing.py`~~ ✅ 18 项（2026-12-28，随 §11.1 落地；后两项属 §11.2）：三个假上游

@@ -32,9 +32,8 @@
                清受管安装树 local-h3/ 需要 --purge + 非空 --i-know-what-im-doing
     design-up / design-down / design-status
                MiniMax Design L1：18188 反代与 ~/.hub 安装态；独立于 LibTV 两条通路
-    design-h3 status-all / enable-all / disable-all / preflight-enable / preflight-disable
-               H3 全部 15 个视频模板的可逆派生图、featured installs 与桌面模型预检；
-               status / enable / disable 仍只操作原 I2V；旧名 design-h3-i2v 保留为别名；
+    design-models status-all / enable-all / disable-all / preflight-enable / preflight-disable
+               全部 28 个官方视频/图片/音频模板的可逆派生图、featured installs 与桌面模型预检；
                不提交生成
 
 安全边界（§8.6 末段，每条在代码里都有断言，不靠人记住）：
@@ -2107,37 +2106,8 @@ def do_design_status(args) -> int:
     return 0
 
 
-def do_design_h3(args) -> int:
+def do_design_models(args) -> int:
     data_dir = os.path.abspath(os.path.expanduser(args.data_dir))
-    if args.action == "status":
-        result = design_proxy.h3_i2v_status(data_dir)
-        try:
-            catalog = design_proxy.fetch_json(
-                args.gateway.rstrip("/") + "/api/comfyui/featured-workflows?locale=zh")
-            item = design_proxy.featured_item(catalog)
-            result["catalog"] = {key: item.get(key) for key in (
-                "installed", "selectable", "readiness", "reason", "dependencyAvailability")}
-        except design_proxy.DesignError as exc:
-            result["catalogError"] = str(exc)
-        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else
-              f"mapped={result['mapped']} graphMatches={result['graphMatches']} "
-              f"workflow={result['workflowPath']}")
-        if not args.json and result.get("catalog"):
-            catalog = result["catalog"]
-            print(f"Design: installed={catalog.get('installed')} "
-                  f"selectable={catalog.get('selectable')} readiness={catalog.get('readiness')}")
-            if catalog.get("reason"):
-                print(f"reason: {catalog['reason']}")
-        if result.get("installsError") or result.get("workflowError"):
-            print(result.get("installsError") or result.get("workflowError"), file=sys.stderr)
-            return 1
-        preflight = result.get("preflight") or {}
-        if not args.json and preflight.get("files"):
-            print(f"Preflight root configured={preflight.get('configured')}: {preflight.get('root')}")
-            for item in preflight["files"]:
-                print(f"  {item['state']:11} {item['directory']}/{item['name']}")
-        return 0
-
     if args.action == "status-all":
         catalog = None
         try:
@@ -2148,7 +2118,7 @@ def do_design_h3(args) -> int:
         else:
             catalog_error = None
         result = {"variants": [], "catalogError": catalog_error}
-        for workflow_id, variant in design_proxy.H3_VARIANTS.items():
+        for workflow_id, variant in design_proxy.DESIGN_VARIANTS.items():
             item = design_proxy.h3_workflow_status(
                 data_dir, workflow_id, variant["filename"], include_preflight=False)
             item["templateName"] = variant["templateName"]
@@ -2164,7 +2134,7 @@ def do_design_h3(args) -> int:
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
-            print(f"H3 variants: {len(result['variants'])}")
+            print(f"Design models: {len(result['variants'])}")
             for item in result["variants"]:
                 catalog_state = item.get("catalog") or {}
                 print(f"  {item['templateName']}: mapped={item['mapped']} "
@@ -2205,8 +2175,6 @@ def do_design_h3(args) -> int:
 
     apply = not (args.dry_run or args.json)
     if args.action == "enable-all":
-        if args.official_detail:
-            raise Refused("enable-all 不支持单个 --official_detail")
         zh = (design_proxy.json_document(args.featured_zh) if args.featured_zh else
               design_proxy.fetch_json(
                   args.gateway.rstrip("/") + "/api/comfyui/featured-workflows?locale=zh"))
@@ -2214,7 +2182,7 @@ def do_design_h3(args) -> int:
               design_proxy.fetch_json(
                   args.gateway.rstrip("/") + "/api/comfyui/featured-workflows?locale=en"))
         prepared = []
-        for workflow_id, variant in design_proxy.H3_VARIANTS.items():
+        for workflow_id, variant in design_proxy.DESIGN_VARIANTS.items():
             quoted = urllib.parse.quote(workflow_id, safe="")
             official = design_proxy.fetch_json(
                 args.gateway.rstrip("/")
@@ -2224,7 +2192,7 @@ def do_design_h3(args) -> int:
                 design_proxy.featured_item(zh, workflow_id),
                 design_proxy.featured_item(en, workflow_id), False,
                 variant["officialSha256"], variant["sourceSha256"],
-                variant["filename"], variant["rootWidgets"])
+                variant["filename"], variant["rootWidgets"], variant["swapLoaders"])
             prepared.append((official, plan))
         if not apply:
             print(json.dumps({"dryRun": True, "results": [plan for _, plan in prepared]},
@@ -2232,55 +2200,34 @@ def do_design_h3(args) -> int:
             return 0
         results = []
         for official, plan in prepared:
-            variant = design_proxy.H3_VARIANTS[plan["workflowId"]]
+            variant = design_proxy.DESIGN_VARIANTS[plan["workflowId"]]
             result = design_proxy.enable_h3_workflow(
                 data_dir, plan["workflowId"], official,
                 design_proxy.featured_item(zh, plan["workflowId"]),
                 design_proxy.featured_item(en, plan["workflowId"]), True,
                 variant["officialSha256"], variant["sourceSha256"],
-                variant["filename"], variant["rootWidgets"])
+                variant["filename"], variant["rootWidgets"], variant["swapLoaders"])
             results.append(result)
             print(f"✅ {variant['templateName']}: {result['workflowPath']}")
         print(f"   已处理 {len(results)} 个变体；installs={results[0]['installsPath']}")
-        print("   LoRA 变体还需远端 h3-realism-people-t2v-i2v-r2v.safetensors；未伪造该依赖。")
+        print("   依赖是否就绪以 design-models status-all 的 catalog/dependencyAvailability 为准。")
         return 0
 
     if args.action == "disable-all":
         results = [design_proxy.disable_h3_workflow(
             data_dir, workflow_id, variant["filename"], False)
-            for workflow_id, variant in design_proxy.H3_VARIANTS.items()]
+            for workflow_id, variant in design_proxy.DESIGN_VARIANTS.items()]
         if apply:
             results = [design_proxy.disable_h3_workflow(
                 data_dir, workflow_id, variant["filename"], True)
-                for workflow_id, variant in design_proxy.H3_VARIANTS.items()]
+                for workflow_id, variant in design_proxy.DESIGN_VARIANTS.items()]
         if not apply or args.json or args.dry_run:
             print(json.dumps({"dryRun": not apply, "results": results},
                              ensure_ascii=False, indent=2))
             return 0
         removed = sum(bool(item["removed"]) for item in results)
-        print(f"✅ 已移除 {removed} 个 H3 template 映射；工作流 JSON 均保留")
+        print(f"✅ 已移除 {removed} 个官方 template 映射；工作流 JSON 均保留")
         return 0
-
-    if args.action == "disable":
-        result = design_proxy.disable_h3_i2v(data_dir, apply=apply)
-    else:
-        official, zh, en = design_proxy.h3_fetch_inputs(
-            args.gateway, args.official_detail, args.featured_zh, args.featured_en)
-        result = design_proxy.enable_h3_i2v(data_dir, official, zh, en, apply=apply)
-    result["dryRun"] = bool(args.dry_run or args.json)
-    if args.json or args.dry_run:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-    if args.action == "disable":
-        print(("✅ 已移除 H3 template 映射" if result["removed"] else "无需变更")
-              + f"；工作流文件保留：{result.get('workflowKept', '')}")
-        return 0
-    print(f"✅ H3 派生工作流已写入：{result['workflowPath']}")
-    print(f"   graph_sha256={result['graphSha256']}")
-    print(f"   source_sha256={result['sourceSha256']}")
-    print(f"   installs={result['installsPath']}")
-    print("   下一步：design-h3-i2v preflight-enable（如已获占位授权）或 status 查看依赖。")
-    return 0
 
 
 def do_up(args) -> int:
@@ -2662,18 +2609,17 @@ def main() -> int:
     ds.add_argument("--json", action="store_true")
 
     dh = sub.add_parser(
-        "design-h3", aliases=["design-h3-i2v"],
-        help="管理 H3 单变体或全部 15 个视频模板的可逆派生图与 featured installs 映射；旧名 design-h3-i2v 仍可用")
+        "design-models",
+        help="管理全部 28 个官方视频/图片/音频模板的可逆派生图与 featured installs 映射")
     dh.add_argument("action", choices=(
-        "status", "status-all", "enable", "enable-all", "disable", "disable-all",
+        "status-all", "enable-all", "disable-all",
         "preflight-enable", "preflight-disable"))
     dh.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
     dh.add_argument("--gateway", default=design_proxy.DEFAULT_GATEWAY)
-    dh.add_argument("--official-detail", default="", help="离线使用 include_graph 的官方详情 JSON")
     dh.add_argument("--featured-zh", default="", help="离线中文 featured catalog/item JSON")
     dh.add_argument("--featured-en", default="", help="离线英文 featured catalog/item JSON")
     dh.add_argument("--dry-run", dest="dry_run", action="store_true")
-    dh.add_argument("--json", action="store_true", help="enable/disable 时只出计划，不执行")
+    dh.add_argument("--json", action="store_true", help="enable-all/disable-all 时只出计划，不执行")
 
     la = sub.add_parser("launch", help="从补丁副本启动 LibTV（/Applications 一律拒绝）")
     la.add_argument("--bundle", help="指定副本（默认 = 正在跑的 / 最新的补丁副本）")
@@ -2707,9 +2653,9 @@ def main() -> int:
         return do_explain(args)
     if args.cmd == "design-status":
         return do_design_status(args)
-    if args.cmd in ("design-h3", "design-h3-i2v"):
+    if args.cmd == "design-models":
         try:
-            return do_design_h3(args)
+            return do_design_models(args)
         except (Refused, design_proxy.DesignError) as exc:
             print(f"❌ 拒绝 {args.cmd}：{exc}", file=sys.stderr)
             return 1

@@ -176,7 +176,8 @@ class _Case:
         shim.BACKFILLED = set()
         # 绝不覆盖 /tmp/h3_probe 里的契约 fixture（那批远端真响应不可伪造）
         shim.H3_DEBUG_DIR = None
-        shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}, "backfilled": []})
+        shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {},
+                           "graphs": {}, "last_sig": "", "backfilled": []})
         shim._PROBE.update({"ts": 0.0, "data": {}})
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), shim.Handler)
         self.port = self.srv.server_address[1]
@@ -467,9 +468,9 @@ def test_two_concurrent_attempts_keep_their_own_instance():
     def check(c, ups):
         _, pa = c.submit("client-1", prefix="nsA/video")        # → C（空闲且最松）
         assert ups[2].hits["/prompt"] == 1 and ups[0].last is None
-        ups[2].pending = 1                                      # C 上排起了
+        ups[2].pending = 2                                      # C 上排起了（> STICKY_MAX_QUEUE）
         shim._PROBE.update({"ts": 0.0, "data": {}})
-        _, pb = c.submit("client-2", prefix="nsB/video")        # C 忙、A 忙 → 只能 B
+        _, pb = c.submit("client-2", prefix="nsB/video")        # sticky 的逃生阀生效：C 忙、A 忙 → 只能 B
         assert ups[1].hits["/prompt"] == 1 and ups[0].hits["/prompt"] == 0
         assert pa != pb and shim.find_prompt(pa) == (ups[2].host, ups[2].port)
         assert shim.find_prompt(pb) == (ups[1].host, ups[1].port)
@@ -514,6 +515,52 @@ def test_concurrent_polls_backfill_the_namespace_once():
         junk += [n for n in os.listdir(c.outputs) if n.startswith(".h3-artifact-")]
         assert not junk, f"临时文件必须建在 outputs/ 之外并原子改名：{junk}"
     with_case(check)
+
+
+def test_same_workflow_prefers_the_card_that_already_has_the_weights():
+    """同流同卡：权重已经热的那台优先，哪怕别处显存更松。"""
+    def check(c, ups):
+        _, pa = c.submit("client-1", prefix="nsA/video")            # → C（空闲且最松）
+        assert ups[2].hits["/prompt"] == 1
+        # 换 attempt（新 client_id）、换命名空间、换提示词/seed：工作流签名不变
+        ups[1].vram_free = 23 * 1024 ** 3                           # B 现在显存最多
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        _, pb = c.submit("client-2", prefix="nsB/video")
+        assert pa != pb
+        assert ups[2].hits["/prompt"] == 2 and ups[1].hits["/prompt"] == 0, \
+            "同一个工作流该留在跑过它的那张卡上（省一次冷加载）"
+        # /ws 比 /prompt 先到、且它绑的 client 会被 /prompt 硬继承 → 热卡偏好必须在 /ws 就生效，
+        # 否则 ws 与 prompt 落在两台，进度事件就丢了
+        c.ws("client-3")
+        assert shim.find_client("client-3") == (ups[2].host, ups[2].port)
+    with_case(check)
+
+
+def test_sticky_gives_way_when_that_card_is_queued():
+    """热卡排起长队就别再粘：sticky 只值一次权重加载，不值排队。"""
+    def check(c, ups):
+        c.submit("client-1", prefix="nsA/video")                    # → C
+        ups[2].pending = 5                                          # C 上排了 5 个
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        c.submit("client-2", prefix="nsB/video")
+        assert ups[2].hits["/prompt"] == 1, "排队超过 STICKY_MAX_QUEUE 就不该再粘"
+        assert ups[1].hits["/prompt"] == 1                          # A 忙、C 忙 → 只剩 B
+    with_case(check)
+
+
+def test_workflow_signature_ignores_everything_but_the_weights():
+    """签名相同 ≈ 要加载的权重相同：文本 / seed / 命名空间都不该改变它，节点类型和模型名才该。"""
+    g1 = graph("c1", prefix="nsA/video")
+    g2 = graph("c2", prefix="nsB/video")
+    g2["prompt"]["90"] = {"class_type": "CreateVideo", "inputs": {"text": "另一段提示词", "seed": 7}}
+    assert shim.workflow_signature(g1) == shim.workflow_signature(g2), "换个提示词就不热了 = sticky 永不命中"
+    g3 = graph("c3")
+    g3["prompt"]["90"] = {"class_type": "LoadImage", "inputs": {"image": "a.png"}}
+    assert shim.workflow_signature(g3) != shim.workflow_signature(g1)
+    g4 = graph("c4")
+    g4["prompt"]["90"] = {"class_type": "CreateVideo", "inputs": {"unet_name": "wan22.safetensors"}}
+    assert shim.workflow_signature(g4) != shim.workflow_signature(g1)
+    assert shim.workflow_signature({"client_id": "x"}) == ""
 
 
 if __name__ == "__main__":

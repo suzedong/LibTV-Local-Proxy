@@ -44,6 +44,7 @@ DEFAULT_CLUSTER = [("10.203.3.52", p) for p in (8000, 8001, 8002)]
 ROUTE_FILE = os.environ.get("H3_ROUTE_FILE") or os.path.join(
     os.path.dirname(UPSTREAM_CONFIG), "shim-routes.json")
 PROBE_TTL = 2.0                 # 没有它，LibTV 每次 history 轮询都会变成三路 /queue + /system_stats
+STICKY_MAX_QUEUE = 1            # 同流同卡的逃生阀：那台已排到这个数就不再粘（权重热 ≠ 值得排队）
 
 OUTPUTS_DIR = None          # 来自 --output-directory
 H3_DEBUG_DIR = "/tmp/h3_probe"   # 置空即关闭取证落盘
@@ -301,7 +302,8 @@ def cluster() -> list:
 
 # 亲和表：prompt_id / client_id / 产物坐标 / 输入素材在哪个实例上 → 实例
 _state_lock = threading.RLock()
-STATE = {"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}, "backfilled": []}
+STATE = {"prompts": {}, "clients": {}, "artifacts": {}, "assets": {}, "graphs": {},
+         "last_sig": "", "backfilled": []}
 
 
 def _in_cluster(k: str):
@@ -352,6 +354,14 @@ def bind_artifact(subfolder: str, filename: str, u) -> None:
     _bind("artifacts", f"{subfolder}/{filename}", u)
 
 
+def find_graph(fp: str):
+    return _lookup("graphs", fp) if fp else None
+
+
+def bind_graph(fp: str, u) -> None:
+    _bind("graphs", fp, u)
+
+
 def note_asset(filename: str, u) -> None:
     """记下「这个实例上确实有叫这个名字的输入素材」。
     ComfyUI 撞名会静默改名（name_0001.png），三实例各存各的 → 选路必须只挑持有原件的那个。"""
@@ -383,12 +393,14 @@ def _load_state() -> None:
         return
     if isinstance(raw, dict):
         with _state_lock:
-            for k in ("prompts", "clients", "artifacts", "assets"):
+            for k in ("prompts", "clients", "artifacts", "assets", "graphs"):
                 if isinstance(raw.get(k), dict):
                     STATE[k] = raw[k]
             if isinstance(raw.get("backfilled"), list):
                 BACKFILLED = {tuple(x) for x in raw["backfilled"]
                               if isinstance(x, (list, tuple)) and len(x) == 2}
+            if isinstance(raw.get("last_sig"), str):
+                STATE["last_sig"] = raw["last_sig"]
         ev("routes.loaded", {"path": ROUTE_FILE, "prompts": len(STATE["prompts"]),
                              "clients": len(STATE["clients"]), "backfilled": len(BACKFILLED)})
 
@@ -396,9 +408,10 @@ def _load_state() -> None:
 def _save_state() -> None:
     """小文件 + 原子替换；按插入序剪掉最早绑定的条目，防止无限膨胀。"""
     with _state_lock:
-        if not any(STATE[k] for k in ("prompts", "clients", "artifacts", "assets")) and not BACKFILLED:
+        if not any(STATE[k] for k in ("prompts", "clients", "artifacts", "assets", "graphs")) and not BACKFILLED:
             return  # 什么都没路由过就别在受管目录里留文件（测试与纯函数调用不该污染现场）
-        for table, cap in (("prompts", 500), ("clients", 64), ("artifacts", 500), ("assets", 200)):
+        for table, cap in (("prompts", 500), ("clients", 64), ("artifacts", 500), ("assets", 200),
+                           ("graphs", 128)):
             STATE[table] = dict(list(STATE[table].items())[-cap:])
         STATE["backfilled"] = sorted(BACKFILLED)
         blob = json.dumps(STATE, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -441,11 +454,12 @@ def _probe(force: bool = False) -> dict:
             q = _get_json(u, "/queue")
             s = _get_json(u, "/system_stats")
             if q is None or s is None:
-                return _key(u), {"reachable": False, "idle": False, "vram_free": 0}
+                return _key(u), {"reachable": False, "idle": False, "queued": 99, "vram_free": 0}
             busy = len(q.get("queue_pending") or []) + len(q.get("queue_running") or [])
             devs = s.get("devices") or []
             vram = devs[0].get("vram_free") if devs and isinstance(devs[0], dict) else 0
-            return _key(u), {"reachable": True, "idle": busy == 0, "vram_free": int(vram or 0)}
+            return _key(u), {"reachable": True, "idle": busy == 0, "queued": busy,
+                             "vram_free": int(vram or 0)}
 
         with ThreadPoolExecutor(max_workers=max(1, len(cluster()))) as pool:
             data = dict(pool.map(one, cluster()))
@@ -469,9 +483,42 @@ def _graph_assets(obj: dict) -> list:
     return sorted(names)
 
 
-def _pick(assets=(), sticky=None, reason: str = "") -> tuple:
+# 每次生成都必然不同的字段：留在指纹里就让「同一个工作流」永远认不出来。
+# filename_prefix 带 attempt 命名空间（UUID），seed/control_after_generate 是每次掷的骰子。
+# 「同一个工作流」的键 = 真正驻留在显存里的东西：节点类型 + 模型名。
+# prompt 文本、seed、filename_prefix（带 attempt 的 UUID）都不能算 —— 那样每次签名都不同，sticky 永不命中。
+_MODEL_INPUT_KEYS = ("ckpt_name", "unet_name", "vae_name", "clip_name", "lora_name",
+                     "control_net_name", "model_name", "style_name", "embed_name")
+
+
+def workflow_signature(obj: dict) -> str:
+    """工作流签名（同流同卡的键）。签名相同 ≈ 需要加载的权重相同。"""
+    graph = obj.get("prompt") if isinstance(obj, dict) else None
+    if not isinstance(graph, dict) or not graph:
+        return ""
+    types, models = set(), set()
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        if node.get("class_type"):
+            types.add(str(node["class_type"]))
+        for k, v in (node.get("inputs") or {}).items():
+            if isinstance(v, str) and str(k).lower() in _MODEL_INPUT_KEYS:
+                models.add(f"{k}={v}")
+    blob = json.dumps([sorted(types), sorted(models)], separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _last_sig() -> str:
+    with _state_lock:
+        return STATE.get("last_sig") or ""
+
+
+def _pick(assets=(), sticky=None, soft=None, fp: str = "", reason: str = "") -> tuple:
     """vram_free：先滤掉没有输入素材的实例，再优先空闲（queue 为空），再比显存。
-    fixed / 单上游：直接用主选，不产生任何探测流量。"""
+    fixed / 单上游：直接用主选，不产生任何探测流量。
+    sticky = 这个 attempt 已经绑过的实例（history/产物在那台）→ 无条件回它。
+    soft   = 同一个工作流上次跑在哪台 → 只要它没排队就回它（权重是热的，省一次冷加载）。"""
     cs = cluster()
     if len(cs) == 1 or UPSTREAM_POLICY == "fixed":
         return sticky or cs[0]
@@ -479,6 +526,15 @@ def _pick(assets=(), sticky=None, reason: str = "") -> tuple:
     if sticky is not None and any(_key(u) == _key(sticky) for u in cands):
         return sticky
     pr = _probe()
+    if soft is not None and any(_key(u) == _key(soft) for u in cands):
+        info = pr.get(_key(soft)) or {}
+        if info.get("reachable") and int(info.get("queued", 99)) <= STICKY_MAX_QUEUE:
+            if reason:
+                ev("route.selected", {"reason": "graph", "upstream": _key(soft), "sig": fp,
+                                      "queued": info.get("queued"), "policy": UPSTREAM_POLICY,
+                                      "candidates": {k: (v["idle"], v["vram_free"] // (1024 ** 2))
+                                                     for k, v in pr.items()}})
+            return soft
     live = [u for u in cands if pr.get(_key(u), {}).get("reachable")]
     if not live:
         ev("upstream.unreachable", {"reason": reason, "cluster": [_key(u) for u in cs]}, "warn")
@@ -721,7 +777,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 obj = {}
             self._cid = str(obj.get("client_id") or self._cid)
-            return _pick(assets=_graph_assets(obj), sticky=find_client(self._cid), reason="prompt")
+            self._fp = workflow_signature(obj)
+            return _pick(assets=_graph_assets(obj), sticky=find_client(self._cid),
+                         soft=find_graph(self._fp), fp=self._fp, reason="prompt")
         if self.command == "GET" and path.startswith("/history/"):
             pid = path[len("/history"):].strip("/")
             u = find_prompt(pid)
@@ -859,6 +917,10 @@ class Handler(BaseHTTPRequestHandler):
             if status == 200 and pid:
                 bind_prompt(str(pid), u)
                 bind_client(self._cid, u)     # 之后 /ws、/history、/view 都回到这个实例
+                if getattr(self, "_fp", ""):
+                    with _state_lock:
+                        STATE["last_sig"] = self._fp   # 下次 /ws 先当它是同一个工作流
+                    bind_graph(self._fp, u)            # 同流同卡：权重是热的
             ev("prompt.submitted" if status == 200 else "prompt.rejected",
                {"prompt_id": pid, "status": status, "upstream": _key(u)},
                "info" if status == 200 else "error")
@@ -966,7 +1028,9 @@ class Handler(BaseHTTPRequestHandler):
         # WS 升级时拿不到 prompt_id，只能靠 clientId 认会话 → 这里就是亲和绑定的起点
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         cid = (qs.get("clientId") or qs.get("client_id") or [""])[0]
-        u = find_client(cid) or _pick(reason="ws")
+        # /ws 在 /prompt 之前到达，且这个 client 会被硬绑到选中的实例 → 同流同卡的偏好必须在这里生效
+        sig = _last_sig()
+        u = find_client(cid) or _pick(soft=find_graph(sig), fp=sig, reason="ws")
         bind_client(cid, u)
         ev("ws.routed", {"client": cid[:8], "upstream": _key(u)})
         # 转发 upgrade 请求（剥离签名头）

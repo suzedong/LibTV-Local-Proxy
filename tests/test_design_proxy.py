@@ -21,6 +21,8 @@ import design_proxy as d  # noqa: E402
 TARGET = "darwin-arm64"
 VERSION = "0.1.15"
 BUILD = "build-test-1"
+TEST_I2V_ID = d.h3_template_id("minimax_h3_bf16_i2v")
+TEST_I2V = d.H3_VARIANTS[TEST_I2V_ID]
 
 
 def make_plugin(root: str) -> str:
@@ -287,7 +289,7 @@ def make_h3_official():
             ],
         }]},
     }
-    official = {"id": d.H3_WORKFLOW_ID, "graph": graph}
+    official = {"id": TEST_I2V_ID, "graph": graph}
     zh = {"displayName": "H3", "shortDesc": "短", "longDesc": "长",
           "tags": ["满血"], "tagIds": ["bf16"], "attributions": [],
           "modelDependencies": [{"name": "official.safetensors", "directory": "vae"}],
@@ -303,6 +305,12 @@ def make_h3_official():
     return official, zh, en
 
 
+def enable_test_i2v(data, official, zh, en, apply, official_sha):
+    return d.enable_h3_workflow(
+        data, TEST_I2V_ID, official, zh, en, apply, official_sha,
+        TEST_I2V["sourceSha256"], TEST_I2V["filename"], TEST_I2V["rootWidgets"])
+
+
 def test_h3_install_is_hashed_idempotent_and_reversible():
     official, zh, en = make_h3_official()
     official_sha = d.graph_sha256(official["graph"])
@@ -312,16 +320,17 @@ def test_h3_install_is_hashed_idempotent_and_reversible():
         d.atomic_json(os.path.join(data, "featured-workflow-installs.json"),
                       {"template:other": other})
 
-        plan = d.enable_h3_i2v(data, official, zh, en, False, official_sha)
+        plan = enable_test_i2v(data, official, zh, en, False, official_sha)
         assert plan["changed"] is True and plan["applied"] is False
         assert not os.path.exists(plan["workflowPath"])
 
-        result = d.enable_h3_i2v(data, official, zh, en, True, official_sha)
+        result = enable_test_i2v(data, official, zh, en, True, official_sha)
         assert result["applied"] is True
-        entry = d.read_json(result["installsPath"])[d.H3_WORKFLOW_ID]
+        assert os.path.basename(result["workflowPath"]) == "design-h3-full-i2v-remote.json"
+        entry = d.read_json(result["installsPath"])[TEST_I2V_ID]
         assert entry["local_workflow_id"] == result["localWorkflowId"]
         assert entry["graph_sha256"] == result["graphSha256"]
-        assert entry["source_sha256"] == d.H3_EXPECTED_SOURCE_SHA256
+        assert entry["source_sha256"] == TEST_I2V["sourceSha256"]
         assert entry["metadata"]["displayName"] == {"zh": "H3", "en": "H3 Full"}
         assert entry["metadata"]["tags"][0]["label"]["en"] == "BF16"
         assert entry["metadata"]["attributions"][0]["url"] == {
@@ -338,15 +347,16 @@ def test_h3_install_is_hashed_idempotent_and_reversible():
         assert loaders[0]["widgets_values_named"]["unet_name"] == d.H3_MODEL_SWAPS[6][2]
         assert loaders[1]["widgets_values"][0] == d.H3_MODEL_SWAPS[13][2]
 
-        again = d.enable_h3_i2v(data, official, zh, en, True, official_sha)
+        again = enable_test_i2v(data, official, zh, en, True, official_sha)
         assert again["changed"] is False and again["applied"] is False
-        status = d.h3_i2v_status(data)
+        status = d.h3_workflow_status(data, TEST_I2V_ID, TEST_I2V["filename"])
         assert status["mapped"] and status["mappingValid"] and status["graphMatches"]
 
-        disabled = d.disable_h3_i2v(data, True)
+        disabled = d.disable_h3_workflow(
+            data, TEST_I2V_ID, TEST_I2V["filename"], True)
         assert disabled["removed"] is True
         installs = d.read_json(result["installsPath"])
-        assert d.H3_WORKFLOW_ID not in installs
+        assert TEST_I2V_ID not in installs
         assert installs["template:other"] == other
         assert os.path.isfile(result["workflowPath"])
 
@@ -356,18 +366,18 @@ def test_h3_refuses_unknown_official_graph_and_modified_user_file():
     official_sha = d.graph_sha256(official["graph"])
     with tempfile.TemporaryDirectory() as root:
         try:
-            d.enable_h3_i2v(root, official, zh, en, False, "0" * 64)
+            enable_test_i2v(root, official, zh, en, False, "0" * 64)
         except d.DesignError:
             pass
         else:
             raise AssertionError("未知官方图哈希必须拒绝")
 
-        result = d.enable_h3_i2v(root, official, zh, en, True, official_sha)
+        result = enable_test_i2v(root, official, zh, en, True, official_sha)
         graph = d.read_json(result["workflowPath"])
         graph["nodes"][0]["widgets_values"][0] = "user edit"
         d.atomic_json(result["workflowPath"], graph)
         try:
-            d.enable_h3_i2v(root, official, zh, en, True, official_sha)
+            enable_test_i2v(root, official, zh, en, True, official_sha)
         except d.DesignError:
             pass
         else:
@@ -397,6 +407,10 @@ def test_h3_derive_supports_ref2va_and_unchanged_int8():
     assert d.derive_h3_graph(official) == official["graph"]
     assert len(d.H3_VARIANTS) == 15
     assert len({item["filename"] for item in d.H3_VARIANTS.values()}) == 15
+    assert len(d.MEDIA_VARIANTS) == 13
+    assert len(d.DESIGN_VARIANTS) == 28
+    assert len({item["filename"] for item in d.DESIGN_VARIANTS.values()}) == 28
+    assert d.derive_h3_graph(official, 5, False) == official["graph"]
 
 
 def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
@@ -416,14 +430,14 @@ def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
             fh.write(b"not ours")
 
         plan = d.enable_h3_preflight(root, False)
-        assert plan["changed"] and len(plan["wouldWrite"]) == len(d.H3_ALL_DEPENDENCIES) - 1
+        assert plan["changed"] and len(plan["wouldWrite"]) == len(d.DESIGN_ALL_DEPENDENCIES) - 1
         assert all(not os.path.exists(path) for path in plan["wouldWrite"])
 
         result = d.enable_h3_preflight(root, True)
         assert result["applied"] is True
         states = {item["name"]: item["state"] for item in result["files"]}
         assert states[d.H3_OFFICIAL_DEPENDENCIES[0][1]] == "preexisting"
-        for _, name in d.H3_ALL_DEPENDENCIES[1:]:
+        for _, name in d.DESIGN_ALL_DEPENDENCIES[1:]:
             assert states[name] == "ours"
         with open(preexisting, "rb") as fh:
             assert fh.read() == b"not ours"
@@ -436,7 +450,7 @@ def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
         assert again["changed"] is False and again["applied"] is False
 
         disabled = d.disable_h3_preflight(root, True)
-        assert len(disabled["removedFiles"]) == len(d.H3_ALL_DEPENDENCIES) - 1
+        assert len(disabled["removedFiles"]) == len(d.DESIGN_ALL_DEPENDENCIES) - 1
         assert disabled["preexistingKept"] == [preexisting]
         with open(preexisting, "rb") as fh:
             assert fh.read() == b"not ours"
