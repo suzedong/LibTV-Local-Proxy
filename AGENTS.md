@@ -44,6 +44,9 @@ python3 ctl.py tail    [--src shim,proxy,main --since 30m --level warn --attempt
 python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
 python3 ctl.py snapshot [--src shim,proxy,main --since 30m --level warn --events N --inspect N --json]
 python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + 合流时间线 + 1-9 钻取（有 ERR 则 exit 1）
+python3 ctl.py smoke [--since 4h --attempt N --json]
+                       # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
+                       #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
 python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
@@ -88,11 +91,15 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 
 - 改补丁 → 只改 `patch/patch_asar.py`（锚点单一事实源）；LibTV 升级后先 `python3 patch/verify_patch.py` 看 DRIFT，修完 `--record` 重写基线，再重部署。
 - 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）。
-- 任何改动后：4 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 任何改动后：5 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
+  两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
+  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 点画布那一步还是人。
 
 ```
 for t in tests/test_*.py; do H3_LOG_DIR=/tmp/h3_test_logs python3 "$t"; done   # 隔离日志，别污染生产
 python3 ctl.py doctor
+python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；窗口内没 attempt 会直接 FAIL
 ```
 
 跑测试需要能连远端 `10.203.3.52:8000`（`test_guardian.py` 走真远端，`/object_info` 约 25 s）。

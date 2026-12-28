@@ -8,6 +8,9 @@
     tail / explain    事件流合流读取，以及「事件流 × 台账 × 失效表 → 根因候选」
     snapshot / tui    上面这些之上的薄壳：三盏灯 + 远端 + 台账 + 合流时间线 + 钻取
                       （snapshot 非 TTY 可管道 / --json；tui 是 curses 实时版。有 ERR 则 exit 1）
+    smoke      真跑一次之后的判定（§9）：契约事件链齐全、两侧失败码缺席、台账终态、
+               产物不变量（0600/nlink==1/目录内唯一/sha 与事件一致）、成片回流到项目 resources；
+               只读，不生成任务 —— 生成仍靠人点 GUI，点完这条命令替人回忆（有 FAIL 则 exit 1）
 
 写操作（都支持 --dry-run 先打印将执行的命令、--json 给 TUI/CI 消费）：
 
@@ -714,6 +717,234 @@ def do_explain(args) -> int:
         if not out:
             print(f"{args.since} 窗口内没有可判定的事件")
     return 1 if any(d["level"] == ERR for d in out) else 0
+
+
+# ────────────────────────────────────────────────── 冒烟判定（DESIGN §9「真 app 冒烟脚本」）
+# 把「真跑一次之后该看到什么」写成断言：事件链齐全 + 失败码缺席 + 台账终态 + 产物不变量 + 成片回流。
+# 它不生成任务（生成仍靠人/agent 点 GUI），点完用这条命令判定，而不是靠回忆 —— 只读。
+SMOKE_CHAIN = ("start", "bootstrap", "nodes.fetched", "attestation.built",
+               "attestation.sent", "prompt.submitted", "history.normalized", "output.backfilled")
+SMOKE_SHIM_BAD = ("prompt.rejected", "attestation.fd3_failed", "output.backfill_error",
+                  "output.fetch_failed", "object_info.failed", "upstream.error",
+                  "upstream_config.error")
+SMOKE_MAIN_BAD = ("h3-observation-failed", "h3-task-runtime-crashed", "runtime-start-timeout",
+                  "generation-failed", "runtime-crashed")
+# 交付副本：LibTV 把产物搬进项目 resources 并改名（video_00001_.mp4 → 视频_7.mp4），我方不控制新名
+PROJECT_RES = os.path.expanduser(
+    "~/Library/Application Support/LibTV Data/cache/LibTVCache/accounts/*/projects/*/resources")
+
+
+def sha256_file(path: str) -> str | None:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for blk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(blk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def do_smoke(args) -> int:
+    cut = since_iso(args.since)
+    cut_s = _epoch(cut)
+    main_evs = parse_events(sources(["main"]).get("main", []), cut)
+    rows = [r for r in task_rows(limit=args.limit) if (r.get("createdAtMs") or 0) / 1000 >= cut_s]
+    res: list[dict] = []
+
+    def chk(level: str, name: str, detail: str, hint: str = "") -> None:
+        res.append({"level": level, "check": name, "detail": detail, "hint": hint})
+
+    subj = None
+    if args.attempt:
+        subj = next((r for r in rows if str(r.get("ordinal")) == str(args.attempt)), None)
+        if not subj:
+            chk(ERR, "指定 attempt 在窗口内", f"--attempt {args.attempt} 不在 {args.since} 的台账里",
+                "放宽 --since，或 `ctl status` 看 ordinal 分布")
+    elif rows:
+        subj = rows[0]
+    else:
+        chk(ERR, "有可判定的 attempt", f"{args.since} 窗口内台账为空",
+            "先跑一次生成（补丁副本 + 托管环境在跑），或放宽 --since")
+
+    if subj:
+        try:
+            led = json.load(open(subj["path"]))
+        except Exception:                                      # noqa: BLE001
+            led = {}
+        ns = led.get("outputNamespace")
+        gen = subj.get("runtimeGeneration")
+        t0 = (subj.get("createdAtMs") or 0) / 1000
+        t1 = (led.get("deliveredAtMs") or subj.get("progressAtMs") or time.time() * 1000) / 1000
+        span = (t0 - 10, t1 + 120)
+
+        # shim 进程往往先于 attempt 存在（托管环境开关一开就 spawn，之后多次提交复用同一个 pid），
+        # 所以「进程身份 + 契约链」按 attempt 起点往前回看 6 h；--since 只框台账，不框事件流。
+        look = min(_epoch(cut), t0 - 6 * 3600)
+        iso_look = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(look))
+        shim_all = parse_events(sources(["shim"]).get("shim", []), iso_look)
+        by_pid: dict[int, list[dict]] = {}
+        for e in shim_all:
+            by_pid.setdefault(e.get("pid"), []).append(e)
+        orphans = sorted({(e["pid"], e["_t"]) for evs in by_pid.values() for e in evs
+                          if e["msg"] == "start" and not (e.get("data") or {}).get("host_spawned")})
+        hot = [p for p, t in orphans if span[0] - 3600 <= t <= span[1] + 3600]
+        # 只认「主进程 spawn 的那次 start」所属 pid；同一 generation 被重启过就取 attempt 之前最后一次
+        cand = []
+        for p, evs in by_pid.items():
+            starts = [e for e in evs if e["msg"] == "start"
+                      and (e.get("data") or {}).get("host_spawned")]
+            boots = [e for e in evs if e["msg"] == "bootstrap"
+                     and (e.get("data") or {}).get("generation") == gen]
+            if starts and boots and starts[0]["_t"] <= t1 + 1:
+                cand.append((starts[0]["_t"], p))
+        pid = max(cand)[1] if cand else None
+        chk(INFO if not orphans else (WARN if hot else INFO), "事件归属",
+            f"回看到 {iso_look[:16]}：shim pid={sorted(k for k in by_pid if k)}，"
+            f"受管 spawn（generation={gen}）={sorted(p for _, p in cand)}"
+            + (f"；孤儿 start（非主进程 spawn）"
+               f"{[(p, time.strftime('%m-%d %H:%M', time.localtime(t))) for p, t in orphans]}"
+               if orphans else ""),
+            (f"孤儿事件与本次 attempt 相隔不到 1 h（pid {hot}）—— 手工起的 shim 会与受管实例"
+             "抢同一个 local-h3，已从判定剔除" if hot else
+             "回看窗里有早于本次 attempt 的孤儿 start（测试/手工起的 shim），已剔除"))
+        if not cand:
+            chk(ERR, "受管 shim 的受控事件", f"找不到 generation={gen} 且 host_spawned 的 start+bootstrap",
+                "托管环境可能没起（`runtime-start-timeout`），或 shim 事件被 H3_LOG_DIR 分到了别处")
+        pev = sorted(by_pid.get(pid, []), key=lambda e: e["_t"]) if pid else []
+
+        hit = {m: [e for e in pev if e["msg"] == m] for m in SMOKE_CHAIN}
+        # 必须落在本次 attempt 跨度里的只有「这次生成」的三环；start/bootstrap/attestation 属进程生命周期，
+        # 同一个 pid 可能已服务过更早的 attempt，所以那五环取「提交之前最近的一次」
+        GEN_MSGS = ("prompt.submitted", "history.normalized", "output.backfilled")
+        LIFECYCLE_MSGS = tuple(m for m in SMOKE_CHAIN if m not in GEN_MSGS)
+        in_span = {m: [e for e in hit[m] if span[0] <= e["_t"] <= span[1]] for m in GEN_MSGS}
+        ps_first = min((e["_t"] for e in in_span["prompt.submitted"]), default=t1)
+        chain = {}
+        for m in LIFECYCLE_MSGS:
+            before = [e for e in hit[m] if e["_t"] <= ps_first + 1]
+            if before:
+                chain[m] = max(before, key=lambda e: e["_t"])
+        for m in GEN_MSGS:
+            if in_span[m]:
+                pick = max if m == "output.backfilled" else min
+                chain[m] = pick(in_span[m], key=lambda e: e["_t"])
+        miss = [m for m in SMOKE_CHAIN if m not in chain]
+        chk(ERR if miss else OK, "契约事件链齐全（§3/§4）",
+            " → ".join(f"{m} {time.strftime('%H:%M:%S', time.localtime(chain[m]['_t']))}"
+                       for m in SMOKE_CHAIN if m in chain) or "无")
+        if miss:
+            chk(ERR, "缺的环节", "缺 " + ", ".join(miss),
+                "§7 失效表：卡在 spawned → attestation；缺 prompt.submitted → 提交/门禁")
+        seq = [(m, chain[m]["_t"]) for m in SMOKE_CHAIN if m in chain]
+        bad_order = [f"{a}({seq[i][1]:.0f}) > {b}({seq[i + 1][1]:.0f})"
+                     for i, (a, ta) in enumerate(seq[:-1]) if ta > seq[i + 1][1]]
+        chk(ERR if bad_order else OK, "链的顺序",
+            f"{len(seq)} 环时间不降（本 pid 共 {len(hit['prompt.submitted'])} 次生成，只判本次）"
+            if not bad_order else f"乱序：{bad_order}")
+        out_of_span = [m for m in GEN_MSGS if not in_span[m]]
+        chk(ERR if out_of_span else OK, "生成环节与 attempt 同窗",
+            f"attempt 跨度 {time.strftime('%H:%M:%S', time.localtime(t0))}–"
+            f"{time.strftime('%H:%M:%S', time.localtime(t1))}；"
+            + " ".join(f"{m}×{len(in_span[m])}" for m in GEN_MSGS)
+            + (f"；缺失/窗外：{out_of_span}" if out_of_span else ""))
+        psub = in_span["prompt.submitted"]
+        pids_seen = sorted({str((e.get("data") or {}).get("prompt_id")) for e in psub
+                            if (e.get("data") or {}).get("prompt_id")})
+        chk(OK if pids_seen else ERR, "prompt_id 存在",
+            f"本次 attempt 的 prompt_id={pids_seen}" if pids_seen
+            else f"跨度内 {len(psub)} 条 prompt.submitted，但没有一个带 prompt_id")
+
+        bad = [m for m in SMOKE_SHIM_BAD if any(e["msg"] == m for e in pev)]
+        lvl_err = [e for e in pev if str(e.get("lvl")) == "error"]
+        chk(ERR if bad or lvl_err else OK, "shim 侧失败码缺席",
+            ((f"命中 {bad}" if bad else "") + (f" lvl=error×{len(lvl_err)}" if lvl_err else ""))
+            or f"pid {pid} 的 {len(pev)} 条事件无失败码")
+        win_main = [e for e in main_evs if span[0] <= e["_t"] <= span[1]]
+        mbad = {}
+        for e in win_main:
+            m = str(e.get("msg", ""))
+            for k in SMOKE_MAIN_BAD:
+                if k in m:
+                    mbad[k] = mbad.get(k, 0) + 1
+        chk(ERR if mbad else OK, "主进程侧失败码缺席",
+            str(mbad) if mbad else f"{len(win_main)} 条主进程白名单事件无失败码",
+            "逐条看 `ctl tail --src main --since …`，根因见 §7" if mbad else "")
+
+        chk(OK if subj["phase"] == "succeeded" and subj["delivered"] else ERR,
+            "台账终态",
+            f"attempt #{subj.get('ordinal')} phase={subj['phase']} "
+            f"reason={subj.get('terminalReason')} delivered={subj['delivered']} "
+            f"generation={gen} namespace={str(ns)[:8]}")
+        if subj["phase"] != "succeeded":
+            chk(ERR, "本次冒烟不通过的原因", f"phase={subj['phase']}（非 succeeded）",
+                "§7：interrupted 多半是任务 running 时动了运行体；failed 看 generation-failed")
+
+        bf = in_span["output.backfilled"] or hit["output.backfilled"]
+        tgt = (bf[-1].get("data") or {}).get("target") if bf else None
+        if not tgt:
+            chk(ERR, "产物落盘", "没有 output.backfilled 事件",
+                "§3.7/§3.9：先落盘再返回 /history；模型名不对会导致远端产物坐标取不到")
+        else:
+            st = os.stat(tgt) if os.path.isfile(tgt) else None
+            d = bf[-1]["data"]
+            kin = os.listdir(os.path.dirname(tgt)) if st else []
+            got = sha256_file(tgt) if st else None
+            ok_mode = st is not None and (st.st_mode & 0o777) == 0o600
+            ok_link = st is not None and st.st_nlink == 1
+            ok_only = st is not None and len(kin) == 1
+            ok_sha = st is not None and got is not None and got.startswith(str(d.get("sha8")))
+            ok_size = st is not None and st.st_size == d.get("bytes")
+            ok_ns = bool(ns) and os.path.basename(os.path.dirname(tgt)) == ns
+            chk(ERR if not (st and all([ok_mode, ok_link, ok_only, ok_sha, ok_size, ok_ns])) else OK,
+                "产物不变量（§3.7）",
+                f"{os.path.relpath(tgt, MANAGED)} {st.st_size if st else '缺'} B "
+                f"mode={'0600' if ok_mode else oct(st.st_mode & 0o777) if st else '—'} "
+                f"nlink={st.st_nlink if st else '—'} 同目录文件={len(kin)} "
+                f"sha256={got[:8] if got else '—'}==事件{d.get('sha8')} 命名空间={ok_ns}",
+                "nlink>1 或目录内多文件 = ic() 会被判交付失败；sha 不符 = 回写内容与事件不一致")
+
+        hb = [e for e in pev if e["msg"] == "heartbeat"]
+        hbf = max((int((e.get("data") or {}).get("backfilled") or 0) for e in hb), default=0)
+        chk(OK if hbf >= 1 else WARN, "心跳里的回写计数",
+            f"heartbeat×{len(hb)}，backfilled 峰值={hbf}，"
+            f"requests={(hb[-1].get('data') or {}).get('requests') if hb else '—'}",
+            "backfilled=0 但产物已落盘 = 该 attempt 命中了 BACKFILLED 之外的路径（重启后靠文件存在性兜底）"
+            if hbf == 0 else "")
+
+        h = sha256_file(tgt) if tgt and os.path.isfile(tgt) else None
+        echo = None
+        if h:
+            size = os.path.getsize(tgt)
+            for c in glob.glob(os.path.join(PROJECT_RES, "*")):
+                try:
+                    if os.path.getsize(c) == size and sha256_file(c) == h:
+                        echo = c
+                        break
+                except OSError:
+                    continue
+        chk(OK if echo else WARN, "成片回流到项目 resources",
+            (echo or f"{PROJECT_RES.rsplit('/', 1)[0]}/*/resources 下没有同 sha256 的副本"),
+            "" if echo else "交付未跑（主进程不认 outputs 里的原件）；或项目/账户目录换了，见 status --json")
+
+    icon = {OK: "✅", WARN: "⚠️ ", ERR: "❌", INFO: "ℹ️ "}
+    if args.json:
+        print(json.dumps({"since": args.since, "attempt": (subj or {}).get("ordinal"),
+                          "result": res}, ensure_ascii=False, indent=2))
+    else:
+        a = (subj or {}).get("ordinal")
+        print(f"H3 通路 1 冒烟判定 · attempt #{a if a else '—'} · 窗口 {args.since} · "
+              f"{time.strftime('%m-%d %H:%M')}")
+        print("─" * 96)
+        for d in res:
+            print(f"{icon[d['level']]} {d['check']:<28} {d['detail']}")
+            if d["hint"]:
+                print(f"   ↳ {d['hint']}")
+        bad = sum(1 for d in res if d["level"] == ERR)
+        print("─" * 96)
+        print(("✅ 冒烟通过" if not bad else f"❌ 冒烟失败：{bad} 项断言不成立")
+              + f"（{sum(1 for d in res if d['level'] == WARN)} 项提醒）· 只读，未改任何东西")
+    return 1 if any(d["level"] == ERR for d in res) else 0
 
 
 # ───────────────────────── 展示层（snapshot / tui）
@@ -1750,6 +1981,13 @@ def main() -> int:
     sn.add_argument("--width", type=int, default=100)
     sn.add_argument("--json", action="store_true")
 
+    sm = sub.add_parser("smoke", help="真跑之后的冒烟判定（只读）：契约事件链 + 失败码缺席 "
+                                      "+ 台账终态 + 产物不变量 + 成片回流")
+    sm.add_argument("--since", default="3h")
+    sm.add_argument("--attempt", type=int, default=0, help="判定指定 ordinal（默认 = 窗口内最新）")
+    sm.add_argument("--limit", type=int, default=30, help="读台账的条数上限")
+    sm.add_argument("--json", action="store_true")
+
     tu = sub.add_parser("tui", help="curses 实时版 snapshot（同一份取数，不另造展示协议）")
     tu.add_argument("--src", default="shim,proxy,main")
     tu.add_argument("--since", default="30m")
@@ -1864,6 +2102,8 @@ def main() -> int:
             return 1
     if args.cmd == "snapshot":
         return do_snapshot(args)
+    if args.cmd == "smoke":
+        return do_smoke(args)
     if args.cmd == "tui":
         return do_tui(args)
     if args.cmd in ("build", "up", "install-service", "uninstall-service",
