@@ -141,8 +141,8 @@ class _Upstream:
         self.srv.server_close()
 
 
-def graph(client_id: str, image: str = None) -> dict:
-    nodes = {"92": {"class_type": "SaveVideo", "inputs": {"filename_prefix": "ns/video", "video": ["91", 0]}},
+def graph(client_id: str, image: str = None, prefix: str = "ns/video") -> dict:
+    nodes = {"92": {"class_type": "SaveVideo", "inputs": {"filename_prefix": prefix, "video": ["91", 0]}},
              "91": {"class_type": "CreateVideo", "inputs": {"images": ["90", 0]}},
              "90": {"class_type": "CreateVideo", "inputs": {}}}
     if image:
@@ -203,8 +203,8 @@ class _Case:
         body, ctype = multipart(filename)
         return self._io("POST", "/upload/image", body, ctype)
 
-    def submit(self, client_id: str, image: str = None):
-        status, data = self.post_json("/prompt", graph(client_id, image))
+    def submit(self, client_id: str, image: str = None, prefix: str = "ns/video"):
+        status, data = self.post_json("/prompt", graph(client_id, image, prefix))
         return status, json.loads(data.decode("utf-8")).get("prompt_id")
 
     def hit(self, path: str) -> list:
@@ -459,6 +459,60 @@ def test_bare_history_aggregates_all_instances():
         assert status == 200 and {"pid-A", "pid-B"} <= set(hist), "裸 /history 只看得到一张卡"
         assert shim.find_prompt("pid-A") == (ups[0].host, ups[0].port)
         assert shim.find_prompt("pid-B") == (ups[1].host, ups[1].port)
+    with_case(check)
+
+
+def test_two_concurrent_attempts_keep_their_own_instance():
+    """§11.2：两个 attempt 同时在飞 —— 台账、路由、回写必须互不串。"""
+    def check(c, ups):
+        _, pa = c.submit("client-1", prefix="nsA/video")        # → C（空闲且最松）
+        assert ups[2].hits["/prompt"] == 1 and ups[0].last is None
+        ups[2].pending = 1                                      # C 上排起了
+        shim._PROBE.update({"ts": 0.0, "data": {}})
+        _, pb = c.submit("client-2", prefix="nsB/video")        # C 忙、A 忙 → 只能 B
+        assert ups[1].hits["/prompt"] == 1 and ups[0].hits["/prompt"] == 0
+        assert pa != pb and shim.find_prompt(pa) == (ups[2].host, ups[2].port)
+        assert shim.find_prompt(pb) == (ups[1].host, ups[1].port)
+        sub_a, fn_a = ups[2].last
+        sub_b, fn_b = ups[1].last
+        assert (sub_a, sub_b) == ("nsA", "nsB"), "命名空间按 attempt 分，落盘才不会互踩"
+        ups[1].artifacts[fn_b] = b"B-card"          # 两张卡的产物字节可分辨
+        for pid in (pa, pb):
+            c.get("/history/" + urllib.parse.quote(pid))
+        assert c.hitp("/history/") == [0, 1, 1], "各自的 history 只回到跑它的那张卡"
+        assert open(os.path.join(c.outputs, "nsA", fn_a), "rb").read() == ART
+        assert open(os.path.join(c.outputs, "nsB", fn_b), "rb").read() == b"B-card", \
+            "产物必须从自己那张卡取，别处同名文件会张冠李戴"
+        assert c.hit("/view") == [0, 1, 1]
+        assert [len(os.listdir(os.path.join(c.outputs, d))) for d in ("nsA", "nsB")] == [1, 1]
+        assert shim.find_artifact("nsA", fn_a) == (ups[2].host, ups[2].port)
+        assert shim.find_artifact("nsB", fn_b) == (ups[1].host, ups[1].port)
+        # 会话内的请求按各自 client 分流，不会都堆到「当前最优」那张卡
+        assert c.get("/view?type=output&filename=nope.mp4")[0] == 404
+        c.ws("client-1")
+        assert shim.find_client("client-1") == (ups[2].host, ups[2].port)
+    with_case(check)
+
+
+def test_concurrent_polls_backfill_the_namespace_once():
+    """§11.2：主进程一轮轮询可能同时在飞多个 handler —— 命名空间里只能有一份成品。"""
+    def check(c, ups):
+        _, pid = c.submit("client-1")
+        sub, fn = ups[2].last
+        path = "/history/" + urllib.parse.quote(pid)
+        th = [threading.Thread(target=c.get, args=(path,)) for _ in range(8)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join(30)
+        d = os.path.join(c.outputs, sub)
+        assert os.listdir(d) == [fn], f"并发轮询留下多余文件：{sorted(os.listdir(d))}"
+        st = os.stat(os.path.join(d, fn))
+        assert stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+        assert c.hit("/view")[2] <= 2, "per-命名空间锁 + BACKFILLED 必须把 8 次并发压成一两次取件"
+        junk = [n for n in os.listdir(c.root) if n.startswith(".h3-artifact-")]
+        junk += [n for n in os.listdir(c.outputs) if n.startswith(".h3-artifact-")]
+        assert not junk, f"临时文件必须建在 outputs/ 之外并原子改名：{junk}"
     with_case(check)
 
 

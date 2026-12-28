@@ -120,9 +120,21 @@ def test_gen_outcome_matrix():
 
 def _args(**kw):
     d = dict(prompt=ctl.DEFAULT_PROMPT, require=ctl.GENERATE_TOKEN, appear=2, wait=2,
-             no_wait=False, dry_run=False, json=False)
+             no_wait=False, dry_run=False, allow_parallel=False, json=False)
     d.update(kw)
     return types.SimpleNamespace(**d)
+
+
+def test_processing_button_is_not_a_submit_pair():
+    """§11.2 实测：attempt 在飞时画布 composer 的「发送」会变成「处理中」（#20 在跑时 AX 读到的）。
+
+    所以「两个画布节点同时生成」在 v1.1.21 的画布路径上没有入口 —— 这也是
+    `ctl generate --allow-parallel` 那次在**发现阶段**就被拒的原因（不是我方闸失效）。
+    """
+    rows = [dict(CANVAS_TA), dict(CANVAS_SEND, description="处理中", enabled=True)]
+    assert ctl.pick_composers(rows) == [], "「处理中」不是提交对，绝不能按 Return"
+    # 同一个位置换回「发送」就又能提交（按钮文案是唯一的判据，坐标会变）
+    assert len(ctl.pick_composers([dict(CANVAS_TA), dict(CANVAS_SEND)])) == 1
 
 
 def test_gates_refuse_before_touching_gui():
@@ -139,9 +151,11 @@ def test_gates_refuse_before_touching_gui():
             raise AssertionError("空提示词应被拒绝")
         except ctl.Refused as exc:
             assert "为空" in str(exc)
-    # 已有 attempt 在跑 → 别点第二次（§11.2 未验证并行多 attempt）
+    # 已有 attempt 在跑 → 别点第二次（§11.2：实测产品层根本没有并发入口）
     old = ctl.running_tasks
+    old_bundles = ctl.bundles
     ctl.running_tasks = lambda *a, **k: [row(ordinal=18, phase="running", delivered=False)]
+    ctl.bundles = lambda: []          # 万一放行，也别去碰真 UI
     try:
         for kw in (dict(), dict(require="")):
             try:
@@ -149,8 +163,16 @@ def test_gates_refuse_before_touching_gui():
                 raise AssertionError("running 时应拒绝 generate")
             except ctl.Refused as exc:
                 assert "未落终态" in str(exc), f"要指名是谁在跑：{exc}"
+        # --allow-parallel 只松这一道闸（§11.2 的验收入口），后面的闸一个都不能少
+        try:
+            ctl.do_generate(_args(allow_parallel=True))
+            raise AssertionError("没有副本时本该拒绝（拒在别处才说明它越过了 running 闸）")
+        except ctl.Refused as exc:
+            assert "未落终态" not in str(exc), f"--allow-parallel 不该再被 running 闸挡：{exc}"
+            assert "ctl.py launch" in str(exc), f"应停在副本闸：{exc}"
     finally:
         ctl.running_tasks = old
+        ctl.bundles = old_bundles
 
 
 def test_flow_submit_then_track():

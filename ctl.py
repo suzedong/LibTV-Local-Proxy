@@ -32,8 +32,10 @@
                清受管安装树 local-h3/ 需要 --purge + 非空 --i-know-what-im-doing
     design-up / design-down / design-status
                MiniMax Design L1：18188 反代与 ~/.hub 安装态；独立于 LibTV 两条通路
-    design-h3-i2v status / enable / disable / preflight-enable / preflight-disable
-               H3 官方 I2V 的可逆派生图、featured installs 与桌面模型预检；不提交生成
+    design-h3 status-all / enable-all / disable-all / preflight-enable / preflight-disable
+               H3 全部 15 个视频模板的可逆派生图、featured installs 与桌面模型预检；
+               status / enable / disable 仍只操作原 I2V；旧名 design-h3-i2v 保留为别名；
+               不提交生成
 
 安全边界（§8.6 末段，每条在代码里都有断言，不靠人记住）：
 绝不从 /Applications 启动；有 running 任务时拒绝 pkill shim / 拒绝重部署；
@@ -1328,8 +1330,13 @@ def do_generate(args) -> int:
     if args.require and args.require not in prompt:
         raise Refused(f"提示词里没有「{args.require}」→ 拒绝提交：画布 Agent 可能落到云端链路"
                       "（花积分，且不验证这两条通路）。确认要走云端就 --require ''")
-    # 与所有写操作同一个闸：已有 attempt 在跑就别再点一次（并行多 attempt 未验证，§11.2）
-    assert_no_running("generate")
+    # 与所有写操作同一个闸：已有 attempt 在跑就别再点一次（并行多 attempt 未验证，§11.2）。
+    # --allow-parallel 就是 §11.2 的验收入口：放行之后，每个 ordinal 必须各自过 smoke。
+    if args.allow_parallel:
+        print(f"⚠️ --allow-parallel：{len(running_tasks())} 个 attempt 未落终态仍提交"
+              "（§11.2 验收）；跑完对两个 ordinal 分别 `ctl smoke --attempt N`")
+    else:
+        assert_no_running("generate")
     bs = bundles()
     act = active_bundle(bs)
     if not act or not act["pids"]:
@@ -2115,7 +2122,7 @@ def do_design_h3(args) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else
               f"mapped={result['mapped']} graphMatches={result['graphMatches']} "
               f"workflow={result['workflowPath']}")
-        if result.get("catalog"):
+        if not args.json and result.get("catalog"):
             catalog = result["catalog"]
             print(f"Design: installed={catalog.get('installed')} "
                   f"selectable={catalog.get('selectable')} readiness={catalog.get('readiness')}")
@@ -2595,6 +2602,8 @@ def main() -> int:
     gen.add_argument("--wait", type=int, default=600, help="等新 attempt 落终态的秒数")
     gen.add_argument("--no-wait", dest="no_wait", action="store_true",
                      help="确认新 attempt 出现就返回（后面交给 ctl smoke 判定）")
+    gen.add_argument("--allow-parallel", dest="allow_parallel", action="store_true",
+                     help="已有 attempt 在跑仍提交（§11.2 并行验收专用；默认拒绝）")
     gen.add_argument("--dry-run", dest="dry_run", action="store_true")
     gen.add_argument("--json", action="store_true")
 
@@ -2652,7 +2661,9 @@ def main() -> int:
     ds.add_argument("--port", type=int, default=18188)
     ds.add_argument("--json", action="store_true")
 
-    dh = sub.add_parser("design-h3-i2v", help="管理 H3 单变体或全部 15 个视频模板的可逆派生图与 featured installs 映射")
+    dh = sub.add_parser(
+        "design-h3", aliases=["design-h3-i2v"],
+        help="管理 H3 单变体或全部 15 个视频模板的可逆派生图与 featured installs 映射；旧名 design-h3-i2v 仍可用")
     dh.add_argument("action", choices=(
         "status", "status-all", "enable", "enable-all", "disable", "disable-all",
         "preflight-enable", "preflight-disable"))
@@ -2696,7 +2707,7 @@ def main() -> int:
         return do_explain(args)
     if args.cmd == "design-status":
         return do_design_status(args)
-    if args.cmd == "design-h3-i2v":
+    if args.cmd in ("design-h3", "design-h3-i2v"):
         try:
             return do_design_h3(args)
         except (Refused, design_proxy.DesignError) as exc:
