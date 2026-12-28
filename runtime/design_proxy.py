@@ -7,6 +7,9 @@
   3. 按 client_id / prompt_id / 上传文件名维持上游实例亲和。
 
 不转换 workflow、不归一化 history、不接管 Design 云 API。
+
+Design 画布上的「本机 H3 i2v」（L2：派生图、featured installs 映射、桌面预检占位）已下线；
+本文件只留 cleanup_legacy_h3_i2v()，用于把旧机器上的那批遗留物幂等清掉。
 """
 from __future__ import annotations
 
@@ -26,7 +29,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -39,25 +41,12 @@ DEFAULT_DATA_DIR = (os.environ.get("HUB_PLUGIN_DATA_DIR")
 DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundled-plugins/comfyui"
 DEFAULT_UPSTREAMS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
 DEFAULT_PORT = 18188
-DEFAULT_GATEWAY = "http://127.0.0.1:8001"
-H3_WORKFLOW_ID = "template:bWluaW1heF9oM19iZjE2X2kydg"
-H3_EXPECTED_SOURCE_SHA256 = "bd893e8e1f20d57b4e348cc7ff22fb955dfdf040ae7e718c8f1b53bf33930cd1"
-H3_OFFICIAL_GRAPH_SHA256 = "e8d248bf092ad907b2b01a5f89e1cdb9081a7596d89b9d43a9e72be49d10e4d6"
-H3_LOCAL_FILENAME = "design-h3-i2v-remote.json"
-H3_MODEL_SWAPS = {
-    6: ("UNETLoader", "minimax_h3_fl2va_bf16.safetensors",
-        "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "unet_name"),
-    13: ("CLIPLoader", "qwen3vl_32b_minimax_h3_bf16.safetensors",
-         "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "clip_name"),
-}
-H3_OFFICIAL_DEPENDENCIES = (
-    ("diffusion_models", "minimax_h3_fl2va_bf16.safetensors"),
-    ("text_encoders", "qwen3vl_32b_minimax_h3_bf16.safetensors"),
-    ("vae", "minimax_h3_video_vae_fp16.safetensors"),
-    ("vae", "minimax_h3_audio_vae_fp32.safetensors"),
-)
-H3_PREFLIGHT_DIRNAME = "h3-preflight-models"
-H3_PREFLIGHT_MARKER = "libtv-h3-preflight-v1"
+# 已下线的 L2（Design 画布本机 H3 i2v）在旧机器上留下的痕迹。
+# 这些值只用于一次性清理，不再参与任何派生；新机器上应当完全不存在。
+LEGACY_H3_WORKFLOW_ID = "template:bWluaW1heF9oM19iZjE2X2kydg"
+LEGACY_H3_WORKFLOW_FILENAME = "design-h3-i2v-remote.json"
+LEGACY_H3_PREFLIGHT_DIRNAME = "h3-preflight-models"
+LEGACY_H3_PREFLIGHT_MARKER = "libtv-h3-preflight-v1"
 LOG_PATH = os.path.join(DEFAULT_DATA_DIR, "design-proxy.jsonl")
 ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
 
@@ -100,445 +89,6 @@ def read_json(path: str) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{path} 不是 JSON object")
     return value
-
-
-def fetch_json(url: str, timeout: float = 30) -> dict:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            value = json.loads(response.read())
-    except (OSError, ValueError) as exc:
-        raise DesignError(f"读取 JSON 失败 {url}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise DesignError(f"{url} 没有返回 JSON object")
-    return value
-
-
-def json_document(value) -> dict:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        return read_json(value)
-    raise DesignError("JSON 文档必须是 object 或文件路径")
-
-
-def featured_item(catalog: dict, workflow_id: str = H3_WORKFLOW_ID) -> dict:
-    workflows = catalog.get("workflows")
-    if workflows is None and catalog.get("id") == workflow_id:
-        return catalog
-    if not isinstance(workflows, list):
-        raise DesignError("featured catalog 缺 workflows 数组")
-    for item in workflows:
-        if isinstance(item, dict) and item.get("id") == workflow_id:
-            return item
-    raise DesignError(f"featured catalog 缺 {workflow_id}")
-
-
-def h3_fetch_inputs(gateway: str = DEFAULT_GATEWAY, detail_path: str = "",
-                    zh_path: str = "", en_path: str = "") -> tuple[dict, dict, dict]:
-    gateway = gateway.rstrip("/")
-    quoted = urllib.parse.quote(H3_WORKFLOW_ID, safe="")
-    detail = (json_document(detail_path) if detail_path else fetch_json(
-        f"{gateway}/api/comfyui/workflows/{quoted}?include_graph=true"))
-    zh = (json_document(zh_path) if zh_path else fetch_json(
-        f"{gateway}/api/comfyui/featured-workflows?locale=zh"))
-    en = (json_document(en_path) if en_path else fetch_json(
-        f"{gateway}/api/comfyui/featured-workflows?locale=en"))
-    return detail, featured_item(zh), featured_item(en)
-
-
-def _localized(zh: dict, en: dict, key: str):
-    values = {}
-    if isinstance(zh.get(key), str) and zh[key]:
-        values["zh"] = zh[key]
-    if isinstance(en.get(key), str) and en[key]:
-        values["en"] = en[key]
-    return values or None
-
-
-def official_h3_metadata(zh: dict, en: dict) -> dict:
-    """把两种语言的 API 展示项还原成 installs 需要的 Apollo definition 快照。"""
-    runtime_keys = {"installed", "selectable", "readiness", "dependencyAvailability",
-                    "reason", "source", "name"}
-    metadata = {key: value for key, value in en.items() if key not in runtime_keys}
-    metadata["id"] = H3_WORKFLOW_ID
-    for key in ("displayName", "shortDesc", "longDesc"):
-        localized = _localized(zh, en, key)
-        if not localized:
-            raise DesignError(f"官方元数据缺 {key}")
-        metadata[key] = localized
-
-    ids = en.get("tagIds") or []
-    en_tags, zh_tags = en.get("tags") or [], zh.get("tags") or []
-    if not ids or len(ids) != len(en_tags) or len(zh_tags) != len(ids):
-        raise DesignError("官方元数据 tags/tagIds 无法按中英文对齐")
-    metadata["tags"] = []
-    for index, tag_id in enumerate(ids):
-        label = {"zh": zh_tags[index], "en": en_tags[index]}
-        if not all(isinstance(value, str) and value for value in label.values()):
-            raise DesignError("官方 tag 文案不完整")
-        metadata["tags"].append({"id": tag_id, "label": label})
-
-    zh_attributions = {item.get("id"): item for item in zh.get("attributions") or []
-                       if isinstance(item, dict)}
-    attributions = []
-    for en_item in en.get("attributions") or []:
-        if not isinstance(en_item, dict):
-            continue
-        item = dict(en_item)
-        zh_item = zh_attributions.get(item.get("id")) or {}
-        for key in ("name", "url"):
-            localized = _localized(zh_item, item, key)
-            if localized:
-                item[key] = localized
-        zh_licenses = {value.get("id"): value for value in zh_item.get("licenses") or []
-                       if isinstance(value, dict)}
-        licenses = []
-        for en_license in item.get("licenses") or []:
-            if not isinstance(en_license, dict):
-                continue
-            license_value = dict(en_license)
-            zh_license = zh_licenses.get(license_value.get("id")) or {}
-            for key in ("name", "notice", "acceptanceText"):
-                localized = _localized(zh_license, license_value, key)
-                if localized:
-                    license_value[key] = localized
-            licenses.append(license_value)
-        if licenses:
-            item["licenses"] = licenses
-        attributions.append(item)
-    metadata["attributions"] = attributions
-    metadata.pop("tagIds", None)
-    return metadata
-
-
-def graph_sha256(graph: dict) -> str:
-    raw = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-
-def h3_local_workflow_id(filename: str = H3_LOCAL_FILENAME) -> str:
-    digest = base64.urlsafe_b64encode(filename.encode("utf-8")).decode("ascii").rstrip("=")
-    return "user:" + digest
-
-
-def derive_h3_graph(official: dict) -> dict:
-    """只替换两个 loader；官方根 subgraph 的 5 个 widgets 与采样结构原样保留。"""
-    graph = copy_json(official.get("graph"))
-    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
-        raise DesignError("官方详情缺 graph.nodes")
-    subgraphs = (graph.get("definitions") or {}).get("subgraphs") or []
-    if not isinstance(subgraphs, list):
-        raise DesignError("官方 graph.definitions.subgraphs 不是数组")
-    for node_id, (node_type, old_name, new_name, named_key) in H3_MODEL_SWAPS.items():
-        matches = [(subgraph, node) for subgraph in subgraphs for node in subgraph.get("nodes") or []
-                   if node.get("id") == node_id and node.get("type") == node_type]
-        if len(matches) != 1:
-            raise DesignError(f"官方图中 {node_id} {node_type} 匹配数={len(matches)}，拒绝派生")
-        _, node = matches[0]
-        widgets = node.get("widgets_values")
-        if not isinstance(widgets, list) or not widgets or widgets[0] != old_name:
-            raise DesignError(f"节点 {node_id} 不是预期的 {old_name}：{widgets!r}")
-        widgets[0] = new_name
-        named = node.get("widgets_values_named")
-        if isinstance(named, dict) and named_key in named:
-            named[named_key] = new_name
-
-    subgraph_ids = {subgraph.get("id") for subgraph in subgraphs}
-    roots = [node for node in graph["nodes"] if node.get("type") in subgraph_ids]
-    if len(roots) != 1 or len(roots[0].get("widgets_values") or []) != 5:
-        raise DesignError("官方根参数 subgraph 不是预期的 5 widgets 布局，拒绝派生")
-    return graph
-
-
-def copy_json(value):
-    return json.loads(json.dumps(value, ensure_ascii=False))
-
-
-def h3_paths(data_dir: str) -> dict:
-    data_dir = os.path.abspath(os.path.expanduser(data_dir))
-    filename = H3_LOCAL_FILENAME
-    return {
-        "dataDir": data_dir,
-        "workflowPath": os.path.join(
-            data_dir, "userdata", "user", "default", "workflows", filename),
-        "installsPath": os.path.join(data_dir, "featured-workflow-installs.json"),
-        "localWorkflowId": h3_local_workflow_id(filename),
-    }
-
-
-def enable_h3_i2v(data_dir: str, official: dict, zh: dict, en: dict,
-                  apply: bool, expected_official_sha: str = H3_OFFICIAL_GRAPH_SHA256) -> dict:
-    paths = h3_paths(data_dir)
-    official_hash = graph_sha256(official["graph"])
-    if official_hash != expected_official_sha:
-        raise DesignError(f"官方图 sha={official_hash}，预期 {expected_official_sha}；拒绝未知版本")
-    if official.get("id") != H3_WORKFLOW_ID:
-        raise DesignError(f"官方详情 id={official.get('id')!r}，不是 {H3_WORKFLOW_ID}")
-    if official.get("source_sha256") not in (None, official_hash):
-        raise DesignError("官方详情 source_sha256 与 graph 重算结果不一致")
-
-    graph = derive_h3_graph(official)
-    derived_hash = graph_sha256(graph)
-    metadata = official_h3_metadata(zh, en)
-    entry = {
-        "local_workflow_id": paths["localWorkflowId"],
-        "metadata": metadata,
-        "graph_sha256": derived_hash,
-        "source_sha256": H3_EXPECTED_SOURCE_SHA256,
-    }
-
-    workflow_exists = os.path.isfile(paths["workflowPath"])
-    if workflow_exists:
-        try:
-            current_graph = read_json(paths["workflowPath"])
-        except (OSError, ValueError) as exc:
-            raise DesignError(f"已有派生工作流不可读，拒绝覆盖：{exc}") from exc
-        if current_graph != graph:
-            raise DesignError(
-                f"{paths['workflowPath']} 已存在且内容不同；拒绝覆盖用户工作流")
-
-    installs = {}
-    if os.path.isfile(paths["installsPath"]):
-        installs = read_json(paths["installsPath"])
-    previous = installs.get(H3_WORKFLOW_ID)
-    if (isinstance(previous, dict)
-            and previous.get("local_workflow_id") not in (None, paths["localWorkflowId"])):
-        raise DesignError("目标 template 已映射到其他本地工作流；拒绝覆盖")
-    install_changed = previous != entry
-    changed = not workflow_exists or install_changed
-
-    result = {
-        **paths, "officialGraphSha256": official_hash, "graphSha256": derived_hash,
-        "sourceSha256": H3_EXPECTED_SOURCE_SHA256, "changed": changed,
-        "workflowExists": workflow_exists, "installChanged": install_changed,
-        "applied": bool(apply and changed),
-        "modelSwaps": {str(node_id): values[2] for node_id, values in H3_MODEL_SWAPS.items()},
-        "note": "install 只代表工作流映射；四个官方 BF16 依赖仍需通过桌面模型预检。",
-    }
-    if not apply or not changed:
-        return result
-
-    # 先落工作流，再更新映射；映射失败时最多留下一个未被引用的新文件。
-    atomic_json(paths["workflowPath"], graph)
-    installs[H3_WORKFLOW_ID] = entry
-    atomic_json(paths["installsPath"], installs)
-    result["applied"] = True
-    return result
-
-
-def h3_i2v_status(data_dir: str) -> dict:
-    paths = h3_paths(data_dir)
-    result = {**paths, "preflight": h3_preflight_status(data_dir),
-              "mapped": False, "mappingValid": False, "workflowExists": False,
-              "graphMatches": False, "graphSha256": None}
-    try:
-        installs = read_json(paths["installsPath"])
-        entry = installs.get(H3_WORKFLOW_ID)
-    except FileNotFoundError:
-        entry = None
-    except (OSError, ValueError) as exc:
-        result["installsError"] = str(exc)
-        return result
-    if isinstance(entry, dict):
-        result["mapped"] = entry.get("local_workflow_id") == paths["localWorkflowId"]
-        result["mappingValid"] = bool(
-            result["mapped"] and entry.get("graph_sha256") and entry.get("source_sha256"))
-        result["registeredGraphSha256"] = entry.get("graph_sha256")
-        result["sourceSha256"] = entry.get("source_sha256")
-    if os.path.isfile(paths["workflowPath"]):
-        result["workflowExists"] = True
-        try:
-            graph = read_json(paths["workflowPath"])
-            result["graphSha256"] = graph_sha256(graph)
-            result["graphMatches"] = (
-                isinstance(entry, dict)
-                and result["graphSha256"] == entry.get("graph_sha256"))
-        except (OSError, ValueError) as exc:
-            result["workflowError"] = str(exc)
-    return result
-
-
-def disable_h3_i2v(data_dir: str, apply: bool) -> dict:
-    paths = h3_paths(data_dir)
-    if not os.path.isfile(paths["installsPath"]):
-        return {**paths, "removed": False, "reason": "installs 文件不存在"}
-    installs = read_json(paths["installsPath"])
-    entry = installs.get(H3_WORKFLOW_ID)
-    if entry is None:
-        return {**paths, "removed": False, "reason": "没有自有 template 映射"}
-    if not isinstance(entry, dict) or entry.get("local_workflow_id") != paths["localWorkflowId"]:
-        raise DesignError("目标 template 不是由本实现映射；拒绝删除")
-    if apply:
-        installs.pop(H3_WORKFLOW_ID, None)
-        atomic_json(paths["installsPath"], installs)
-    return {**paths, "removed": True, "applied": apply,
-            "workflowKept": paths["workflowPath"]}
-
-
-def _atomic_bytes(path: str, value: bytes) -> None:
-    directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".design-preflight-", dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(value)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def preflight_model_root(data_dir: str) -> str:
-    return os.path.join(h3_paths(data_dir)["dataDir"], H3_PREFLIGHT_DIRNAME)
-
-
-def preflight_placeholder_bytes() -> bytes:
-    header = {
-        "__metadata__": {
-            "libtv_h3_preflight": H3_PREFLIGHT_MARKER,
-            "notice": "Desktop dependency check only; these are not model weights.",
-        },
-        "preflight_only": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
-    }
-    raw = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    raw += b" " * (-len(raw) % 8)
-    return struct.pack("<Q", len(raw)) + raw + b"\0\0\0\0"
-
-
-def preflight_marker(path: str) -> str | None:
-    """只读 header；带我方 marker 才允许 disable 删除。"""
-    try:
-        with open(path, "rb") as fh:
-            length_raw = fh.read(8)
-            if len(length_raw) != 8:
-                return None
-            header_len = struct.unpack("<Q", length_raw)[0]
-            if header_len > 1024 * 1024:
-                return None
-            header = json.loads(fh.read(header_len))
-    except (OSError, ValueError, struct.error):
-        return None
-    metadata = header.get("__metadata__") if isinstance(header, dict) else None
-    if not isinstance(metadata, dict):
-        return None
-    value = metadata.get("libtv_h3_preflight")
-    return value if value == H3_PREFLIGHT_MARKER else None
-
-
-def _read_preflight_config(data_dir: str) -> tuple[str, dict]:
-    path = os.path.join(h3_paths(data_dir)["dataDir"], "model-paths.json")
-    config = read_json(path)
-    directories = config.get("directories")
-    if (config.get("schemaVersion") != 1 or not isinstance(directories, list)
-            or not all(isinstance(item, str) and os.path.isabs(item) for item in directories)):
-        raise DesignError(f"{path} 不是受支持的 schemaVersion=1/directories 配置；拒绝修改")
-    return path, config
-
-
-def _preflight_files(root: str) -> list[dict]:
-    files = []
-    for directory, name in H3_OFFICIAL_DEPENDENCIES:
-        path = os.path.join(root, directory, name)
-        state = "missing"
-        if os.path.isfile(path):
-            state = "ours" if preflight_marker(path) else "preexisting"
-        files.append({"directory": directory, "name": name, "path": path, "state": state})
-    return files
-
-
-def h3_preflight_status(data_dir: str) -> dict:
-    root = preflight_model_root(data_dir)
-    result = {"root": root, "configured": False, "files": _preflight_files(root)}
-    try:
-        path, config = _read_preflight_config(data_dir)
-        result["modelPathsPath"] = path
-        result["configured"] = root in config["directories"]
-        result["activeDirectory"] = config.get("activeDirectory")
-    except FileNotFoundError:
-        result["modelPathsError"] = "model-paths.json 不存在"
-    except (OSError, ValueError, DesignError) as exc:
-        result["modelPathsError"] = str(exc)
-    return result
-
-
-def enable_h3_preflight(data_dir: str, apply: bool) -> dict:
-    data_dir = h3_paths(data_dir)["dataDir"]
-    path, config = _read_preflight_config(data_dir)
-    root = preflight_model_root(data_dir)
-    if os.path.islink(root):
-        raise DesignError(f"预检根目录是符号链接，拒绝写入：{root}")
-    files = _preflight_files(root)
-    needs_write = [item["path"] for item in files if item["state"] == "missing"]
-    path_needed = root not in config["directories"]
-    changed = bool(needs_write or path_needed)
-    result = {"dataDir": data_dir, "root": root, "modelPathsPath": path,
-              "backupPath": path + ".libtv-h3-preflight-backup",
-              "files": files, "wouldWrite": needs_write, "pathNeeded": path_needed,
-              "changed": changed, "applied": False,
-              "warning": "仅用于桌面文件存在/结构预检，不是真实模型权重。"}
-    if not apply or not changed:
-        return result
-
-    payload = preflight_placeholder_bytes()
-    for target in needs_write:
-        _atomic_bytes(target, payload)
-    if path_needed:
-        backup = result["backupPath"]
-        if not os.path.exists(backup):
-            with open(path, "rb") as fh:
-                _atomic_bytes(backup, fh.read())
-        config["directories"].append(root)
-        atomic_json(path, config)
-    result["applied"] = True
-    result["files"] = _preflight_files(root)
-    return result
-
-
-def disable_h3_preflight(data_dir: str, apply: bool) -> dict:
-    data_dir = h3_paths(data_dir)["dataDir"]
-    root = preflight_model_root(data_dir)
-    path = os.path.join(data_dir, "model-paths.json")
-    config = None
-    path_needed = False
-    if os.path.isfile(path):
-        path, config = _read_preflight_config(data_dir)
-        if config.get("activeDirectory") == root:
-            raise DesignError("activeDirectory 正指向预检目录；请先在 Design 设置中改回真实模型目录")
-        path_needed = root in config["directories"]
-    files = _preflight_files(root)
-    removable = [item["path"] for item in files if item["state"] == "ours"]
-    kept = [item["path"] for item in files if item["state"] == "preexisting"]
-    result = {"root": root, "modelPathsPath": path, "pathConfigured": path_needed,
-              "wouldRemove": removable, "preexistingKept": kept,
-              "changed": bool(path_needed or removable), "applied": False}
-    if not apply:
-        return result
-
-    if path_needed:
-        config["directories"] = [item for item in config["directories"] if item != root]
-        atomic_json(path, config)
-    removed = []
-    for target in removable:
-        try:
-            os.unlink(target)
-            removed.append(target)
-        except FileNotFoundError:
-            pass
-    for directory in sorted({os.path.dirname(item["path"]) for item in files}, reverse=True):
-        try:
-            os.rmdir(directory)
-        except OSError:
-            pass
-    try:
-        os.rmdir(root)
-    except OSError:
-        pass
-    result["removedFiles"] = removed
-    result["applied"] = True
-    return result
 
 
 def default_target() -> str:
@@ -696,6 +246,162 @@ def purge_prepared_state(data_dir: str, install_dir: str = "") -> dict:
     except OSError:
         pass
     return {"removed": removed, "userdataKept": os.path.join(root, "userdata")}
+
+
+def _legacy_workflow_local_id() -> str:
+    """旧派生工作流的 local id 算法：user: + base64url(文件名)。"""
+    raw = LEGACY_H3_WORKFLOW_FILENAME.encode("utf-8")
+    return "user:" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def _legacy_preflight_marker(path: str) -> str | None:
+    """只读 safetensors header；读不出结构或没有 metadata 就返回 None（= 不是我们的占位）。"""
+    try:
+        with open(path, "rb") as fh:
+            length_raw = fh.read(8)
+            if len(length_raw) != 8:
+                return None
+            header_len = struct.unpack("<Q", length_raw)[0]
+            if header_len > 1024 * 1024:
+                return None
+            header = json.loads(fh.read(header_len))
+    except (OSError, ValueError, struct.error):
+        return None
+    metadata = header.get("__metadata__") if isinstance(header, dict) else None
+    if not isinstance(metadata, dict):
+        return None
+    return metadata.get("libtv_h3_preflight")
+
+
+def _legacy_preflight_scan(root: str) -> tuple[list[str], list[str]]:
+    """返回 (带我方 marker 的占位, 其余文件)；真实权重（含同名文件）只在后者里。"""
+    ours, others = [], []
+    for base, _dirs, names in os.walk(root):
+        for name in names:
+            path = os.path.join(base, name)
+            if _legacy_preflight_marker(path) == LEGACY_H3_PREFLIGHT_MARKER:
+                ours.append(path)
+            else:
+                others.append(path)
+    return sorted(ours), sorted(others)
+
+
+def cleanup_legacy_h3_i2v(data_dir: str, apply: bool) -> dict:
+    """一次性清掉已下线的 Design H3 L2 遗留；幂等，只删能证明是我方的文件。
+
+    三条判定（任一不满足 → 保留并在 kept 里说明原因）：
+      1. installs：键必须等于旧 template id，且 local_workflow_id 等于旧派生值；
+      2. 派生工作流：sha256 必须等于 installs 记录的 graph_sha256（用户改过就留）；
+      3. 预检占位：safetensors header 的 __metadata__.libtv_h3_preflight 必须是旧 marker。
+    model-paths.json 只摘掉自有目录；activeDirectory 仍指着它时不摘、也不删占位，
+    避免把 Design 的模型根留成空目录。
+    """
+    data_root = os.path.abspath(os.path.expanduser(data_dir))
+    workflow_path = os.path.join(data_root, "userdata", "user", "default", "workflows",
+                                 LEGACY_H3_WORKFLOW_FILENAME)
+    installs_path = os.path.join(data_root, "featured-workflow-installs.json")
+    model_paths_path = os.path.join(data_root, "model-paths.json")
+    preflight_root = os.path.join(data_root, LEGACY_H3_PREFLIGHT_DIRNAME)
+
+    result = {
+        "dataDir": data_root, "workflowPath": workflow_path, "installsPath": installs_path,
+        "preflightRoot": preflight_root, "modelPathsPath": model_paths_path,
+        "installsEntryRemoved": False, "workflowRemoved": False,
+        "modelPathsDirectoryRemoved": False, "wouldRemove": [], "removedFiles": [],
+        "kept": [], "changed": False, "applied": False,
+    }
+
+    installs, owned, registered = {}, False, None
+    if os.path.isfile(installs_path):
+        try:
+            installs = read_json(installs_path)
+        except (OSError, ValueError) as exc:
+            result["kept"].append(f"installs 不可读，未改动：{exc}")
+            installs = {}
+    entry = installs.get(LEGACY_H3_WORKFLOW_ID)
+    owned = isinstance(entry, dict) and entry.get("local_workflow_id") == _legacy_workflow_local_id()
+    if entry is not None and not owned:
+        result["kept"].append(f"installs[{LEGACY_H3_WORKFLOW_ID}] 不指向旧派生工作流，未改动")
+    if owned:
+        registered = entry.get("graph_sha256")
+
+    workflow_ours = False
+    if os.path.isfile(workflow_path):
+        workflow_ours = bool(registered) and _file_sha256(workflow_path) == registered
+        if not workflow_ours:
+            result["kept"].append(f"{workflow_path} 与旧映射不符或无法归属，保留")
+
+    preflight_files, preflight_others = ([], [])
+    if os.path.isdir(preflight_root):
+        preflight_files, preflight_others = _legacy_preflight_scan(preflight_root)
+    result["wouldRemove"] = list(preflight_files)
+    result["preflightKept"] = preflight_others
+    config, remove_directory = None, False
+    if os.path.isfile(model_paths_path):
+        try:
+            config = read_json(model_paths_path)
+        except (OSError, ValueError) as exc:
+            result["kept"].append(f"model-paths.json 不可读，未改动：{exc}")
+            config = None
+        if config is not None and (config.get("schemaVersion") != 1
+                                   or not isinstance(config.get("directories"), list)):
+            result["kept"].append("model-paths.json 不是受支持的 schemaVersion=1/directories，未改动")
+            config = None
+        if config is not None and preflight_root in config["directories"]:
+            if config.get("activeDirectory") == preflight_root:
+                result["kept"].append("activeDirectory 仍指向预检目录：先在 Design 设置里改回"
+                                      "真实模型目录，再跑一次清理")
+                result["kept"].extend(preflight_files)
+                preflight_files, result["wouldRemove"] = [], []
+            else:
+                remove_directory = True
+
+    result["changed"] = bool(owned or workflow_ours or remove_directory or preflight_files)
+    if not apply or not result["changed"]:
+        return result
+
+    if owned:
+        installs.pop(LEGACY_H3_WORKFLOW_ID, None)
+        atomic_json(installs_path, installs)
+        result["installsEntryRemoved"] = True
+    if workflow_ours:
+        try:
+            os.unlink(workflow_path)
+            result["workflowRemoved"] = True
+        except FileNotFoundError:
+            pass
+    if remove_directory:
+        config["directories"] = [item for item in config["directories"] if item != preflight_root]
+        atomic_json(model_paths_path, config)
+        result["modelPathsDirectoryRemoved"] = True
+    removed = []
+    for target in preflight_files:
+        try:
+            os.unlink(target)
+            removed.append(target)
+        except FileNotFoundError:
+            pass
+    if removed:
+        for base, _dirs, names in os.walk(preflight_root, topdown=False):
+            if not names:
+                try:
+                    os.rmdir(base)
+                except OSError:
+                    pass
+    result["removedFiles"] = removed
+    result["applied"] = True
+    return result
 
 
 def rewrite_system_stats(body: bytes, userdata: str, port: int) -> bytes:

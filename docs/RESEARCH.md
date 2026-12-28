@@ -856,7 +856,7 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 | 层 | 范围 | 需要的东西 | 状态 |
 | --- | --- | --- | --- |
 | **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟡 真 app 编辑器已打开且连接/预览正常；两次画布 `/run` 未到 `/prompt`，排队/进度/新产物回流尚未端到端验收 |
-| **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 featured installs 与桌面预检已通过：`installed/selectable=true`、`readiness=ready`；`/run` 只创建节点并等待队列超时，未验证编译提交与任务回流 |
+| **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | ⛔ **2026-12-28 决定下线并已移除**：featured installs 与桌面预检一度做到 `installed/selectable=true`、`readiness=ready`，但两次 `/run` 均未到 `/prompt`，只创建节点并等队列超时；「回到画布」从未验证，留下的只是一个点了就超时的入口。派生图/installs/预检代码全删，旧机器的遗留由 `ctl.py design-cleanup-legacy` 收尾 |
 
 实施要点（L1 已按此落地，代码为 `runtime/design_proxy.py`）：
 
@@ -881,14 +881,15 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 python3 ctl.py design-up --prepare-only   # 只预置 current.json/.ready/userdata
 python3 ctl.py design-up                  # 预置并常驻 18188；默认上游 8000/8001/8002
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3-i2v status [--json]
-python3 ctl.py design-h3-i2v enable        # 可逆派生图 + featured installs；先可用 --dry-run
-python3 ctl.py design-h3-i2v preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
-python3 ctl.py design-h3-i2v preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
-python3 ctl.py design-h3-i2v disable       # 只移除自有 template 映射，保留工作流文件
+python3 ctl.py design-cleanup-legacy [--dry-run|--json]   # 清掉已下线的 L2 遗留，幂等
 python3 ctl.py design-down                # 停我方反代，恢复/删除 backend-state.json
 python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-proxy 的 current/.ready
 ```
+
+> 2026-12-28 起 L2 的 `design-h3-i2v` 子命令族（status/enable/disable/preflight-enable/
+> preflight-disable）已整体移除；本节下方关于派生图、双哈希、预检占位的记录保留为**历史实测证据**，
+> 不再对应任何可执行代码。清理命令只认三条归属判据：installs 键 + `local_workflow_id`、
+> 工作流 `sha256` 与 `graph_sha256` 相等、占位 safetensors 带 `libtv_h3_preflight` marker。
 
 - 安装目录不是简单的 `backend-<version>`：按
   `base64url(sha256(version + NUL + buildId + NUL + target)[:4])` 计算；当前
@@ -949,8 +950,9 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | L1 已验证到画布/连接/已有预览；L2 已完成官方 installs、派生图冻结与四模型预检，能力 ready；两次 `/run` 未到 `/prompt`，提交与产物回流仍未验证 | 先定位 workspace 命令与 `resource_v3` 节点打开/会话绑定，再在明确授权下提交一个最小任务；不要把 readiness 当生成成功 |
+| 1 | 验收边界是 L1 还是必须到 L2 | **已定（2026-12-28）：只保留 L1。** L2 的 installs/派生图/预检已整体移除；理由是能力虽 ready，但两次 `/run` 均未到 `/prompt`，「回到画布」无证据，投入产出不成立 | 不再追 L2；若将来重启，先把 workspace 命令与 `resource_v3` 节点打开/会话绑定定位清楚 |
 | 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |
 | 5 | 多实例策略 | 首版已采用轮询 + `prompt_id/client_id/filename` 内存亲和，不做 VRAM 选路 | 单 client 边界可用；多 client 队列聚合留到真出现需求时 |
+| 6 | L2 下线后旧机器怎么办 | `ctl.py design-cleanup-legacy` 一次性清理（`design-up` 启动时也跑同一份），幂等；只删能证明是我方的 installs 条目、派生图（`sha256` 对上 `graph_sha256`）和带 marker 的预检占位 | 只动 Design 自己的数据根；不改 `model-paths.json` 的其他目录，也不动 `activeDirectory` |

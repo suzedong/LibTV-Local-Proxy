@@ -17,6 +17,14 @@
 
 通路 2 的 `models` 族硬编码回落 `127.0.0.1:8188` → `proxy.py` 不是兜底，是必经件。
 
+**独立线（不属于上面两条通路）：MiniMax Design L1。** `runtime/design_proxy.py` 把 Design 插件
+固定访问的 `127.0.0.1:18188` 反代到同一批 4090；除 `GET /system_stats` 的 `system.argv` 外
+HTTP/WS 全透传，不做 history 归一化、产物回写、云 API 转换。状态根 `~/.hub/plugin-data/comfyui/`
+（`HUB_PLUGIN_DATA_DIR` 可改址），事件流 `<data-dir>/design-proxy.jsonl`。Design 画布上的
+「本机 H3 i2v」（L2：派生图 + featured installs + 桌面预检占位）**已下线**，`design_proxy.py`
+里只剩 `cleanup_legacy_h3_i2v()`；旧机器的遗留由 `design-cleanup-legacy` 幂等清理（`design-up`
+启动时也跑一次）。详见 DESIGN §8.7。
+
 ## 关键路径（副本名会漂，必须动态发现）
 
 ```
@@ -50,6 +58,8 @@ python3 ctl.py smoke [--since 4h --attempt N --json]
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
 python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
+python3 ctl.py design-up | design-down [--purge-state] | design-status   # 独立线：Design L1 的 18188 反代
+python3 ctl.py design-cleanup-legacy [--dry-run]   # 已下线的 Design H3 L2 遗留清理，幂等
 ```
 
 写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）。

@@ -4,10 +4,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -268,154 +270,137 @@ def test_http_and_websocket_roundtrip():
         upstream.server_close()
 
 
-def make_h3_official():
-    sg_id = "subgraph-h3"
-    graph = {
-        "nodes": [{"id": 105, "type": sg_id, "widgets_values": [
-            "prompt", "1:1 (Square)", "快速预览 0.4 MP / Preview", "5", 123]}],
-        "links": [],
-        "definitions": {"subgraphs": [{
-            "id": sg_id,
-            "nodes": [
-                {"id": 6, "type": "UNETLoader",
-                 "widgets_values": [d.H3_MODEL_SWAPS[6][1], "default"],
-                 "widgets_values_named": {"unet_name": d.H3_MODEL_SWAPS[6][1]}},
-                {"id": 13, "type": "CLIPLoader",
-                 "widgets_values": [d.H3_MODEL_SWAPS[13][1], "minimax", "default"]},
-                {"id": 11, "type": "VAELoader",
-                 "widgets_values": ["minimax_h3_video_vae_fp16.safetensors"]},
-            ],
-        }]},
-    }
-    official = {"id": d.H3_WORKFLOW_ID, "graph": graph}
-    zh = {"displayName": "H3", "shortDesc": "短", "longDesc": "长",
-          "tags": ["满血"], "tagIds": ["bf16"], "attributions": [],
-          "modelDependencies": [{"name": "official.safetensors", "directory": "vae"}],
-          "recommendation": {"systemMemoryBytes": 1}}
-    en = {**zh, "displayName": "H3 Full", "shortDesc": "short", "longDesc": "long",
-          "tags": ["BF16"], "source": "official", "installed": False,
-          "selectable": False, "readiness": "missing", "reason": "not installed",
-          "dependencyAvailability": []}
-    attribution = {"id": "base", "role": "base_model", "sourceKind": "minimax_official",
-                   "url": "https://example.com/model", "modified": False, "licenses": []}
-    zh["attributions"] = [{**attribution, "name": "基础模型"}]
-    en["attributions"] = [{**attribution, "name": "Base model"}]
-    return official, zh, en
+def write_placeholder(path: str, marker: str | None) -> None:
+    """与旧 preflight 占位同构的最小 safetensors：<u64 header 长度> + header + 4 字节数据。"""
+    header = {"__metadata__": {}, "preflight_only": {
+        "dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+    if marker:
+        header["__metadata__"]["libtv_h3_preflight"] = marker
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    raw += b" " * (-len(raw) % 8)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<Q", len(raw)) + raw + b"\0\0\0\0")
 
 
-def test_h3_install_is_hashed_idempotent_and_reversible():
-    official, zh, en = make_h3_official()
-    official_sha = d.graph_sha256(official["graph"])
+# 旧 L2 派生工作流的 local id 是 user: + base64url(文件名)，写死以证明与已发布的形态兼容
+LEGACY_LOCAL_ID = "user:ZGVzaWduLWgzLWkydi1yZW1vdGUuanNvbg"
+
+
+def make_legacy_h3_state(root: str) -> dict:
+    """复刻一台「开过 L2」的机器：installs 映射、派生图、预检占位 + model-paths 注入。"""
+    data = os.path.join(root, "data")
+    workflow_path = os.path.join(data, "userdata", "user", "default", "workflows",
+                                 d.LEGACY_H3_WORKFLOW_FILENAME)
+    d.atomic_json(workflow_path, {"nodes": [{"id": 105, "widgets_values": ["p"] * 5}],
+                                  "links": [], "definitions": {"subgraphs": []}})
+    with open(workflow_path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    other = {"local_workflow_id": "user:other", "metadata": {"id": "template:other"}}
+    installs_path = os.path.join(data, "featured-workflow-installs.json")
+    d.atomic_json(installs_path, {
+        d.LEGACY_H3_WORKFLOW_ID: {"local_workflow_id": LEGACY_LOCAL_ID,
+                                  "metadata": {"id": d.LEGACY_H3_WORKFLOW_ID},
+                                  "graph_sha256": digest, "source_sha256": "bd893e8e"},
+        "template:other": other,
+    })
+    models = os.path.join(data, "userdata", "models")
+    os.makedirs(models, exist_ok=True)
+    preflight_root = os.path.join(data, d.LEGACY_H3_PREFLIGHT_DIRNAME)
+    ours = os.path.join(preflight_root, "vae", "minimax_h3_video_vae_fp16.safetensors")
+    real = os.path.join(preflight_root, "vae", "user_real.safetensors")
+    write_placeholder(ours, d.LEGACY_H3_PREFLIGHT_MARKER)
+    with open(real, "wb") as fh:
+        fh.write(b"real weights")
+    model_paths_path = os.path.join(data, "model-paths.json")
+    d.atomic_json(model_paths_path, {
+        "schemaVersion": 1, "directories": [models, preflight_root],
+        "activeDirectory": models, "managedDataDirectory": models,
+    })
+    return {"data": data, "workflowPath": workflow_path, "installsPath": installs_path,
+            "modelPathsPath": model_paths_path, "models": models,
+            "preflightRoot": preflight_root, "ours": ours, "real": real, "other": other}
+
+
+def test_cleanup_removes_legacy_installs_workflow_and_preflight():
+    with tempfile.TemporaryDirectory() as root:
+        state = make_legacy_h3_state(root)
+
+        plan = d.cleanup_legacy_h3_i2v(state["data"], apply=False)
+        assert plan["changed"] is True and plan["applied"] is False
+        assert plan["wouldRemove"] == [state["ours"]]
+        assert d.LEGACY_H3_WORKFLOW_ID in d.read_json(state["installsPath"])
+        assert os.path.isfile(state["workflowPath"]) and os.path.isfile(state["ours"])
+
+        result = d.cleanup_legacy_h3_i2v(state["data"], apply=True)
+        assert result["installsEntryRemoved"] is True
+        assert result["workflowRemoved"] is True
+        assert result["modelPathsDirectoryRemoved"] is True
+        assert result["removedFiles"] == [state["ours"]]
+
+        installs = d.read_json(state["installsPath"])
+        assert d.LEGACY_H3_WORKFLOW_ID not in installs
+        assert installs["template:other"] == state["other"]
+        assert not os.path.exists(state["workflowPath"])
+        assert not os.path.exists(state["ours"])
+        with open(state["real"], "rb") as fh:
+            assert fh.read() == b"real weights"
+        assert result["preflightKept"] == [state["real"]]
+        assert d.read_json(state["modelPathsPath"])["directories"] == [state["models"]]
+        assert d.read_json(state["modelPathsPath"])["activeDirectory"] == state["models"]
+
+        again = d.cleanup_legacy_h3_i2v(state["data"], apply=True)
+        assert again["changed"] is False and again["applied"] is False
+
+
+def test_cleanup_keeps_user_workflow_and_foreign_state():
     with tempfile.TemporaryDirectory() as root:
         data = os.path.join(root, "data")
+        workflow_path = os.path.join(data, "userdata", "user", "default", "workflows",
+                                     d.LEGACY_H3_WORKFLOW_FILENAME)
+        d.atomic_json(workflow_path, {"nodes": [{"id": 1, "widgets_values": ["user edit"]}]})
         other = {"local_workflow_id": "user:other", "metadata": {"id": "template:other"}}
-        d.atomic_json(os.path.join(data, "featured-workflow-installs.json"),
-                      {"template:other": other})
+        installs_path = os.path.join(data, "featured-workflow-installs.json")
+        d.atomic_json(installs_path, {"template:other": other})
+        model_paths_path = os.path.join(data, "model-paths.json")
+        config = {"schemaVersion": 2, "directories": [os.path.join(data, "models")]}
+        d.atomic_json(model_paths_path, config)
 
-        plan = d.enable_h3_i2v(data, official, zh, en, False, official_sha)
-        assert plan["changed"] is True and plan["applied"] is False
-        assert not os.path.exists(plan["workflowPath"])
-
-        result = d.enable_h3_i2v(data, official, zh, en, True, official_sha)
-        assert result["applied"] is True
-        entry = d.read_json(result["installsPath"])[d.H3_WORKFLOW_ID]
-        assert entry["local_workflow_id"] == result["localWorkflowId"]
-        assert entry["graph_sha256"] == result["graphSha256"]
-        assert entry["source_sha256"] == d.H3_EXPECTED_SOURCE_SHA256
-        assert entry["metadata"]["displayName"] == {"zh": "H3", "en": "H3 Full"}
-        assert entry["metadata"]["tags"][0]["label"]["en"] == "BF16"
-        assert entry["metadata"]["attributions"][0]["url"] == {
-            "zh": "https://example.com/model", "en": "https://example.com/model"}
-        assert "source" not in entry["metadata"]
-        assert "installed" not in entry["metadata"]
-
-        stored = d.read_json(result["workflowPath"])
-        root_widgets = stored["nodes"][0]["widgets_values"]
-        assert root_widgets == ["prompt", "1:1 (Square)",
-                                "快速预览 0.4 MP / Preview", "5", 123]
-        loaders = stored["definitions"]["subgraphs"][0]["nodes"]
-        assert loaders[0]["widgets_values"][0] == d.H3_MODEL_SWAPS[6][2]
-        assert loaders[0]["widgets_values_named"]["unet_name"] == d.H3_MODEL_SWAPS[6][2]
-        assert loaders[1]["widgets_values"][0] == d.H3_MODEL_SWAPS[13][2]
-
-        again = d.enable_h3_i2v(data, official, zh, en, True, official_sha)
-        assert again["changed"] is False and again["applied"] is False
-        status = d.h3_i2v_status(data)
-        assert status["mapped"] and status["mappingValid"] and status["graphMatches"]
-
-        disabled = d.disable_h3_i2v(data, True)
-        assert disabled["removed"] is True
-        installs = d.read_json(result["installsPath"])
-        assert d.H3_WORKFLOW_ID not in installs
-        assert installs["template:other"] == other
-        assert os.path.isfile(result["workflowPath"])
+        result = d.cleanup_legacy_h3_i2v(data, apply=True)
+        assert result["changed"] is False and result["applied"] is False
+        assert os.path.isfile(workflow_path)
+        assert d.read_json(installs_path) == {"template:other": other}
+        assert d.read_json(model_paths_path) == config
+        assert any("无法归属" in note for note in result["kept"])
 
 
-def test_h3_refuses_unknown_official_graph_and_modified_user_file():
-    official, zh, en = make_h3_official()
-    official_sha = d.graph_sha256(official["graph"])
+def test_cleanup_keeps_edited_workflow_but_drops_stale_mapping():
     with tempfile.TemporaryDirectory() as root:
-        try:
-            d.enable_h3_i2v(root, official, zh, en, False, "0" * 64)
-        except d.DesignError:
-            pass
-        else:
-            raise AssertionError("未知官方图哈希必须拒绝")
+        state = make_legacy_h3_state(root)
+        with open(state["workflowPath"], "ab") as fh:
+            fh.write(b" ")           # 用户动过 → sha 不再等于 installs 记录的 graph_sha256
 
-        result = d.enable_h3_i2v(root, official, zh, en, True, official_sha)
-        graph = d.read_json(result["workflowPath"])
-        graph["nodes"][0]["widgets_values"][0] = "user edit"
-        d.atomic_json(result["workflowPath"], graph)
-        try:
-            d.enable_h3_i2v(root, official, zh, en, True, official_sha)
-        except d.DesignError:
-            pass
-        else:
-            raise AssertionError("已有用户修改不能被覆盖")
+        result = d.cleanup_legacy_h3_i2v(state["data"], apply=True)
+        assert result["installsEntryRemoved"] is True
+        assert result["workflowRemoved"] is False
+        assert os.path.isfile(state["workflowPath"])
+        assert d.LEGACY_H3_WORKFLOW_ID not in d.read_json(state["installsPath"])
 
 
-def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
+def test_cleanup_leaves_preflight_alone_when_active_directory_points_at_it():
     with tempfile.TemporaryDirectory() as root:
-        models = os.path.join(root, "userdata", "models")
-        os.makedirs(models)
-        config_path = os.path.join(root, "model-paths.json")
-        d.atomic_json(config_path, {
-            "schemaVersion": 1, "directories": [models],
-            "activeDirectory": models, "managedDataDirectory": models,
-        })
-        preexisting = os.path.join(
-            root, d.H3_PREFLIGHT_DIRNAME,
-            d.H3_OFFICIAL_DEPENDENCIES[0][0], d.H3_OFFICIAL_DEPENDENCIES[0][1])
-        os.makedirs(os.path.dirname(preexisting))
-        with open(preexisting, "wb") as fh:
-            fh.write(b"not ours")
+        state = make_legacy_h3_state(root)
+        config = d.read_json(state["modelPathsPath"])
+        config["activeDirectory"] = state["preflightRoot"]
+        d.atomic_json(state["modelPathsPath"], config)
+        os.unlink(state["workflowPath"])          # 只留「模型根还指着预检目录」这一种状态
 
-        plan = d.enable_h3_preflight(root, False)
-        assert plan["changed"] and len(plan["wouldWrite"]) == 3
-        assert all(not os.path.exists(path) for path in plan["wouldWrite"])
-
-        result = d.enable_h3_preflight(root, True)
-        assert result["applied"] is True
-        states = {item["name"]: item["state"] for item in result["files"]}
-        assert states[d.H3_OFFICIAL_DEPENDENCIES[0][1]] == "preexisting"
-        for _, name in d.H3_OFFICIAL_DEPENDENCIES[1:]:
-            assert states[name] == "ours"
-        with open(preexisting, "rb") as fh:
-            assert fh.read() == b"not ours"
-        config = d.read_json(config_path)
-        assert config["directories"] == [models, d.preflight_model_root(root)]
-        assert config["activeDirectory"] == models
-        assert os.path.isfile(result["backupPath"])
-
-        again = d.enable_h3_preflight(root, True)
-        assert again["changed"] is False and again["applied"] is False
-
-        disabled = d.disable_h3_preflight(root, True)
-        assert len(disabled["removedFiles"]) == 3
-        assert disabled["preexistingKept"] == [preexisting]
-        with open(preexisting, "rb") as fh:
-            assert fh.read() == b"not ours"
-        assert d.read_json(config_path)["directories"] == [models]
+        result = d.cleanup_legacy_h3_i2v(state["data"], apply=True)
+        assert result["installsEntryRemoved"] is True
+        assert result["removedFiles"] == []
+        assert os.path.isfile(state["ours"])
+        assert d.read_json(state["modelPathsPath"])["directories"] == config["directories"]
+        assert any("activeDirectory" in note for note in result["kept"])
 
 
 if __name__ == "__main__":

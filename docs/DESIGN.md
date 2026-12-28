@@ -719,11 +719,7 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 ```bash
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3-i2v status [--json]
-python3 ctl.py design-h3-i2v enable [--dry-run|--json]
-python3 ctl.py design-h3-i2v preflight-enable [--dry-run|--json]
-python3 ctl.py design-h3-i2v preflight-disable [--dry-run|--json]
-python3 ctl.py design-h3-i2v disable [--dry-run|--json]
+python3 ctl.py design-cleanup-legacy [--dry-run|--json]
 python3 ctl.py design-down [--purge-state]
 ```
 
@@ -737,22 +733,27 @@ bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号�
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
 亲和映射只在内存，且不聚合 `/queue`、不复制上传；当前承诺边界是单 Design 编辑器/单 client。
 
-H3 官方 I2V 的 L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的
-turbo 图。`enable` 以官方图为底，只把 UNET/CLIP 两个 loader 改为远端实有的
-`minimax_h3_fl2va_pruned_int8_convrot` / `qwen3vl_32b_minimax_h3_nvfp4_awq`，保留根 subgraph
-的 5 个 widgets、采样与连线；派生工作流写入 `userdata/user/default/workflows/design-h3-i2v-remote.json`。
-`graph_sha256` 记派生图哈希，`source_sha256` 仍记注册能力要求的官方源哈希
-`bd893e8e…`，二者不能混用。`disable` 只删除本实现拥有的 template 映射并保留工作流文件；
-已有同路径异内容文件、未知官方图哈希或映射到其他 local id 时拒绝覆盖。
-`enable` 只代表 **installed**；网关执行预检另查官方四个 BF16/VAE 依赖。
-经用户单独授权后，`preflight-enable` 可在 `<data-dir>/h3-preflight-models/` 创建四个带
-`libtv_h3_preflight` metadata 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
-`model-paths.json` 的 `directories`；原配置备份为 `model-paths.json.libtv-h3-preflight-backup`。
-它不是真实权重，只通过桌面存在/完整性检查；若误执行官方 BF16 图会加载失败。
-`preflight-disable` 先从 `directories` 移除自有根目录，只删除带 marker 的四个文件，同名真实文件
-保留；不会改动 `activeDirectory`。2026-12-28 实测网关在数秒扫描后返回
-`installed=true / selectable=true / readiness=ready`。后续两次真实 `/run` 均未到达
-ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据见 `RESEARCH.md` §6.5。
+**L2（Design 画布上的「本机 H3 i2v」）已下线：** 曾经那条 `design-h3-i2v` 子命令族
+（派生官方 I2V 图 → `userdata/user/default/workflows/design-h3-i2v-remote.json`、
+写 `featured-workflow-installs.json` 映射、在 `h3-preflight-models/` 造四个带 marker 的
+占位 safetensors 并注入 `model-paths.json`）整族移除，`runtime/design_proxy.py` 里不再有
+模板 id、loader 替换表、派生函数与预检代码。理由与现场证据见 `RESEARCH.md` §6.5/§6.6：
+能力虽然 `readiness=ready`，但两次真实 `/run` 都没到 ComfyUI `/prompt`，
+「提交 → 采样 → 回到画布」这步从未成立，留着只会在 Design 里挂一个点了就超时的入口。
+
+已开过 L2 的机器由 `design-cleanup-legacy` 一次性收尾（`design-up` 启动时也会跑同一份，
+幂等、只读模式只出计划）。三条判定决定「是不是我方的」：
+
+1. `featured-workflow-installs.json` 的键必须等于旧 template id，且 `local_workflow_id`
+   等于旧派生值（`user:` + `base64url("design-h3-i2v-remote.json")`）→ 只摘这一条，
+   其他 template 条目原样保留；
+2. 派生工作流文件只有 `sha256` 与 installs 记录的 `graph_sha256` 相同才删（用户改过就留，
+   并在输出里报「无法归属，保留」）；
+3. `h3-preflight-models/` 下只有 safetensors header 带 `__metadata__.libtv_h3_preflight`
+   的文件才删，同名真实权重与非我方文件保留。
+
+`model-paths.json` 只摘掉自有目录；若 `activeDirectory` 仍指向它，则既不摘也不删占位
+（避免把 Design 的模型根留成空目录），只在输出里提示先在 Design 设置里改回真实模型目录。
 
 ---
 
@@ -765,7 +766,7 @@ ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**生成仍需人点 GUI**，脚本不驱动画布 |
 | 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed` | 无 full 档位、无 Turbo 关闭、无多 attempt 并行 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| Design L1/L2 只读 | `test_design_proxy.py` ✅ 9 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；H3 派生图 5 槽位/loader 替换/双哈希/幂等/拒绝覆盖/只删自有映射；预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常，gateway 返回 `installed/selectable=true`、`readiness=ready` | 占位权重只用于预检，未证明可采样；两次 `/run` 均未到 `/prompt`，编译提交、排队/进度/新产物 `/view` 与画布任务回流未端到端验收；未覆盖多 client `/queue` 聚合与混合素材 |
+| Design L1 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；L2 下线后的遗留清理：installs 只摘旧 template 条目、派生图按 `graph_sha256` 判定（用户改过就留）、预检占位按 marker 判定且同名真实文件保留、`activeDirectory` 指向预检目录时不动、二次执行幂等；Design 4.0.24 画布与已有素材预览正常 | 未覆盖多 client `/queue` 聚合与混合素材；L2 已下线，不再验收画布能力 |
 
 **仍要补的测试**：
 1. `test_multi_upstream_routing.py`：prompt→(instance) 绑定后，history/view/ws 必须回到同一实例（依赖 §11.1 实现）。
