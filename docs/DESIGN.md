@@ -743,14 +743,11 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 ```bash
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3 status [--json]
 python3 ctl.py design-h3 status-all [--json]
-python3 ctl.py design-h3 enable [--dry-run|--json]
 python3 ctl.py design-h3 enable-all [--dry-run|--json]
 python3 ctl.py design-h3 disable-all [--dry-run|--json]
 python3 ctl.py design-h3 preflight-enable [--dry-run|--json]
 python3 ctl.py design-h3 preflight-disable [--dry-run|--json]
-python3 ctl.py design-h3 disable [--dry-run|--json]
 python3 ctl.py design-down [--purge-state]
 ```
 
@@ -768,9 +765,9 @@ H3 的 L2 入口使用独立的 `featured-workflow-installs.json` 映射，不�
 turbo 图。`H3_VARIANT_ROWS` 是 15 个官方 template 的唯一版本表：满血、轻量、两种 IR 2K 和
 fal LoRA，各含 T2V/I2V/R2V；每行固定官方 canonical graph SHA、注册源 SHA、本地文件名和根
 widget 数。`enable-all` 先完整预检全部派生和冲突再落盘，任一未知图或冲突都不写入。
-`enable` 仍操作原 I2V，并保留其既有 `design-h3-i2v-remote.json` 文件名。
-命令组正式名已改为 `design-h3`，旧名 `design-h3-i2v` 保留为兼容别名；后续 H3 图片/音频
-模板继续归入 `design-h3`，不再把 `i2v` 当作整个命令组的范围。
+CLI 只有 `status-all/enable-all/disable-all/preflight-*`，不再保留单 I2V 特殊命令或旧命令别名。
+BF16 I2V 只是 15 项之一，统一使用 `design-h3-full-i2v-remote.json`，不设特殊路径。
+后续 H3 图片/音频模板继续归入 `design-h3`，不再把 `i2v` 当作整个命令组的范围。
 
 派生只替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va 与 BF16 CLIP 改为远端实有的
 int8/NVFP4 名称，已经是 int8/NVFP4 的图保持不变；保留采样、连线和根 widgets（普通图 5 个，
@@ -778,7 +775,7 @@ IR 2K 图 4 个）。`graph_sha256` 记派生图哈希，installs 的 `source_sh
 官方 raw template SHA，二者不能混用。`disable-all` 只删除本实现拥有的 template 映射并保留
 工作流文件；已有同路径异内容文件、未知官方图哈希或映射到其他 local id 时拒绝覆盖。
 
-`enable` 只代表 **installed**；网关另查各 template 的 `modelDependencies`。
+`enable-all` 只代表 **installed**；网关另查各 template 的 `modelDependencies`。
 `preflight-enable` 在 `<data-dir>/h3-preflight-models/` 为 8 个基础模型创建带
 `libtv_h3_preflight` metadata 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
 `model-paths.json` 的 `directories`；原配置备份为 `model-paths.json.libtv-h3-preflight-backup`。
@@ -814,7 +811,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
 | 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 / `test_multi_upstream_routing.py` ✅ 18 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品；§11.1 亲和（prompt/client/artifact/assets 四张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品 | **2026-12-28 实测的契约缺口**：远端 0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（#19 10:24:09Z、#20 10:36:00Z 各一次 `history.normalized{dropped_keys:[id,metadata], bytes:171}`），正是主进程 `is()` 会拒的形态，归一化必须一直在路上；真 fixture 只有 #3 一次快照，别拿它当「远端不会变」的证据。无跨进程 e2e（用假上游 `ThreadingHTTPServer`，真远端升级只能靠 fixture 复检） |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 4）：`ctl smoke` 自己仍不驱动 GUI |
-| 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed`；**N1 后首跑 attempt #19**（内置三实例 + `policy=vram_free`，不再固定 `:8000`）：`route.selected{reason:"ws"}` 按 `[空闲, 显存]` 选 `:8000`（22847 MiB vs 1088/1252），`ws.routed → prompt.submitted → 每次 /history 轮询` 全程同实例，smoke 0 提醒；**attempt #20 实测**：`ctl generate` 提交 18:32:17 → `route.selected{reason:"ws"}` → `:8000`，终态 `succeeded/published/delivered=True`，产物 `4c49102f-…/video_00001_.mp4` 8,487,929 B（`0600`/nlink=1/目录内唯一/sha `50c5877a` == 事件），成片回流 `视频_11.mp4`；同一 shim 进程连做两次（#19/#20），心跳 `backfilled` 峰值升到 2 | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（attempt 在飞时「发送」变「处理中」，见 §11.2） |
+| 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed`；**N1 后首跑 attempt #19**（内置三实例 + `policy=vram_free`，不再固定 `:8000`）：`route.selected{reason:"ws"}` 按 `[空闲, 显存]` 选 `:8000`（22847 MiB vs 1088/1252），`ws.routed → prompt.submitted → 每次 /history 轮询` 全程同实例，smoke 0 提醒；**attempt #20 实测**：`ctl generate` 提交 18:32:17 → `route.selected{reason:"ws"}` → `:8000`，终态 `succeeded/published/delivered=True`，产物 `4c49102f-…/video_00001_.mp4` 8,487,929 B（`0600`/nlink=1/目录内唯一/sha `50c5877a` == 事件），成片回流 `视频_11.mp4`；同一 shim 进程连做两次（#19/#20），心跳 `backfilled` 峰值升到 2；**#21 = sidecar 钉死 `:8001` + `policy=fixed`**（不探测）在只剩 1.06 GB free 的卡上真跑：`generation=3`、产物 4,011,519 B / sha `ec2db13f`、回流 `视频_12.mp4`、smoke 0 提醒 → 钉死一台这条配置路径与「显存吃紧」都不是阻断项（§11.2） | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（attempt 在飞时「发送」变「处理中」，见 §11.2） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
 | Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；15 变体版本表、fl2va/ref2va 与 int8/NVFP4 loader 替换、双哈希/幂等/拒绝覆盖/只删自有映射；8 项预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；真实 fal LoRA 补齐后，15 个 H3 模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，依赖缺失为空 | 8 个基础模型占位权重只用于预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证 |
@@ -979,10 +976,18 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
   `/queue` 两头为空 —— 这两条旁证都指向「不是这两个进程当下正用着」；但 `torch_vram_*` 三台都报 0.05–0.1 GB
   这个量级（连空闲的 `:8000` 也一样），字段可信度有限，别当铁证。剩下的可能：之前跑过模型留下的驻留
   （ComfyUI 的 scheduler 在新 graph 需要时会把缓存权重换出），或同卡上别的进程/容器。
-  只读端点分不出是哪种，**没实测过在 `:8001`/`:8002` 上真跑一个 H3 能不能换出成功** → 因此不能据显存
-  断言「这台集群跑不了两个并发 H3」，只能断言：`:8000` 是唯一确定干净的卡。
-  对选路的含义：`_pick` 用 `vram_free` 排序只是**偏好干净卡**，别把它当约束（真按它做硬地板会把可用卡误剔）；
-  并发能力要定论，得在 8001/8002 上真跑一次看换出与产物。
+  只读端点分不出是哪种，于是**实测掉了它（attempt #21，19:16）**：写 sidecar 钉死
+  `{"host":"10.203.3.52","port":8001}`（`policy=fixed`，不探测）→ `ctl down --shim` 重载 → 主进程重新
+  spawn（`generation=3`、pid 95285），`start{upstream:":8001", cluster:[:8001], policy:"fixed"}`，
+  而**提交前那张卡只有 1.06 GB free**。结果：19:16:16 `prompt.submitted` → 19:18:52 `history.normalized`
+  → 19:18:54 `output.backfilled`（4,011,519 B、sha `ec2db13f`、`upstream=10.203.3.52:8001`）→
+  `succeeded / published / delivered=True`、成片回流 `视频_12.mp4`、`smoke --attempt 21` 0 项提醒
+  （第一遍跑出 1 项 `backfilled=0` 的 WARN，等过一个 30 s 心跳周期复跑即 0 —— §9 那个坑第三次复现）。
+  跑完再探三台：`:8001` free **由 1.06 GB 变成 22.38 GB**（`:8000` 22.31、`:8002` 1.22 不变）
+  → 那 22.9 GB 是新任务进来就会被换出的驻留权重，**不是预留**。
+  对选路的含义：`vram_free` 只说明「这张卡上次跑过什么」，拿它做硬约束（地板）会把可用卡误剔；
+  能用的判据是 `/queue` 的排起数。也因此：显存层面两路并发 H3 现在**是**可行的（`:8000`、`:8001` 都干净），
+  挡住并发的只有 GUI 没有第二个提交入口。
 - 验收状态：GUI 路径不可达（上一段）；台账/命名空间/亲和/回写这层的并发由上述两条测试固化。
   剩下的未知全在主进程侧：`attemptId` 台账与 `generation` 是单实例语义，LibTV 什么时候会给出并发入口
   （多标签页画布？Design 的 workspace gateway `/run`？）未实测。

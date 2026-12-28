@@ -136,7 +136,12 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   否则产物明明已落盘却读到 0（attempt #19 实测：刚跑完就判 → 假 ❌ + 假 WARN）。
 - `verify_patch` 里「受管 python.exe == 工作区 shim.py」的 DRIFT **不是补丁漂移**，不阻断 `ctl build`
   （build 末尾的 `deploy_shim` 就是消除它的）；把它算进漂移会让「改 shim → build」这条路径死锁。
-- 远端 8002 显存常吃紧（曾 1.0/24.0 GB free）；两条通路共用同一批 4090。
+- 远端 `vram_free` 低 **≠** 这张卡不能用：实测 `:8001` 只剩 1.06 GB free，钉死它（sidecar `policy=fixed`）
+  仍跑通一个 H3（attempt #21，2m36s，smoke 0 提醒），跑完再探那张卡有 22.38 GB free（驻留被释放）
+  —— 那 22.9 GB 是上次跑过模型留下的权重，新任务会把它换出。`_pick` 按 `vram_free` 排序只是偏好，**别加显存地板**（会把可用卡误剔）；
+  两条通路共用同一批 4090。
+- `shim-upstream.json` 只在 shim 启动时读一次（`_apply_upstream_config()` 由 `main()` 调）→ 改或删 sidecar 之后
+  必须 `ctl down --shim`（0 running 才允许）重载才生效，别指望运行中的 shim 重新读配置。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
 - `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配，且被补丁 #4 放行的 `GetVideoComponents` 会额外产生输出项。
 - `ctl up` **不能**用 `nohup … &`：那只挡 SIGHUP，proxy 仍在调用方进程组里，AI 的 Shell 一收尾就被整组杀掉
