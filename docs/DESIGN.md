@@ -661,6 +661,11 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 已实现的**写操作**（每个都吃 `--dry-run`：打印的就是将要执行的同一条命令；`--json` 只输出计划、不执行）：
 
 ```
+python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]
+                      # 可重放的「点画布」（§9）：辅助功能枚举窗口 → 认画布 Agent 输入框（描述含「输入 @ 引用节点」
+                      #   + 右下「发送」几何配对）→ 聚焦 → 剪贴板粘贴 → Return；闸：令牌、无 running 任务、
+                      #   有在跑的补丁副本、class+坐标二次校验、粘贴读回、「发送」贴完变亮。
+                      #   之后按台账 ordinal 追新 attempt 到终态；契约判定仍交给 smoke。会创建真实任务
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
                       # = ./patch/build.sh（extract→patch→pack→锚点复检→4 个测试）
                       #   跑完强制 verify_patch 复检产物；产物 sha ≠ 运行副本 → 只提示，必须显式 --deploy
@@ -702,8 +707,10 @@ python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-kn
 `doctor`/`status`/`tail`/`explain` 全部只读：不改文件、不重启进程、不碰远端。
 写操作的 `build/up/launch/down/rollback` 已按上表把五条规则落成断言（实测：`launch --bundle /Applications/LibTV.app`
 → `拒绝 launch`；`rollback --purge` 不带确认 → `拒绝 rollback`；`build --dry-run`/`up --dry-run` 只打印命令）。
-冒烟判定已脚本化（`ctl smoke`，§9 2）；仍缺的是「可重放的生成」（驱动画布那一步）——
+冒烟判定已脚本化（`ctl smoke`，§9 2）、「可重放的生成」也已脚本化（`ctl generate`，§9）——
+判定与触发现在是一条链：`ctl generate` 点画布、追台账到终态，`ctl smoke --attempt N` 判契约。
 `ctl snapshot` / `ctl tui`（§11.11 4）与常驻服务 `ctl install-service` / `uninstall-service`（§11.11 3）已落地：
+通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
 通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
 服务跑 `local-h3/proxy/` 里的副本 —— 仓库在 `~/Documents` 下，launchd 起的进程读不到（§7）。
 
@@ -762,8 +769,9 @@ ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
 | 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品 | 无跨进程 e2e（用假上游 `ThreadingHTTPServer`，真远端升级只能靠 fixture 复检） |
-| 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**生成仍需人点 GUI**，脚本不驱动画布 |
+| 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 4）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed` | 无 full 档位、无 Turbo 关闭、无多 attempt 并行 |
+| 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
 | Design L1/L2 只读 | `test_design_proxy.py` ✅ 9 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；H3 派生图 5 槽位/loader 替换/双哈希/幂等/拒绝覆盖/只删自有映射；预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常，gateway 返回 `installed/selectable=true`、`readiness=ready` | 占位权重只用于预检，未证明可采样；两次 `/run` 均未到 `/prompt`，编译提交、排队/进度/新产物 `/view` 与画布任务回流未端到端验收；未覆盖多 client `/queue` 聚合与混合素材 |
 
@@ -786,7 +794,26 @@ ComfyUI `/prompt`，不能视为采样或回流验证；请求号与现场证据
    实测：attempt #17（16:37 GUI 提交、16:39:58 交付，`prompt_id=8ea3c936…`，产物 4,654,127 B、sha `bb0d6476`
    == 事件、成片回流 `视频_8.mp4`）全绿 exit 0；attempt #16 同窗复跑 exit 0；
    `--attempt 11 --since 30d`（产物已被 §12#5 清理）→ 5 项 FAIL、exit 1，负例证明它不是橡皮章。
-   **它仍不驱动 GUI**：生成一次还是要人点（本次是 Computer Use 走 `set_value` + Enter 提交），脚本负责把判定从回忆里拿出来。
+   **它不驱动 GUI**：触发那一步是下面 4 的 `ctl generate`；smoke 只把判定从回忆里拿出来。
+4. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]`
+   （`tests/test_generate.py` 10 项）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
+   （class / 点分层路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
+   只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
+   `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。
+   踩过的四个坑（都在代码里）：
+   ① **`set_value` 会把输入框里的 @节点 mention 压成纯文本**（整段替换 contenteditable）→ 用
+   `set the clipboard to txt` + `keystroke "v" using {command down}`，走编辑器原生输入路径；
+   ② **AX 点「发送」不触发 React 的 onClick**（`AXPress`、`AXPress` 的坐标点击都无 attempt）→ 真人等价路径是
+   聚焦输入框 + `key code 36`；③ **枚举时「发送」必然是灰的**（输入框为空），所以选择层只要求它存在，
+   启用闸挪到粘贴之后（`ERR send_disabled_after_paste`）——否则真机上 `pick` 永远是空集；
+   ④ AppleScript 里 `整数 & ","` 拼出的是 **list** 不是 text，坐标二次闸字符串比较必假（第一次真跑就是这么被自己拦下的）
+   → 逐维 `as integer` 比。
+   提交与否**不靠 UI 断言**：按台账 `ordinal` 严格大于基线认新 attempt（时间戳会并列），没出现就失败并截输入框区域
+   （`/tmp/h3_generate_timeout.png`）。提示词必须含 `本地 H3 视频`，否则可能落云端链路（花积分且不验证通路）。
+   真跑闭环（2026-12-28 17:29）：`ctl generate` 默认提示词 → `OK focused=yes pasted=yes send=enabled cleared=yes`
+   → attempt **#18** `succeeded / published / delivered`（`prompt_id=d0f19290…`，走 upstream `:8000`）
+   → `ctl smoke --attempt 18 --since 30m` 11 项全绿 exit 0（产物 3,399,532 B、`0600`/nlink=1/目录内唯一、
+   sha `77a2b582` == 事件、成片回流 `视频_9.mp4`）。`--dry-run` 打印的三条命令就是真正执行的三条。
 3. 通路 2 冒烟：`proxy.py` 未起时 `check_models` 的失败形态固化。
 
 已补齐的三项（§3.6/§3.7/§3.8 三条最脆契约）用 `/tmp/h3_probe/` 的真 fixture 复检；fixture 不存在时自动跳过合成用例仍全跑。
@@ -978,7 +1005,8 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 5. ~~冒烟断言~~ ✅ 2026-12-28 15:05–15:08 真跑：新部署体下真点 GUI 发出一条 t2v，attempt #16
    `succeeded`/`published`/`deliveredAtMs` 非空，产物不变量全过，`explain` 与 `doctor` 均 `exit 0`（无 ERR）。
    判定已脚本化：`ctl smoke`（§9「仍要补的测试」2）复核同一次真跑的证据，`--attempt 11 --since 30d` 这类负例会 FAIL。
-   仍缺的是**可重放的生成**——脚本不驱动画布，点 GUI 那一步还是人（或 agent）。
+   可重放的生成也已落地（`ctl generate`，§9 4）：辅助功能定位画布输入框 → 粘贴 → Return，之后按台账
+   `ordinal` 追 attempt 到终态，判定仍是 `ctl smoke --attempt N`。
 
 ---
 

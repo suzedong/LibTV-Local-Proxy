@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""§9 可重放的生成（ctl generate）：选择规则、台账跟随、闸门的回归。
+
+不驱动 GUI、不联网：AppleScript 只被当作「一段文本 + 一份 TSV 输出」，
+所有判定（选哪个输入框、这次提交对应哪个 attempt、成没成）都在 Python 里，所以可测。
+
+跑法：python3 tests/test_generate.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import types
+
+os.environ.setdefault("H3_LOG_DIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs"))
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import ctl  # noqa: E402
+
+# 画布里真实出现过的两对：底部 Agent 输入框（可提交）+ 首页 compose 区（不可提交）。
+# 坐标与尺寸取自 System Events 实测（window 1 @180,71 1440x900）。
+CANVAS_TA = {"class": "text area", "path": "1.1.1.2.1.3.1.1", "x": 1039, "y": 845,
+             "w": 561, "h": 64, "enabled": True,
+             "description": "输入 @ 引用节点，或指定模型完成任务", "value": "本地 H3 视频"}
+CANVAS_SEND = {"class": "button", "path": "1.1.1.2.1.3.7", "x": 1574, "y": 921, "w": 24, "h": 24,
+               "enabled": True, "description": "发送", "value": ""}
+HOME_TA = {"class": "text field", "path": "1.1.1.1.1.1.1.1.1.5.1.1", "x": 314, "y": 703,
+           "w": 628, "h": 66, "enabled": True,
+           "description": "说出你的创意，或者从下方按钮开始创作", "value": ""}
+HOME_SEND = {"class": "button", "path": "1.1.1.1.1.1.1.1.1.6", "x": 1340, "y": 351, "w": 32,
+             "h": 32, "enabled": True, "description": "发送", "value": ""}
+
+DUMP_TSV = "\n".join([
+    "text area\t1.1.1.2.1.3.1.1\t1039\t845\t561\t64\t1\t输入 @ 引用节点，或指定模型完成任务\t本地 H3 视频",
+    "button\t1.1.1.2.1.3.7\t1574\t921\t24\t24\t1\t发送\t",
+    # 同一个令牌、但「发送」不在右下 → 不算一对
+    "text area\t9.9.9\t100\t100\t300\t60\t1\t输入 @ 引用节点\t",
+    "button\t9.9.10\t200\t600\t24\t24\t1\t发送\t",
+    # 首页那个：几何上自成一对，但描述没有令牌 → 必须不选（实测空输入框时它自己也是灰的）
+    "text field\t1.1.1.1.1.1.1.1.1.5.1.1\t314\t703\t628\t66\t1\t说出你的创意\t",
+    "button\t1.1.1.1.1.1.1.1.1.6\t1340\t351\t32\t32\t0\t发送\t",
+    "static text\t7.7\t1\t2\t3\t4\t1\t会被解析但选择层不认\t",
+    "button\tbroken\tx\ty\tz\tq\t1\t发送\t",
+])
+
+
+def row(**kw):
+    base = {"attemptId": "a", "ordinal": None, "phase": "succeeded", "terminalReason": None,
+            "namespace": None, "runtimeGeneration": 1, "progress": 100, "stage": "done",
+            "delivered": True, "progressAtMs": 0, "createdAtMs": 0, "path": "/dev/null"}
+    base.update(kw)
+    return base
+
+
+def test_ax_rows():
+    rows = ctl.ax_rows(DUMP_TSV)
+    assert len(rows) == 7, f"应解析 7 行（坐标不是整数的那行丢掉），实得 {len(rows)}"
+    ta = rows[0]
+    assert (ta["x"], ta["y"], ta["w"], ta["h"]) == (1039, 845, 561, 64)
+    assert ta["enabled"] is True and ta["class"] == "text area"
+    assert rows[5]["enabled"] is False and rows[5]["path"] == HOME_SEND["path"], "enabled=0 必须读成 False"
+    assert all("x" != r["x"] for r in rows), "坐标不是整数的那行应被丢弃"
+    # 描述里带空格不能被切开，值里的空格同理
+    assert "引用节点" in rows[0]["description"]
+    # static text 之类会进表（解析层不挑类别），但选择层不会把它当输入框
+    assert any(r["class"] == "static text" for r in rows)
+    assert all(r["class"] != "static text" for r in ctl.pick_composers(rows))
+
+
+def test_pick_composers_token_is_hard():
+    hits = ctl.pick_composers(ctl.ax_rows(DUMP_TSV))
+    assert len(hits) == 1, f"只应命中底部 Agent 输入框，实得 {[h['path'] for h in hits]}"
+    assert hits[0]["path"] == CANVAS_TA["path"]
+    assert hits[0]["send"] == CANVAS_SEND["path"], "提交对里要带出「发送」，便于核对"
+
+
+def test_pick_composers_needs_a_send_pair():
+    rows = [dict(CANVAS_TA), dict(CANVAS_SEND, enabled=False)]
+    assert len(ctl.pick_composers(rows)) == 1, \
+        "空输入框时「发送」必然是灰的 —— 启用发生在贴上台词之后，枚举阶段不能拿它当闸"
+    assert ctl.pick_composers(rows)[0]["send_enabled"] is False
+    # 按钮离得太远（在输入框左上方）→ 不算同一对
+    rows = [dict(CANVAS_TA), dict(CANVAS_SEND, x=200, y=600)]
+    assert ctl.pick_composers(rows) == []
+    # 紧贴右下角的 slack 内仍算同一对
+    rows = [dict(CANVAS_TA), dict(CANVAS_SEND, x=CANVAS_TA["x"] + CANVAS_TA["w"] + 10,
+                                 y=CANVAS_TA["y"] + CANVAS_TA["h"] + 10)]
+    assert len(ctl.pick_composers(rows)) == 1
+
+
+def test_pick_composers_ambiguity_is_visible():
+    rows = [dict(CANVAS_TA), dict(CANVAS_SEND),
+            dict(CANVAS_TA, path="8.8.8", x=CANVAS_TA["x"], y=CANVAS_TA["y"] - 300),
+            dict(CANVAS_SEND, path="8.8.9", y=CANVAS_SEND["y"] - 300)]
+    assert len(ctl.pick_composers(rows)) == 2, "两个候选要能被调用方看到并拒绝，而不是挑一个"
+
+
+def test_new_attempts_by_ordinal():
+    rows = [row(ordinal=17), row(ordinal=16), row(ordinal=None), row(ordinal="18")]
+    assert [ctl.ordinal_of(r) for r in rows] == [17, 16, -1, 18]
+    got = ctl.new_attempts(rows, 17)
+    assert [ctl.ordinal_of(r) for r in got] == [18], "只认严格大于基线的 ordinal，缺 ordinal 的丢"
+    assert ctl.new_attempts([row(ordinal=17), row(ordinal=16)], 17) == []
+    assert ctl.new_attempts([row(ordinal="x")], 17) == []
+
+
+def test_gen_outcome_matrix():
+    code, verdict, hint = ctl.gen_outcome(None, False)
+    assert code == 1 and "没有新 attempt" in verdict and "tail" in hint
+    code, verdict, _ = ctl.gen_outcome(row(ordinal=18, phase="running", delivered=False), True)
+    assert code == 1 and "仍是 running" in verdict, f"到点仍未落终态必须非 0：{verdict}"
+    code, verdict, _ = ctl.gen_outcome(row(ordinal=18, phase="succeeded", delivered=True), True)
+    assert code == 0, "已经 succeeded+delivered 就不算超时失败"
+    code, verdict, _ = ctl.gen_outcome(row(ordinal=18, phase="succeeded", delivered=False), False)
+    assert code == 1 and "delivered=False" in verdict, "succeeded 但没回流 = 没成"
+    code, verdict, hint = ctl.gen_outcome(row(ordinal=18, phase="failed", terminalReason="runtime-crashed",
+                                                delivered=False), False)
+    assert code == 1 and "explain" in hint and "runtime-crashed" in verdict
+
+
+def _args(**kw):
+    d = dict(prompt=ctl.DEFAULT_PROMPT, require=ctl.GENERATE_TOKEN, appear=2, wait=2,
+             no_wait=False, dry_run=False, json=False)
+    d.update(kw)
+    return types.SimpleNamespace(**d)
+
+
+def test_gates_refuse_before_touching_gui():
+    # 提示词里没有「本地 H3 视频」→ 可能落到云端链路（花积分且不验证这两条通路）
+    for p in ("生成一只猫", ctl.GENERATE_TOKEN.replace("视频", "")):
+        try:
+            ctl.do_generate(_args(prompt=p))
+            raise AssertionError(f"缺令牌的提示词应被拒绝：{p!r}")
+        except ctl.Refused as exc:
+            assert "云端" in str(exc), f"拒绝理由要说清代价：{exc}"
+    for p in ("", "   "):
+        try:
+            ctl.do_generate(_args(prompt=p))
+            raise AssertionError("空提示词应被拒绝")
+        except ctl.Refused as exc:
+            assert "为空" in str(exc)
+    # 已有 attempt 在跑 → 别点第二次（§11.2 未验证并行多 attempt）
+    old = ctl.running_tasks
+    ctl.running_tasks = lambda *a, **k: [row(ordinal=18, phase="running", delivered=False)]
+    try:
+        for kw in (dict(), dict(require="")):
+            try:
+                ctl.do_generate(_args(**kw))
+                raise AssertionError("running 时应拒绝 generate")
+            except ctl.Refused as exc:
+                assert "未落终态" in str(exc), f"要指名是谁在跑：{exc}"
+    finally:
+        ctl.running_tasks = old
+
+
+def test_flow_submit_then_track():
+    """dump → 选择 → submit → 台账出现新 attempt → 终态：整条只依赖被替换的取数函数。"""
+    old = {k: getattr(ctl, k) for k in
+           ("running_tasks", "bundles", "task_rows", "system_stats", "managed_pids",
+            "run_osascript")}
+    seen = {"os": [], "rows": 0}
+
+    def fake_os(path, argv=None, timeout=180.0):
+        seen["os"].append((path, list(argv or [])))
+        return (0, DUMP_TSV) if path.endswith("dump.applescript") else (0, "OK focused=yes pasted=yes cleared=yes val_after=")
+
+    def fake_rows(limit=6):
+        seen["rows"] += 1
+        # 第一次读 = 基线（只有 #17）；之后 = 新的 #18 已交付
+        if seen["rows"] <= 1:
+            return [row(ordinal=17, createdAtMs=1)]
+        return [row(ordinal=18, phase="succeeded", delivered=True, createdAtMs=2,
+                    namespace="5a952b5c-92b4-4512-b818-12d6ff629672")]
+
+    ctl.running_tasks = lambda *a, **k: []
+    ctl.bundles = lambda: [{"path": "/private/tmp/LibTV-T.app",
+                            "asar": "/private/tmp/LibTV-T.app/Contents/Resources/app.asar",
+                            "sha": "x", "mtime": 1, "pids": [7944]}]
+    ctl.task_rows = fake_rows
+    ctl.system_stats = lambda host, port, timeout=4.0: {"host": host, "port": port, "up": True,
+                                                        "version": "0.49.3", "os": "linux",
+                                                        "gpus": [{"name": "RTX 4090",
+                                                                  "vram_free_gb": 20.0,
+                                                                  "vram_total_gb": 24.0}]}
+    ctl.managed_pids = lambda: [40908]
+    ctl.run_osascript = fake_os
+    try:
+        assert ctl.do_generate(_args()) == 0, "succeeded+delivered 的这次生成应 exit 0"
+        assert len(seen["os"]) == 2, f"应恰好一次枚举 + 一次提交，实得 {len(seen['os'])}"
+        submit_path, submit_argv = seen["os"][1]
+        assert submit_path.endswith("submit.applescript")
+        assert submit_argv[0] == CANVAS_TA["path"], "提交必须落在选中的那个输入框上"
+        assert submit_argv[1] == "text area" and submit_argv[2:6] == ["1039", "845", "561", "64"], \
+            "class 与坐标要一起交给 submit 做二次闸"
+        assert submit_argv[6] == ctl.AX_PROMPT and os.path.isfile(ctl.AX_PROMPT)
+        assert submit_argv[7] == CANVAS_SEND["path"], "「发送」的路径也要交给 submit，贴完再看它亮没亮"
+        assert ctl.GENERATE_TOKEN in open(ctl.AX_PROMPT, encoding="utf-8").read()
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+
+
+def test_submit_error_never_polls():
+    """submit 的 ERR 分支都在按 Return 之前退出 → 不能出现「以为提交了」的轮询。"""
+    old = {k: getattr(ctl, k) for k in
+           ("running_tasks", "bundles", "task_rows", "system_stats", "managed_pids",
+            "run_osascript")}
+    rows_calls = [0]
+
+    def fake_os(path, argv=None, timeout=180.0):
+        return (0, DUMP_TSV) if path.endswith("dump.applescript") else (0, "ERR not_focused")
+
+    def fake_rows(limit=6):
+        rows_calls[0] += 1
+        return [row(ordinal=17)]
+
+    ctl.running_tasks = lambda *a, **k: []
+    ctl.bundles = lambda: [{"path": "/private/tmp/LibTV-T.app", "asar": "x", "sha": "x",
+                            "mtime": 1, "pids": [7944]}]
+    ctl.task_rows = fake_rows
+    ctl.system_stats = lambda host, port, timeout=4.0: {"host": host, "port": port, "up": False,
+                                                        "error": "down", "gpus": []}
+    ctl.managed_pids = lambda: []
+    ctl.run_osascript = fake_os
+    try:
+        ctl.do_generate(_args())
+        raise AssertionError("submit 报 ERR 应拒绝而不是继续")
+    except ctl.Refused as exc:
+        assert "没有第二次提交" in str(exc)
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+    assert rows_calls[0] == 1, "提交失败后不该开始轮询台账"
+
+
+def test_applescript_sources_are_embedded_and_named():
+    """两份脚本是内联的（部署形态与 shim 同理：不额外落模块），且占位符必须被替换掉。"""
+    dump = ctl.ax_src(ctl.AX_DUMP_SRC)
+    sub = ctl.ax_src(ctl.AX_SUBMIT_SRC)
+    assert "@PROC@" not in dump and "@PROC@" not in sub
+    assert ctl.AX_PROC in dump and ctl.AX_PROC in sub
+    assert "properties of every UI element" in dump, "整层取属性是枚举能在 15 s 内跑完的关键"
+    assert "key code 36" in sub and "AXPress" not in sub, \
+        "提交只认 Return：AX 点「发送」不会触发 React 的 onClick"
+    assert "does not contain needle" in sub, "粘贴没落上就绝不按 Return"
+    assert "send_disabled_after_paste" in sub, "贴完后台词还在而「发送」仍灰 → 这次点不出去，要在 Return 之前退出"
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in fns:
+        fn()
+        print(f"✅ {fn.__name__}")
+    print(f"\n{len(fns)} 项通过（generate 可重放的生成）")

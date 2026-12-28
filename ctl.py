@@ -10,10 +10,15 @@
                       （snapshot 非 TTY 可管道 / --json；tui 是 curses 实时版。有 ERR 则 exit 1）
     smoke      真跑一次之后的判定（§9）：契约事件链齐全、两侧失败码缺席、台账终态、
                产物不变量（0600/nlink==1/目录内唯一/sha 与事件一致）、成片回流到项目 resources；
-               只读，不生成任务 —— 生成仍靠人点 GUI，点完这条命令替人回忆（有 FAIL 则 exit 1）
+               只读，不生成任务 —— 任务由下面的 generate（或人）点出来（有 FAIL 则 exit 1）
 
 写操作（都支持 --dry-run 先打印将执行的命令、--json 给 TUI/CI 消费）：
 
+    generate   §9 的「可重放的生成」：经 AppleScript（辅助功能）在补丁副本的画布里找到
+               Agent 输入框（描述含「输入 @ 引用节点」+ 已启用的「发送」），粘贴提示词后按 Return。
+               提交后按台账 ordinal 追这次 attempt 到终态，判定仍交给 smoke；
+               只点 GUI —— 不 spawn shim、不碰远端 launch/stop、不改 workflow。
+               提示词里缺「本地 H3 视频」令牌就拒绝提交（避免误走云端积分链路）
     build      ./patch/build.sh，跑完强制 verify_patch 复检；产物 sha ≠ 正在跑的副本时，
                只有再给 --deploy 才覆盖副本
     up         起 proxy.py --multi（通路 2 的必经件）；按端口确认，不信 pid 文件；
@@ -174,6 +179,7 @@ def task_rows(limit: int = 6) -> list[dict]:
             continue
         rows.append({"attemptId": d.get("attemptId"), "ordinal": d.get("ordinal"),
                      "phase": d.get("phase"), "terminalReason": d.get("terminalReason"),
+                     "namespace": d.get("outputNamespace"),
                      "runtimeGeneration": d.get("runtimeGeneration"),
                      "progress": d.get("lastProgressPercent"), "stage": d.get("lastProgressStage"),
                      "delivered": bool(d.get("deliveredAtMs")),
@@ -945,6 +951,483 @@ def do_smoke(args) -> int:
         print(("✅ 冒烟通过" if not bad else f"❌ 冒烟失败：{bad} 项断言不成立")
               + f"（{sum(1 for d in res if d['level'] == WARN)} 项提醒）· 只读，未改任何东西")
     return 1 if any(d["level"] == ERR for d in res) else 0
+
+
+# ───────────────────────── 可重放的生成（§9：把「点画布提交一次生成」脚本化）
+# 只做一件事：把提示词贴进画布 Agent 的输入框并按 Return —— 不 spawn shim、不碰远端、
+# 不改 workflow，产物链与人工点一次完全一样（attempt #17 就是这么提交的）。
+#
+# 为什么拆成 dump → 选择 → submit 三步：「选哪个输入框」是这套里最容易错的判定
+# （首页也有一个 compose 区，还带「发送」按钮），所以枚举交给 AppleScript，
+# 选择规则留在 Python 里，可测、可复算。两步之间隔了几秒，React 树可能重排，
+# 所以 submit 会先核对 class + 坐标，对不上就绝不写、绝不按 Return。
+#
+# AppleScript 的代价是每个属性一次 Apple Event：整窗枚举实测 5–14 s（`entire contents`
+# 要 19–36 s，因为它对每个元素都取全部属性）。
+
+AX_PROC = "LibTV Desktop"           # 补丁副本的主进程名（Contents/MacOS/LibTV Desktop）
+DEFAULT_PROMPT = ("用本地 H3 视频生成：一只橘猫在雨夜的霓虹街道上慢步，"
+                  "电影感镜头缓慢跟随，湿地面反光")
+# 提示词里必须出现的令牌。画布 Agent 靠这句话挑「本机 H3」那条工作流；
+# 没有它就可能落到云端链路 —— 那是花积分、且不验证这两条通路，所以宁可拒绝。
+GENERATE_TOKEN = "本地 H3 视频"
+# 画布 Agent 输入框的 AX description；首页那个是「说出你的创意，或者从下方按钮开始创作」
+COMPOSER_DESC = "输入 @ 引用节点"
+# 脚本落在 /tmp：--dry-run 打印的就是真正执行的那条命令（副本名会漂，这里不会）
+AX_DIR = "/tmp"
+AX_DUMP = os.path.join(AX_DIR, "h3_generate_dump.applescript")
+AX_SUBMIT = os.path.join(AX_DIR, "h3_generate_submit.applescript")
+AX_PROMPT = os.path.join(AX_DIR, "h3_generate_prompt.txt")
+
+AX_DUMP_SRC = r'''
+on clean(s)
+  -- TSV 里出现换行或制表符会打乱列，一律压成空格
+  set AppleScript's text item delimiters to return
+  set t to text items of s
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to linefeed
+  set t to text items of t
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to tab
+  set t to text items of t
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to ""
+  return t
+end clean
+
+on walk(el, dep, seg, acc)
+  tell application "System Events"
+    if dep > 24 then return acc
+    try
+      set kids to UI elements of el
+    on error
+      return acc
+    end try
+    set nk to count of kids
+    if nk is 0 then return acc
+    -- 一次 Apple Event 取回整层属性；逐元素取属性会把整窗枚举推到 30 s 以上
+    try
+      set ps to properties of every UI element of el
+    on error
+      set ps to {}
+    end try
+    repeat with i from 1 to nk
+      set p to item i of ps
+      set cls to "?"
+      try
+        set cls to (class of p as text)
+      end try
+      if cls is "text area" or cls is "text field" or cls is "button" then
+        set posi to {-1, -1}
+        try
+          set posi to position of p
+        end try
+        set sz to {-1, -1}
+        try
+          set sz to size of p
+        end try
+        set en to "?"
+        try
+          if (enabled of p) then
+            set en to "1"
+          else
+            set en to "0"
+          end if
+        end try
+        set des to ""
+        try
+          if (description of p) is not missing value then set des to (description of p as text)
+        end try
+        set val to ""
+        try
+          if (value of p) is not missing value then set val to (value of p as text)
+        end try
+        set pre to seg
+        if seg is not "" then set pre to seg & "."
+        set end of acc to (my clean(cls)) & tab & pre & (i as text) & tab & ((item 1 of posi) as text) & tab & ((item 2 of posi) as text) & tab & ((item 1 of sz) as text) & tab & ((item 2 of sz) as text) & tab & en & tab & (my clean(des)) & tab & (my clean(val))
+      end if
+      if cls is not "button" and cls is not "text area" and cls is not "checkbox" then
+        set pre2 to seg
+        if seg is not "" then set pre2 to seg & "."
+        my walk(item i of kids, dep + 1, pre2 & (i as text), acc)
+      end if
+    end repeat
+    return acc
+  end tell
+end walk
+
+on run
+  set acc to {}
+  tell application "System Events"
+    tell process "@PROC@"
+      my walk(window 1, 1, "", acc)
+    end tell
+    set AppleScript's text item delimiters to linefeed
+    set s to acc as text
+    set AppleScript's text item delimiters to ""
+  end tell
+  return s
+end run
+'''
+
+AX_SUBMIT_SRC = r'''
+on minOf(a, b)
+  if a < b then return a
+  return b
+end minOf
+
+on clean(s)
+  set AppleScript's text item delimiters to return
+  set t to text items of s
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to linefeed
+  set t to text items of t
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to tab
+  set t to text items of t
+  set AppleScript's text item delimiters to " "
+  set t to t as text
+  set AppleScript's text item delimiters to ""
+  return t
+end clean
+
+on elemAt(idxs)
+  tell application "System Events"
+    set e to window 1 of process "@PROC@"
+    repeat with i in idxs
+      set e to item (contents of i) of (UI elements of e)
+    end repeat
+    return e
+  end tell
+end elemAt
+
+on idxOf(s)
+  set AppleScript's text item delimiters to "."
+  set parts to text items of s
+  set AppleScript's text item delimiters to ""
+  set out to {}
+  repeat with p in parts
+    set end of out to (contents of p) as integer
+  end repeat
+  return out
+end idxOf
+
+on run argv
+  -- argv: 1=输入框路径 2=期望 class 3..6=x y w h 7=提示词文件 8=「发送」按钮路径
+  set probe to my elemAt(my idxOf(item 1 of argv))
+
+  set fh to open for access (POSIX file (item 7 of argv))
+  set txt to read fh as «class utf8»
+  close access fh
+  repeat while txt ends with linefeed
+    set txt to text 1 thru -2 of txt
+  end repeat
+  if (count of txt) is 0 then return "ERR empty_prompt"
+  set needle to text 1 thru (my minOf(24, (count of txt))) of txt
+
+  tell application "System Events"
+    tell process "@PROC@"
+      -- 闸：dump 与 submit 是两次进程，树可能已重排；class 与坐标对不上就绝不写、绝不按 Return
+      set cls to "?"
+      try
+        set cls to (class of probe as text)
+      end try
+      if cls is not (item 2 of argv) then return "ERR class=" & cls & " want=" & (item 2 of argv)
+      set posi to position of probe
+      set sizi to size of probe
+      -- 逐维按整数比：`&` 拼整数时 AppleScript 会拼成 list，字符串比较必假（第一次真跑就是这么误判的）
+      set gx to (item 1 of posi) as integer
+      set gy to (item 2 of posi) as integer
+      set gw to (item 1 of sizi) as integer
+      set gh to (item 2 of sizi) as integer
+      set ex to (item 3 of argv) as integer
+      set ey to (item 4 of argv) as integer
+      set ew to (item 5 of argv) as integer
+      set eh to (item 6 of argv) as integer
+      if gx is not ex or gy is not ey or gw is not ew or gh is not eh then return "ERR geom=" & gx & "," & gy & " " & gw & "x" & gh & " want " & ex & "," & ey & " " & ew & "x" & eh
+
+      set frontmost to true
+      delay 0.5
+      try
+        set focused of probe to true
+      end try
+      delay 1
+      set f to "no"
+      try
+        if (focused of probe) then set f to "yes"
+      end try
+      if f is not "yes" then return "ERR not_focused"
+
+      -- 剪贴板粘贴而不是 set value：set value 会整段替换内容，把输入框里的 @节点 mention 压成纯文本；
+      -- 粘贴走编辑器原生的输入路径，与真人一致。
+      set saved to ""
+      set hadClip to false
+      try
+        set saved to the clipboard
+        set hadClip to true
+      end try
+      set the clipboard to txt
+      keystroke "v" using {command down}
+      delay 2
+      set v1 to ""
+      try
+        if (value of probe) is not missing value then set v1 to (value of probe as text)
+      end try
+      if v1 does not contain needle then
+        if hadClip then
+          try
+            set the clipboard to saved
+          end try
+        end if
+        return "ERR paste_missing val=" & (my clean(v1))
+      end if
+
+      -- 贴完再看「发送」：输入框空时它必然是灰的，贴上了还灰就说明这次点不出去
+      set sendState to "unverified"
+      try
+        set sEl to my elemAt(my idxOf(item 8 of argv))
+        if ((class of sEl as text) is "button") and ((description of sEl) is "发送") then
+          if (enabled of sEl) then
+            set sendState to "enabled"
+          else
+            set sendState to "disabled"
+          end if
+        end if
+      end try
+      if sendState is "disabled" then
+        if hadClip then
+          try
+            set the clipboard to saved
+          end try
+        end if
+        -- 不清空输入框：set value 会压碎 mention；留着让人能自己按 Return 收尾
+        return "ERR send_disabled_after_paste val=" & (my clean(v1))
+      end if
+
+      -- 提交只认 Return：AX 点「发送」按钮不会触发 React 的 onClick（实测按钮无反应）
+      key code 36
+      delay 2
+      set v2 to ""
+      try
+        if (value of probe) is not missing value then set v2 to (value of probe as text)
+      end try
+      if hadClip then
+        try
+          set the clipboard to saved
+        end try
+      end if
+      set cleared to "no"
+      if (count of v2) < (count of v1) then set cleared to "yes"
+      return "OK focused=yes pasted=yes send=" & sendState & " cleared=" & cleared & " val_after=" & (my clean(v2))
+    end tell
+  end tell
+end run
+'''
+
+
+def ax_src(body: str) -> str:
+    return body.strip("\n").replace("@PROC@", AX_PROC)
+
+
+def run_osascript(path: str, argv: list[str] | None = None,
+                  timeout: float = 180.0) -> tuple[int, str]:
+    cmd = ["/usr/bin/osascript", path] + list(argv or [])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"osascript 超时（{timeout} s）：{' '.join(shlex.quote(x) for x in cmd)}"
+    out = (p.stdout or "").strip()
+    if p.returncode:
+        return p.returncode, out or (p.stderr or "").strip()
+    return 0, out
+
+
+def ax_rows(out: str) -> list[dict]:
+    """AX dump 的 TSV → 元素表（列数不对的行直接丢，宁可少看不好看）。"""
+    rows: list[dict] = []
+    for ln in out.splitlines():
+        f = ln.split("\t")
+        if len(f) != 9:
+            continue
+        try:
+            x, y, w, h = (int(f[i]) for i in (2, 3, 4, 5))
+        except ValueError:
+            continue
+        rows.append({"class": f[0], "path": f[1], "x": x, "y": y, "w": w, "h": h,
+                     "enabled": f[6] == "1", "description": f[7], "value": f[8]})
+    return rows
+
+
+def pick_composers(rows: list[dict], token: str = COMPOSER_DESC, slack: int = 120) -> list[dict]:
+    """提交对 = 描述含 token 的输入框 + 它右下方 slack px 内的「发送」按钮。
+
+    描述令牌是硬条件：首页那个 compose 区几何上也能配到自己的「发送」，只看几何会选错。
+    这里**不要求**「发送」已启用 —— 空的输入框按钮必然是灰的，启用发生在贴进文本之后；
+    真正的闸在 submit 里（贴上了才按 Return），并按台账确认这次提交有没有落地。
+    """
+    hits: list[dict] = []
+    for r in rows:
+        if r["class"] not in ("text area", "text field"):
+            continue
+        if token and token not in (r.get("description") or ""):
+            continue
+        near = [b for b in rows
+                if b["class"] == "button" and (b.get("description") or "") == "发送"
+                and r["x"] - 20 <= b["x"] <= r["x"] + r["w"] + slack
+                and r["y"] - 20 <= b["y"] <= r["y"] + r["h"] + slack]
+        if near:
+            hit = dict(r)
+            hit["send"] = near[0]["path"]
+            hit["send_enabled"] = near[0]["enabled"]
+            hits.append(hit)
+    return hits
+
+
+def ordinal_of(r: dict) -> int:
+    try:
+        return int(r.get("ordinal"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def new_attempts(rows: list[dict], baseline: int) -> list[dict]:
+    """基线之后出现的 attempt —— 台账按 ordinal 认，不按时间（时间戳会并列）。"""
+    return sorted([r for r in rows if ordinal_of(r) > baseline], key=ordinal_of)
+
+
+def gen_outcome(row: dict | None, timed_out: bool) -> tuple[int, str, str]:
+    """提交之后的判定（exit, 结论, 下一步）。契约级的判定在 `ctl smoke`，这里只管「这次点出去了吗」。"""
+    if row is None:
+        return 1, "提交后台账里没有新 attempt", \
+            "画布 Agent 可能在反问，或提示词没落到生成入口；看截图，再 `ctl tail --src main --follow`"
+    o, ph = row.get("ordinal"), row.get("phase")
+    if timed_out and ph not in TERMINAL:
+        return 1, f"attempt #{o} 到 --wait 窗口结束仍是 {ph}（{row.get('stage')} {row.get('progress')}%）", \
+            f"继续等：python3 ctl.py tail --src shim,main --attempt {o} --follow；" \
+            "远端显存紧时会排队，别在 running 时动运行体"
+    ok = ph == "succeeded" and bool(row.get("delivered"))
+    nxt = f"python3 ctl.py smoke --attempt {o} --since 30m"
+    if not ok:
+        return 1, f"attempt #{o} phase={ph} reason={row.get('terminalReason')} " \
+                  f"delivered={bool(row.get('delivered'))}", \
+            f"`ctl explain --attempt {o}` 看根因候选；契约判定：{nxt}"
+    return 0, f"attempt #{o} phase={ph} delivered=True namespace={str(row.get('namespace'))[:8]}", \
+        f"契约判定：{nxt}"
+
+
+def do_generate(args) -> int:
+    prompt = (args.prompt or "").strip()
+    if not prompt:
+        raise Refused("--prompt 为空 → 没有可提交的内容")
+    if args.require and args.require not in prompt:
+        raise Refused(f"提示词里没有「{args.require}」→ 拒绝提交：画布 Agent 可能落到云端链路"
+                      "（花积分，且不验证这两条通路）。确认要走云端就 --require ''")
+    # 与所有写操作同一个闸：已有 attempt 在跑就别再点一次（并行多 attempt 未验证，§11.2）
+    assert_no_running("generate")
+    bs = bundles()
+    act = active_bundle(bs)
+    if not act or not act["pids"]:
+        raise Refused("/tmp 下没有正在跑的补丁副本 → 先 python3 ctl.py launch"
+                      + (f"（{os.path.basename(act['path'])} 存在但没在跑）" if act else ""))
+    rows = task_rows(400)
+    baseline = max([ordinal_of(r) for r in rows] or [0])
+    ups = []
+    with ThreadPoolExecutor(max_workers=len(UPSTREAMS)) as ex:
+        ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
+    best = max([max([g["vram_free_gb"] for g in u["gpus"]], default=0.0) for u in ups if u["up"]],
+               default=0.0)
+
+    dump_cmd = f"/usr/bin/osascript {AX_DUMP}"
+    submit_tmpl = (f"/usr/bin/osascript {AX_SUBMIT} <path> <class> <x> <y> <w> <h> "
+                   f"{AX_PROMPT} <send path>")
+    if args.dry_run or args.json:
+        plan = [{"cmd": dump_cmd, "why": "枚举画布窗口的输入框与按钮（只读，实测 5–14 s）"},
+                {"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return"},
+                {"cmd": f"轮询 {TASKS}/*.json 取 ordinal > {baseline}",
+                 "why": "新 attempt 的权威信号是台账，不是截图"}]
+        return run_plan(plan, bool(args.dry_run), args.json)
+
+    with open(AX_DUMP, "w", encoding="utf-8") as fh:
+        fh.write(ax_src(AX_DUMP_SRC))
+    with open(AX_SUBMIT, "w", encoding="utf-8") as fh:
+        fh.write(ax_src(AX_SUBMIT_SRC))
+    mp = managed_pids()
+    print(f"副本={os.path.basename(act['path'])}（pid {', '.join(map(str, act['pids']))}）· "
+          f"shim={'在跑 pid ' + ','.join(map(str, mp)) if mp else '没起（提交时主进程会 spawn）'} · "
+          f"基线 attempt=#{baseline} · 远端最大空闲显存={best:.1f} GB")
+    if best and best < 4.0:
+        print("⚠️  三张 4090 空闲显存都 < 4 GB，这次大概会排队或 OOM（DESIGN §7）")
+
+    rc, out = run_osascript(AX_DUMP)
+    if rc:
+        raise Refused(f"AX 枚举失败（exit {rc}）：{out}\n"
+                      "osascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
+    cands = pick_composers(ax_rows(out))
+    if not cands:
+        raise Refused(f"没找到画布 Agent 输入框（描述含「{COMPOSER_DESC}」，右下方带「发送」按钮）"
+                      "\n  多半是：项目没打开 / 当前在首页 / 画布里那个输入框被折叠了。"
+                      "打开项目画布再跑；`ctl status` 确认副本还在")
+    if len(cands) > 1:
+        raise Refused("候选输入框不止一个，提交目标有歧义："
+                      + "; ".join(f"{c['path']} @{c['x']},{c['y']} {c['w']}x{c['h']}" for c in cands))
+    c = cands[0]
+    with open(AX_PROMPT, "w", encoding="utf-8") as fh:
+        fh.write(prompt)
+    submit_cmd = " ".join([f"/usr/bin/osascript {AX_SUBMIT}", shlex.quote(c["path"]),
+                           shlex.quote(c["class"]), str(c["x"]), str(c["y"]),
+                           str(c["w"]), str(c["h"]), AX_PROMPT, shlex.quote(c["send"])])
+    print(f"输入框 {c['class']} @{c['x']},{c['y']} {c['w']}x{c['h']} path={c['path']} "
+          f"· 发送={c['send']}（枚举时{'已启用' if c['send_enabled'] else '灰的：贴上台词才会亮'}）")
+    print(f"  $ {submit_cmd}")
+    rc, out = run_osascript(AX_SUBMIT, [c["path"], c["class"], str(c["x"]), str(c["y"]),
+                                        str(c["w"]), str(c["h"]), AX_PROMPT, c["send"]])
+    if rc or not out.startswith("OK"):
+        raise Refused(f"提交未完成（exit {rc}）：{out}\n"
+                      "ERR 分支都在按 Return 之前退出，所以没有第二次提交；按提示修好再跑")
+    print(f"  {out}")
+
+    t0 = time.time()
+    subj: dict | None = None
+    while time.time() - t0 < args.appear:
+        na = new_attempts(task_rows(400), baseline)
+        if na:
+            subj = na[-1]
+            break
+        time.sleep(2)
+    if subj is None:
+        shot = os.path.join(AX_DIR, "h3_generate_timeout.png")
+        subprocess.run(["screencapture", "-x",
+                        f"-R{c['x'] - 40},{c['y'] - 60},{c['w'] + 80},{c['h'] + 160}", shot],
+                       capture_output=True)
+        print(f"❌ {args.appear} s 内台账没出现 > #{baseline} 的 attempt；输入框区域截图 → {shot}",
+              file=sys.stderr)
+        return 1
+    print(f"新 attempt #{subj.get('ordinal')} phase={subj.get('phase')} "
+          f"stage={subj.get('stage')} progress={subj.get('progress')}%")
+    if args.no_wait:
+        return 0
+    timed_out = True
+    until = time.time() + args.wait
+    last = ""
+    while time.time() < until:
+        cur = next((r for r in task_rows(400) if ordinal_of(r) == ordinal_of(subj)), subj)
+        line = f"#{cur.get('ordinal')} {cur.get('phase')} {cur.get('stage')} {cur.get('progress')}%"
+        if line != last:
+            print(f"  {time.strftime('%H:%M:%S')} {line}")
+            last = line
+        if cur.get("phase") in TERMINAL:
+            subj, timed_out = cur, False
+            break
+        time.sleep(5)
+    code, verdict, hint = gen_outcome(subj, timed_out)
+    print(("✅ " if code == 0 else "❌ ") + verdict)
+    print(f"   ↳ {hint}")
+    return code
 
 
 # ───────────────────────── 展示层（snapshot / tui）
@@ -1997,6 +2480,18 @@ def main() -> int:
                     help="刷新间隔秒：一屏要跑 verify_patch + 远端只读，约 2 s，别设太小")
 
     # 写操作：一律 --dry-run 先看命令、--json 给 TUI/CI；前置断言在函数里，不在人身上
+    gen = sub.add_parser("generate", help="驱动补丁副本的画布提交一次生成（§9 可重放的生成）："
+                                          "只贴提示词 + 按 Return，不 spawn shim、不碰远端")
+    gen.add_argument("--prompt", default=DEFAULT_PROMPT)
+    gen.add_argument("--require", default=GENERATE_TOKEN,
+                     help="提示词里必须出现的令牌，防误走云端链路；置空关闭该闸")
+    gen.add_argument("--appear", type=int, default=180, help="等台账出现新 attempt 的秒数")
+    gen.add_argument("--wait", type=int, default=600, help="等新 attempt 落终态的秒数")
+    gen.add_argument("--no-wait", dest="no_wait", action="store_true",
+                     help="确认新 attempt 出现就返回（后面交给 ctl smoke 判定）")
+    gen.add_argument("--dry-run", dest="dry_run", action="store_true")
+    gen.add_argument("--json", action="store_true")
+
     b = sub.add_parser("build", help="跑补丁流水线（build.sh），跑完强制锚点复检 + 部署 shim")
     b.add_argument("--deploy", action="store_true", help="产物装进运行副本（需 0 running 且副本已退出）")
     b.add_argument("--seed", action="store_true", help="运行副本缺失时从 /Applications 复制一份（仅 --deploy 有效）")
@@ -2107,11 +2602,11 @@ def main() -> int:
     if args.cmd == "tui":
         return do_tui(args)
     if args.cmd in ("build", "up", "install-service", "uninstall-service",
-                    "design-up", "design-down", "launch", "down", "rollback"):
+                    "design-up", "design-down", "launch", "down", "rollback", "generate"):
         fn = {"build": do_build, "up": do_up, "install-service": do_install_service,
               "uninstall-service": do_uninstall_service, "design-up": do_design_up,
               "design-down": do_design_down, "launch": do_launch,
-              "down": do_down, "rollback": do_rollback}[args.cmd]
+              "down": do_down, "rollback": do_rollback, "generate": do_generate}[args.cmd]
         try:
             return fn(args)
         except Refused as exc:

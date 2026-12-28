@@ -47,6 +47,11 @@ python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + 合流�
 python3 ctl.py smoke [--since 4h --attempt N --json]
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
                        #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
+python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]
+                       # 可重放的「点画布」：AppleScript 走辅助功能 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」
+                       #   几何配对；保存并还原剪贴板，粘贴后按 Return（AX 点发送不触发 React onClick）；
+                       #   提示词必须含 GENERATE_TOKEN，否则可能落云端链路；attempt 只按台账 ordinal 认，不靠时间戳。
+                       #   它只触发 + 追终态，契约判定仍是 smoke —— 闭环就是 generate → smoke
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
 python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
@@ -91,10 +96,11 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 
 - 改补丁 → 只改 `patch/patch_asar.py`（锚点单一事实源）；LibTV 升级后先 `python3 patch/verify_patch.py` 看 DRIFT，修完 `--record` 重写基线，再重部署。
 - 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）。
-- 任何改动后：5 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 任何改动后：6 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
-  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 点画布那一步还是人。
+  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 触发那一步用 `ctl generate`
+  （要辅助功能授权、项目画布已打开；它会在 Return 前逐闸校验，闸没过就不会提交）。
 
 ```
 for t in tests/test_*.py; do H3_LOG_DIR=/tmp/h3_test_logs python3 "$t"; done   # 隔离日志，别污染生产
