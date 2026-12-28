@@ -348,7 +348,7 @@ def status(ups: list | None = None) -> dict:
     procs = {
         "LibTV(补丁副本)": pgrep(r"/private/tmp/LibTV-[^/]+\.app/Contents/MacOS/LibTV"),
         "shim(主程序子进程)": pgrep("python_embeded/python.exe"),
-        "proxy.py": pgrep("runtime/proxy.py"),
+        "proxy.py": pgrep(r"(runtime|local-h3/proxy)/proxy\.py"),  # 常驻副本见 SERVICE_DIR（TCC）；别匹配 design_proxy.py
     }
     ports = {p: listening_pids(p) for p in LISTEN_PORTS}
     rows = task_rows()
