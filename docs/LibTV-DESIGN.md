@@ -704,10 +704,12 @@ python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once
                       [--src SHIM,PROXY,MAIN,DESIGN] [--since 30m] [--level warn] [--events N]
                       [--refresh 10] [--dry-run]
                       # 一键启动并进 TUI：先按端口补通路 2（常驻副本过期则同步 local-h3/proxy/
-                      #   并重启服务；已装载但端口不齐则 kickstart；否则 ctl up），
+                      #   并重启服务；已装载但端口不齐则 kickstart；plist 在但未装载则重新 bootstrap；
+                      #   否则 ctl up），
                       #   再按锚点补补丁副本（在跑就跳过，多副本共用台账），最后 snapshot/tui；
                       #   幂等、不 pkill shim、不 spawn shim；/Applications 原版在跑时拒绝 start
-python3 ctl.py down    [--shim]       # 只停 proxy；pkill shim 必须显式 --shim
+python3 ctl.py down    [--shim]       # 只停 proxy；已装载服务先 bootout（保留 plist，防 KeepAlive 拉起）；
+                                      #   pkill shim 必须显式 --shim
 python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-know-what-im-doing=…]
                       # 把 vendor/app.asar.orig 拷回副本（先备份补丁版 asar 到 build/）；
                       # 清受管安装树 local-h3/ 是破坏性操作，必须 --purge + 非空 --i-know-what-im-doing

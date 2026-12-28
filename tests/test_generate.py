@@ -255,6 +255,43 @@ def test_submit_error_never_polls():
     assert rows_calls[0] == 1, "提交失败后不该开始轮询台账"
 
 
+def test_proxy_pids_only_matches_this_projects_python_script():
+    commands = [
+        f"101 /usr/bin/python3 {ctl.PROXY_SRC} --multi",
+        "102 /usr/bin/python3 /tmp/other-project/runtime/proxy.py --multi",
+        f"103 /opt/homebrew/bin/python3 {os.path.join(ctl.SERVICE_DIR, 'proxy.py')} --multi",
+        f"104 vim {ctl.PROXY_SRC}",
+        f"105 /usr/bin/python3 {ctl.PROXY_SRC}.bak",
+        "106 /usr/bin/python3 -m proxy --multi",
+    ]
+    old_run = ctl.subprocess.run
+
+    def fake_run(argv, **kwargs):
+        assert argv[:2] == ["ps", "-axo"]
+        return types.SimpleNamespace(returncode=0, stdout="\n".join(commands), stderr="")
+
+    ctl.subprocess.run = fake_run
+    try:
+        assert ctl.proxy_pids() == [101, 103]
+        assert ctl.proxy_pids(include_service=False) == [101]
+    finally:
+        ctl.subprocess.run = old_run
+
+
+def test_design_view_only_warns_for_unmanaged_live_backend():
+    checks = [{"name": "远端 8000", "level": ctl.OK},
+              {"name": "LibTV 自身", "level": ctl.ERR}]
+
+    def health(responding, managed):
+        state = {"checks": checks, "status": {"design": {
+            "responding": responding, "managed": managed}}}
+        return ctl.view_health(state, True)
+
+    assert health(False, False) == (0, 0, 1, 0), "Design 正常停止不该计 WARN"
+    assert health(True, True) == (0, 0, 1, 0)
+    assert health(True, False) == (0, 1, 1, 0), "非我方占用 18188 应提示归属"
+
+
 def test_applescript_sources_are_embedded_and_named():
     """两份脚本是内联的（部署形态与 shim 同理：不额外落模块），且占位符必须被替换掉。"""
     dump = ctl.ax_src(ctl.AX_DUMP_SRC)

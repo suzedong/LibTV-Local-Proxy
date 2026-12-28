@@ -31,9 +31,11 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 检测截断并关闭客户端连接，响应头已发出后不再尝试补写 502。
 
 `GET /system_stats` 另有就绪缓存：成功响应保存 5 s；过期后仍立即返回最后成功体并由
-单飞后台任务刷新，冷启动则并发请求三台、采用首个 200 且可解析的响应（总等待预算 8 s）。
+单飞后台任务刷新，冷启动则并发请求三台、采用首个 200 且可解析的响应（总等待预算 8 s）；
+全部失败后的 5 s 退避由并发等待者共享，不串行重复抓取。
 成功体原子持久化到 `~/.hub/plugin-data/comfyui/system-stats-cache.json`，进程重启后可直接
-复用。缓存的是已完成 argv 重写的响应体，不改变 client/prompt/history 的实例亲和。
+复用；版本或字段类型不合法的缓存按未命中处理。缓存的是已完成 argv 重写的响应体，
+不改变 client/prompt/history 的实例亲和。
 `design-up` 使用 `spawn_detached()` 独立会话启动，并在 15 s 内轮询启动后的 stats。
 
 ---

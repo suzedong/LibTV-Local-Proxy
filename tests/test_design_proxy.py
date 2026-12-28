@@ -11,6 +11,7 @@ import socket
 import sys
 import tempfile
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("H3_LOG_DIR", os.path.join(tempfile.gettempdir(), "h3_test_logs"))
@@ -134,6 +135,84 @@ def test_system_stats_cache_restores_last_success_after_restart():
         snap = restored.snapshot()
         assert snap[:3] == (body, "127.0.0.1:8000", "stale")
         assert snap[3] is True
+
+
+def test_system_stats_cache_ignores_corrupt_persisted_fields():
+    with tempfile.TemporaryDirectory(prefix="h3-design-stats-corrupt-") as state_dir:
+        cache_path = os.path.join(state_dir, "system-stats-cache.json")
+        cases = (
+            {"version": 1, "body": 123, "upstream": "a:8000"},
+            {"version": 1, "body": None, "upstream": "a:8000"},
+            {"version": 1, "body": "{}", "upstream": None},
+            {"version": 2, "body": "{}", "upstream": "a:8000"},
+        )
+        for saved in cases:
+            d.atomic_json(cache_path, saved)
+            restored = d.SystemStatsCache(
+                [("127.0.0.1", 8000)], "/tmp/userdata", 18188, state_dir)
+            assert restored.body is None, saved
+
+
+def test_system_stats_cold_failure_is_shared_by_concurrent_waiters():
+    cache = d.SystemStatsCache([("127.0.0.1", 8000)], "/tmp/userdata")
+    calls = []
+    calls_lock = threading.Lock()
+    fetch_started = threading.Event()
+    release_fetch = threading.Event()
+
+    def fake_fetch():
+        with calls_lock:
+            calls.append(1)
+        fetch_started.set()
+        release_fetch.wait(2)
+        return None
+
+    cache.fetch = fake_fetch
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(cache.ensure()))
+               for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    assert fetch_started.wait(1)
+    release_fetch.set()
+    for thread in threads:
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+    assert len(calls) == 1, f"冷启动失败应只抓一轮，实得 {len(calls)}"
+    assert results == [None] * 8
+    assert cache.ensure() is None and len(calls) == 1, "失败退避期内不应立刻重试"
+
+
+def test_system_stats_broken_pipe_still_schedules_refresh():
+    cache = d.SystemStatsCache([("127.0.0.1", 8000)], "/tmp/userdata")
+    cache.store(b'{"system":{"argv":[]}}', "cached:18188")
+    cache.fetched_at -= d.STATS_TTL_SECONDS + 1
+    cache.last_attempt -= d.STATS_TTL_SECONDS + 1
+    assert cache.refreshing is False
+    refreshed = threading.Event()
+
+    def fake_refresh():
+        cache.refresh_failed()
+        refreshed.set()
+
+    cache.refresh = fake_refresh
+
+    class BrokenOutput:
+        def write(self, body):
+            raise BrokenPipeError("client gone")
+
+    handler = types.SimpleNamespace(
+        server=types.SimpleNamespace(stats_cache=cache), wfile=BrokenOutput(),
+        send_response=lambda status: None, send_header=lambda key, value: None,
+        end_headers=lambda: None, _cors=lambda: None)
+    try:
+        d.Handler._handle_system_stats(handler, "/system_stats")
+    except BrokenPipeError:
+        pass
+    else:
+        raise AssertionError("写响应失败应继续向上抛出")
+    assert refreshed.wait(2), "响应写失败后仍必须执行刷新"
+    assert cache.refreshing is False
 
 
 def test_system_stats_cold_fetch_uses_first_successful_upstream():
@@ -354,7 +433,7 @@ def test_http_and_websocket_roundtrip():
             headers = ({"Origin": "http://design.localhost:8003",
                         "Sec-Fetch-Site": "cross-site"} if stats_path.startswith("/api/") else None)
             status, _, raw = request(proxy_port, "GET", stats_path, headers=headers)
-            assert status == 200
+            assert status == 200, (stats_path, status, raw[:500])
             stats = json.loads(raw)
             argv = stats["system"]["argv"]
             assert argv[argv.index("--base-directory") + 1] == "/tmp/managed-userdata"

@@ -359,7 +359,7 @@ def status(ups: list | None = None) -> dict:
     procs = {
         "LibTV(补丁副本)": pgrep(r"/private/tmp/LibTV-[^/]+\.app/Contents/MacOS/LibTV"),
         "shim(主程序子进程)": pgrep("python_embeded/python.exe"),
-        "proxy.py": pgrep(r"(runtime|local-h3/proxy)/proxy\.py"),  # 常驻副本见 SERVICE_DIR（TCC）；别匹配 design_proxy.py
+        "proxy.py": proxy_pids(),  # 仓库与受管服务副本；别匹配 design_proxy.py 或其他项目
     }
     ports = {p: listening_pids(p) for p in LISTEN_PORTS}
     rows = task_rows()
@@ -1638,7 +1638,8 @@ def view_health(s: dict, design_only: bool) -> tuple[int, int, int, int]:
     err = sum(1 for c in relevant if c["level"] == ERR)
     warn = sum(1 for c in relevant if c["level"] == WARN)
     d = s["status"].get("design") or {}
-    if not d.get("responding") or not d.get("managed"):
+    if d.get("responding") and not d.get("managed"):
+        # 未运行是独立产品线的正常停止态；端口上有非我方后端才需要提示归属。
         warn += 1
     return err, warn, ltv_err, ltv_warn
 
@@ -1731,7 +1732,7 @@ def render(s: dict, width: int = 100, drill: int = 0,
         out.append("Design 通路（独立产品线；不使用 LibTV attempt 台账）")
         if d.get("responding"):
             ownership = "我方反代" if d.get("managed") else "非我方托管状态"
-            out.append(cut(f" {MARK[OK if d.get('managed') else INFO]} 18188 响应正常"
+            out.append(cut(f" {MARK[OK if d.get('managed') else WARN]} 18188 响应正常"
                            f" · pid {','.join(map(str, d.get('pids') or [])) or '—'} · {ownership}", w))
         else:
             out.append(cut(f" {MARK[INFO]} 18188 未运行 · python3 ctl.py design-up 启动"
@@ -1914,6 +1915,7 @@ def do_tui(args) -> int:
                 if available > 0:
                     drill_height = available
                 else:
+                    drill = drill_scroll = 0
                     show_drill = 0
             if show_drill:
                 tl = s["events"][-s["ev_max"]:][::-1]
@@ -2018,9 +2020,31 @@ def managed_pids() -> list[int]:
     return pgrep(r"python_embeded/python\.exe")
 
 
-def proxy_pids() -> list[int]:
-    """只匹配 proxy.py 自身：不能匹配 python_embeded/python.exe，那是主进程 spawn 的 shim。"""
-    return pgrep(r"runtime/proxy\.py")
+def proxy_pids(include_service: bool = True) -> list[int]:
+    """只认 Python 解释器 argv[1] 里的本仓库/受管 proxy，不匹配编辑器或其他项目。"""
+    targets = {os.path.realpath(PROXY_SRC)}
+    if include_service:
+        targets.add(os.path.realpath(os.path.join(SERVICE_DIR, "proxy.py")))
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="],
+                             capture_output=True, text=True, timeout=10)
+    except Exception:                                          # noqa: BLE001
+        return []
+    pids = []
+    for line in out.stdout.splitlines():
+        try:
+            pid_text, command = line.strip().split(None, 1)
+            pid = int(pid_text)
+            interpreter, rest = command.split(None, 1)
+        except (ValueError, IndexError):
+            continue
+        if not os.path.basename(interpreter).lower().startswith("python"):
+            continue
+        # ps 不会给带空格的 argv 加引号（SERVICE_DIR 就有 "Application Support"），
+        # 因此不能 shlex.split 后取 argv[1]；脚本路径在解释器之后，按完整路径前缀匹配。
+        if any(rest == target or rest.startswith(target + " ") for target in targets):
+            pids.append(pid)
+    return sorted(set(pids))
 
 
 # 通路 2 的常驻形态：LaunchAgent。ctl up 起的进程再「脱离」也仍是我方临时手笔，
@@ -2754,6 +2778,13 @@ def do_start(args) -> int:
                 rc = 1
             else:
                 say(f"✅ 通路 2 转发器已恢复 {live}")
+        elif inst:
+            say(f"ℹ️  {SERVICE_LABEL} 的 plist 在但未加载 → 重新 bootstrap")
+            rc = do_install_service(ns(force=False, dry_run=False, json=False)) or rc
+            live = [p for p in LISTEN_PORTS if port_open(p)]
+            if len(live) != len(LISTEN_PORTS):
+                say(f"⚠️  服务装载后端口仍不齐 {live}：看 {LOGS}/proxy.err.log")
+                rc = 1
         else:
             rc = do_up(ns(multi=True, port=8188, target="10.203.3.52:8000",
                           dry_run=args.dry_run, json=False)) or rc
@@ -2792,13 +2823,19 @@ def do_start(args) -> int:
 
 def do_down(args) -> int:
     plan: list[dict] = []
-    pids = proxy_pids()
+    _inst, loaded, note = service_state()
+    # 已加载的服务由 bootout 停止；别先 kill 主进程，否则 KeepAlive 会立刻把它拉回来。
+    pids = proxy_pids(include_service=not loaded)
+    if loaded:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{SERVICE_LABEL}"],
+             f"临时停止 LaunchAgent（{note}）：plist 保留，start 或 install-service 可重新装载")
     if pids:
-        step(plan, ["kill", *map(str, pids)], "只停我方常驻件：proxy（通路 2 转发器）")
+        step(plan, ["kill", *map(str, pids)], "只停本项目的 proxy（通路 2 转发器）")
+    if loaded or pids:
         step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "proxy.pid")],
              "清掉我方记账用的 pid 文件（起停判据一直是端口，不留过期 pid 误导 status）")
-    else:
-        print("没有在跑的 proxy（ctl 只认 runtime/proxy.py，不匹配 shim）")
+    if not loaded and not pids:
+        print("没有在跑的 proxy（ctl 只认本项目的 proxy.py，不匹配 shim 或其他项目）")
     if args.shim:
         assert_no_running("pkill shim")
         if managed_pids():
@@ -2824,7 +2861,8 @@ def do_install_service(args) -> int:
     if loaded and not args.force:
         print(f"✅ 服务已在跑：{SERVICE_LABEL}（{note}）—— 要换 plist 先 uninstall-service 再装")
         return 0
-    pids = proxy_pids()
+    # loaded 时服务进程由下面的 bootout 停；这里只列需要让位的手工 proxy。
+    pids = proxy_pids(include_service=not loaded)
     plan: list[dict] = []
     if pids:
         assert_no_running("把手工起的 proxy 换成 LaunchAgent")

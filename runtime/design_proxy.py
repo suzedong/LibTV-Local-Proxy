@@ -899,8 +899,13 @@ class SystemStatsCache:
             return
         try:
             saved = read_json(self.cache_path)
-            body = saved["body"].encode("utf-8")
-            upstream = str(saved["upstream"])
+            if not isinstance(saved, dict) or saved.get("version") != 1:
+                return
+            raw_body = saved["body"]
+            upstream = saved["upstream"]
+            if not isinstance(raw_body, str) or not isinstance(upstream, str) or not upstream:
+                return
+            body = raw_body.encode("utf-8")
             if not body:
                 return
         except (OSError, ValueError, KeyError, TypeError):
@@ -996,6 +1001,12 @@ class SystemStatsCache:
             snap = self.snapshot()
             if snap is not None:
                 return snap
+            with self.lock:
+                # 首个请求失败后，后续等待者共享这次退避，别串行各抓一轮。
+                if (self.last_attempt > 0.0
+                        and time.monotonic() - self.last_attempt < STATS_TTL_SECONDS):
+                    return None
+                self.last_attempt = time.monotonic()
             result = self.fetch()
             if result is not None:
                 self.store(*result)
@@ -1341,17 +1352,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(502, "system_stats upstream unavailable")
             return
         body, upstream, state, refresh = snap
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self._cors()
-        self.end_headers()
-        self.wfile.write(body)
-        ev("http.request", {"method": "GET", "path": path, "status": 200,
-                            "upstream": upstream, "statsCache": state})
-        if refresh:
-            threading.Thread(target=cache.refresh, daemon=True).start()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+            ev("http.request", {"method": "GET", "path": path, "status": 200,
+                                "upstream": upstream, "statsCache": state})
+        finally:
+            # 客户端提前断开也不能把 refreshing 永久留在 True。
+            if refresh:
+                threading.Thread(target=cache.refresh, daemon=True).start()
 
     def _handle(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
