@@ -972,6 +972,22 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   missing。主进程 `POST /__main/comfyui/model-availability` 对新旧占位均返回 available=true；
   gateway 对缺失快照缓存约 3 秒，因此写入后首次 status-all 的 false 不是扫描器或路径问题。
   该批安装本身只验证结构检查；随后的单次 T2V 真实提交见下条。
+- 2026-12-28 补齐唯一缺失的 fal realism LoRA（经用户明确授权下载并部署）：来源为
+  `fal/MiniMax-H3-Realism-People-LoRA` 的固定 revision
+  `039cc8579d7aa357a882d7f4111b25da4f72dccc`，文件
+  `h3-realism-people-t2v-i2v-r2v.safetensors`，131,229,656 B，sha256
+  `acc529601d2da117fb81179e76c56e488a3beab1171659d305f04fa3655b787e`。远端 Windows
+  无法直连 Hugging Face，故本机经 `hf-mirror.com` 下载、校验后 SCP 上传，再做远端哈希复核和
+  原子改名。三台实例共用 `C:\Users\Lenovo\ComfyUI-Shared\models\loras`，
+  `/models/loras` 在 8000/8001/8002 均立即出现该文件，未重启 ComfyUI。
+  **关键边界**：gateway 的 `modelDependencies` 由 Mac 主进程
+  `POST /__main/comfyui/model-availability` 检查，扫描的是 `model-paths.json` 注册的本地根，
+  不是远端 `/models/loras`；只部署远端时三个 template 仍为 missing。把同一份真实文件复制到
+  `~/.hub/plugin-data/comfyui/h3-preflight-models/loras/` 后，bridge 返回
+  `readiness=ready / missing=[]`。最终 `ctl.py design-h3-i2v status-all --json`：
+  15/15 mapped、mappingValid、graphMatches、installed、selectable、ready，
+  所有 `dependencyAvailability` 均为 true。此次只验证下载、哈希、部署和依赖识别，
+  未发起 LoRA 生成，不能据此声称三种 LoRA 图的采样/产物链已通过。
 - 2026-12-28 获明确授权后验证 internal direct run：先对
   `user:ZGVzaWduLWgzLWZ1bGwtdDJ2LXJlbW90ZS5qc29u` 做 `/workflows/preflight`，返回
   `ready=true / issues=[] / source_sha256=cdf25d49…`，默认 16:9、5 s、0.4 MP。随后只 POST 一次
@@ -994,7 +1010,7 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 15 个官方 installs、派生图冻结与 8 个基础模型预检；12 项 ready，3 个 LoRA 项缺真实 LoRA。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 尚未做生成验证，不要把 readiness 当生成成功 |
+| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 15 个官方 installs、派生图冻结与 8 个基础模型预检；真实 fal LoRA 已同时部署到远端共享目录和 Mac 桌面检查根，最终 15 项全部 installed/selectable/ready、依赖缺失为 0。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 尚未做生成验证，不要把 readiness 当生成成功 |
 | 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |
