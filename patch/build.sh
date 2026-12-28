@@ -3,15 +3,16 @@
 # 每次从零解包，保证不会出现「半套补丁」。产物唯一：build/app.asar.patched
 #
 #   ./patch/build.sh                 # 只出产物
-#   ./patch/build.sh --deploy        # 再把产物装进运行副本 /tmp/LibTV-P.app（需重启 app 生效）
+#   ./patch/build.sh --deploy        # 装进 $LIBTV_RUN_BUNDLE（默认 /tmp/LibTV-P.app，需重启 app）
 #   ./patch/build.sh --seed-bundle   # 运行副本缺失时，从 /Applications/LibTV.app 复制一份
+# 例：LIBTV_RUN_BUNDLE=/tmp/LibTV-H3.app ./patch/build.sh --deploy --seed-bundle
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ORIG="$ROOT/vendor/app.asar.orig"
 OUT="$ROOT/build/app.asar.patched"
 EXTRACT=/tmp/libtv_asar
-RUN_BUNDLE=/tmp/LibTV-P.app
+RUN_BUNDLE="${LIBTV_RUN_BUNDLE:-/tmp/LibTV-P.app}"
 VP="python3 $ROOT/patch/verify_patch.py"
 
 DEPLOY=0; SEED=0
@@ -27,8 +28,8 @@ command -v npx >/dev/null || { echo "需要 npx（@electron/asar）"; exit 2; }
 [[ -f "$ORIG" ]] || { echo "缺原版备份：$ORIG"; exit 2; }
 
 if [[ $SEED -eq 1 && ! -d "$RUN_BUNDLE" ]]; then
-  echo "── seed 运行副本（约 1 GB）"
-  rsync -a /Applications/LibTV.app "$RUN_BUNDLE"
+  echo "── seed 运行副本（约 1 GB，-X 去除 provenance，避免启动后 bundle 写入 EPERM）"
+  cp -R -X /Applications/LibTV.app "$RUN_BUNDLE"
 fi
 
 echo "── 1/6 解包（每次全新，避免叠加补丁）"
@@ -55,8 +56,12 @@ $VP --asar "$OUT" --only asar
 
 if [[ $DEPLOY -eq 1 ]]; then
   [[ -f "$RUN_BUNDLE/Contents/Resources/app.asar" ]] || { echo "运行副本不存在，先 --seed-bundle"; exit 2; }
-  echo "── deploy：装进 $RUN_BUNDLE（正在跑的进程不受影响，重启后生效）"
+  if pgrep -f "^$RUN_BUNDLE/Contents/MacOS/LibTV Desktop$" >/dev/null; then
+    echo "请先退出 $RUN_BUNDLE 再 deploy（同 bundle id 多实例时按可执行路径结束）"; exit 1
+  fi
+  echo "── deploy：装进 $RUN_BUNDLE"
   cp "$OUT" "$RUN_BUNDLE/Contents/Resources/app.asar"
+  python3 "$ROOT/patch/patch_web.py" --app "$RUN_BUNDLE"
 fi
 
 echo "── 6/6 测试"

@@ -292,6 +292,59 @@ vendor 解包 + PYTHONPATH + COMFY_BIN 全由 `bin/server.py` L80-94 负责。
   托管环境 ready 后画布入口即开放。
 - 成品输出目录：`~/Library/Application Support/LibTV/local-h3/outputs`。
 
+### ✅ 手动节点模型选择器打通（2026-12-28，纯 UI 提交实测）
+
+此前只改 ASAR 后，Agent 可以调用本地 H3，但视频节点底部的模型菜单仍只有云端模型。
+原因是还有两道**独立于主进程**的渲染层门禁，不在 `canvas-headless-bundle.cjs` 内：
+
+1. **平台判定**：真正的 Web 产品目录是
+   `Contents/Resources/web/app`（Next 服务 `public/` + `desktop-entry.json`），不是 ASAR 内 renderer。
+   chunk `public/_next/static/chunks/1sf5mlg78pwma.js` 中：
+
+   ```js
+   let n_=["win32"],nM=["darwin","win32"];
+   // ...
+   :n_.includes(t)?{kind:"supported"}
+   ```
+
+   改为等长的 `:nM.includes(t)?{kind:"supported"}` 后，本地 H3 模型组才会注入节点选择器。
+   文件长度保持 `208815 B`，原平台锚点与新锚点均有 count==1 断言。
+2. **Web 资源完整性校验**：只改 chunk 会被主进程入口代理拦截。日志出现
+   `desktop-entry-asset-failed reason="content-verification"`，请求 503，画布表现为
+   「项目打开失败」或「网络异常」。`desktop-entry.json` 的 `files[]` 记录每个文件的
+   `size/sha256`，根 `desktop-entry.sha256` 又记录清单自身摘要；必须同步更新：
+   - `files[path=/_next/static/chunks/1sf5mlg78pwma.js].sha256` 为修改后 chunk 的 sha256；
+   - 根 `desktop-entry.sha256` 为修改后 `desktop-entry.json` 原始字节的 sha256。
+
+   只清 Chromium HTTP/Code Cache 不能绕过；旧 immutable 缓存还可能继续展示旧 chunk。
+   正确顺序是：**首次启动前**在新副本中写 chunk + 清单 + 根摘要；或退出后清缓存并保证服务端清单一致。
+
+主进程 IPC `local-h3:query-host-support` 实测返回 `supported:true`、`entryEnabled:true`；
+`installedCapabilities.lite/full` 的 `standard/turbo` 均含 `t2v/i2v/flf2v/r2v`。
+`hostMatch` 仍因 macOS/非 NVIDIA/16 GB 标记 `insufficient`、`recommended:false`，
+但它只是推荐度信息，不阻止手动选择；不需要再伪造 `runtime.json`。
+
+**纯手动端到端验证**：在画布添加视频节点，底部模型按钮中选择
+`MiniMax H3 → H3 轻量版`，填写提示词并点击节点自己的「生成」（右侧 Agent 输入框未提交）。
+任务记录：
+
+- `attemptId=pDT8PBzMyxGxJ4Cz`、`ordinal=13`、`nodeId=v-txDFKK7Qzr`；
+- `source.kind="user"`（不是 Agent command）；
+- `request={edition:"lite",capability:"t2v",turbo:true,width:864,height:480,frameCount:124}`，三类参考均为空；
+- shim 日志 `POST /prompt 200`，工作流使用 `MiniMaxH3ImageToVideo` + `SaveVideo`；
+- `phase=succeeded`、`terminalReason=published`、`delivery=delivered`，未使用云端模型或积分。
+
+回写文件
+`projects/22049940/resources/视频节点 1.mp4`：668,404 B、864×480、24 fps、124 帧、
+5.167 s（H.264 + AAC），sha256 与任务 `outputIdentity` 完全一致：
+
+```
+bf6f4b99f4c498389df51aefec4dcd5a4d4709cac7c89d832ffca0e480dd8d66
+```
+
+该 Web 补丁已纳入 `patch/patch_web.py`，并由 `patch/build.sh --deploy` 调用；
+脚本支持重复执行（已打补丁时只核对，不重复写）。
+
 ## 4.7 ✅ 端到端打通实录（2026-12-28，补丁版 LibTV + shim 反代局域网 4090）
 
 **结论：画布 Agent 用「本地 H3 轻量版」出片成功，产物回流到画布节点并给出本地绝对路径，全程不耗积分、不碰云端。**
@@ -340,7 +393,7 @@ LibTV 主进程 spawn python_embeded/python.exe（generation 递增）
 completion 后主进程用 `Ar([\"h3-authenticated-history-v1\", operationId, outputNamespace,
 runtimeGeneration, promptId, graphDigest, fileName])` 做完成凭证，因此 filename/subfolder 不可改写。
 
-### shim 侧实现要点（本工作区 `shim.py`）
+### shim 侧实现要点（本工作区 `runtime/shim.py`）
 
 - 回写发生在**响应 /history 之前**（先落盘再让主进程读 completed），临时文件建在 `outputs` 之外
   （`local-h3/`）再 `os.replace` 进命名空间目录，避免 readdir 看到多于 1 个文件
@@ -358,10 +411,19 @@ runtimeGeneration, promptId, graphDigest, fileName])` 做完成凭证，因此 f
 pkill -f "python_embeded/python.exe"
 ```
 
-运行副本必须是 `/private/tmp/LibTV-P.app`（`./patch/build.sh --deploy` 装产物、`--seed-bundle` 重建副本）：
-macOS「App 管理」TCC 会让工作区内的 `.app` 里 `cp`/`touch` 一律 `Operation not permitted`（沙箱开关无关），
-所以仓库里不放 bundle——原先的 `LibTV-patched/`（1.0 GB 残破副本）已删除，补丁产物只有 `build/app.asar.patched`。
-另：启动务必用 `/tmp` 副本，别被原版（`/Applications/LibTV.app`，逐锚点 `PATCHABLE`）接管。
+运行副本默认是 `/private/tmp/LibTV-P.app`，可用 `LIBTV_RUN_BUNDLE` 改到新副本：
+
+```bash
+LIBTV_RUN_BUNDLE=/tmp/LibTV-H3.app ./patch/build.sh --deploy --seed-bundle
+```
+
+macOS「App 管理」TCC/`com.apple.provenance` 可能让已启动过的 bundle 内文件即使 owner/mode 正常也
+`Operation not permitted`（沙箱开关无关，退出 app、删除 xattr 也不一定能原地写）。
+因此 `--seed-bundle` 使用 `cp -R -X` 复制并去除扩展属性；若旧副本无法再次部署，换一个新的
+`LIBTV_RUN_BUNDLE` 重新 seed，不要继续在受保护副本上反复尝试。仓库里不放 bundle——
+原先的 `LibTV-patched/`（1.0 GB 残破副本）已删除，ASAR 产物只有 `build/app.asar.patched`。
+启动务必用 `/tmp` 补丁副本，别被原版 `/Applications/LibTV.app`（逐锚点 `PATCHABLE`）接管；
+同 bundle id 多实例时，按可执行路径精确结束旧进程，避免 `osascript quit` 没有命中目标实例。
 
 ### ✅ 图生视频链路验证（2026-12-28，i2v / r2v 两轮全绿）
 

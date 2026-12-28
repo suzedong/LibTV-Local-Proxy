@@ -45,6 +45,73 @@ WU = b"libtv:h3:conn-v1\0"     # challenge proof 域分隔
 
 SESSION = None  # dict(generation, instance, secret)
 
+# ---- 事件日志 -------------------------------------------------------------
+# 字段刻意对齐主进程 main.log（它本来就是 JSONL：ts/seq/lvl/src/scope/msg/sid/pid/data），
+# 这样 TUI 与人/AI 只需要一套解析。shim 必须是单文件（受管 python.exe = shebang + 本文件全文），
+# 所以格式定义住在这里；proxy.py 用 `from shim import ev` 复用，避免两处漂移。
+LOG_DIR = os.path.expanduser("~/Library/Application Support/LibTV/logs")
+LOG_PATH = os.path.join(LOG_DIR, "h3-shim.log")        # 结构化事件流（JSONL）
+ERR_PATH = os.path.join(LOG_DIR, "h3-shim.err.log")    # traceback / stderr 兜底，非 JSON
+LOG_ROTATE = 5 * 2 ** 20                               # 与主进程同量级
+LOG_SRC = "shim"
+SID = os.urandom(4).hex()
+_seq = 0
+_log_lock = threading.Lock()
+# 归一化到底改了什么 —— 「补丁在起作用」的直接证据
+NORM = {}
+STATS = {"requests": 0, "prompts": 0, "uploads": 0, "history_polls": 0, "backfilled": 0,
+         "upstream_errors": 0, "last_path": None, "last_status": None, "last_prompt_id": None}
+
+
+def _ts() -> str:
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
+
+
+def ev(msg: str, data=None, lvl: str = "info", scope: str = "local.h3.shim") -> None:
+    """一行一事件。日志本身出错绝不能影响协议。"""
+    global _seq
+    with _log_lock:
+        _seq += 1
+        line = json.dumps({"ts": _ts(), "seq": _seq, "lvl": lvl, "src": LOG_SRC, "scope": scope,
+                           "msg": msg, "sid": SID, "pid": os.getpid(), "data": data or {}},
+                          ensure_ascii=False) + "\n"
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            try:
+                if os.path.getsize(LOG_PATH) > LOG_ROTATE:
+                    os.replace(LOG_PATH, LOG_PATH[:-4] + ".1.log")
+            except OSError:
+                pass
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError as exc:
+            try:
+                sys.stderr.write(f"[shim] event log unavailable: {exc}\n")
+            except Exception:
+                pass
+
+
+def _path_class(p: str) -> str:
+    if p == "/prompt":
+        return "prompt"
+    if p.startswith("/history"):
+        return "history"
+    if p.startswith("/upload"):
+        return "upload"
+    if p.startswith("/.libtv/h3/"):
+        return "guardian"
+    if p.startswith("/ws"):
+        return "ws"
+    return p.strip("/").split("/")[0] or "root"
+
+
+def heartbeat(interval: float = 30.0) -> None:
+    """没有心跳，「空闲」和「死了」在 TUI 上就永远分不清。"""
+    while True:
+        time.sleep(interval)
+        ev("heartbeat", dict(STATS, norm=NORM or None))
+
 
 def u32be(n: int) -> bytes:
     return struct.pack(">I", n)
@@ -103,7 +170,7 @@ def fetch_nodes() -> list:
         conn.close()
         return list(json.loads(body).keys())
     except Exception as e:
-        print(f"[shim] object_info failed: {e}", file=sys.stderr)
+        ev("object_info.failed", {"err": str(e)}, "warn")
         # 兜底：报告 catalog requiredNodes（升序）
         return sorted([
             "BasicGuider", "BasicScheduler", "CLIPLoader", "ComfyMathExpression",
@@ -145,7 +212,7 @@ def _apply_upstream_config():
     except FileNotFoundError:
         return
     except Exception as e:
-        print(f"[shim] upstream config 读取失败: {e}", file=sys.stderr)
+        ev("upstream_config.error", {"path": UPSTREAM_CONFIG, "err": str(e)}, "warn")
         return
     UPSTREAM_HOST = str(cfg.get("host") or UPSTREAM_HOST)
     UPSTREAM_PORT = int(cfg.get("port") or UPSTREAM_PORT)
@@ -189,6 +256,7 @@ def _normalize_history(data: bytes) -> bytes:
     if not isinstance(hist, dict):
         return data
     changed = False
+    dropped = set()
     for entry in hist.values():
         outputs = entry.get("outputs") if isinstance(entry, dict) else None
         if not isinstance(outputs, dict):
@@ -205,8 +273,11 @@ def _normalize_history(data: bytes) -> bytes:
                         continue
                     keep = {k: item[k] for k in ("filename", "subfolder", "type") if k in item}
                     if len(keep) == 3 and set(item) != set(keep):
+                        dropped |= set(item) - set(keep)
                         items[idx] = keep
                         changed = True
+    if changed:
+        NORM["history_dropped_keys"] = sorted(dropped)
     return json.dumps(hist).encode("utf-8") if changed else data
 
 
@@ -262,7 +333,7 @@ def _backfill_outputs(data: bytes):
             blob = resp.read()
             conn.close()
             if resp.status != 200 or not blob:
-                print(f"[shim] 产物取回失败 {filename}: HTTP {resp.status}", file=sys.stderr)
+                ev("output.fetch_failed", {"filename": filename, "status": resp.status}, "warn")
                 continue
             os.makedirs(target_dir, mode=0o700, exist_ok=True)
             # 临时文件放在 outputs 之外，避免破坏「命名空间内唯一文件」校验
@@ -272,9 +343,11 @@ def _backfill_outputs(data: bytes):
             os.chmod(tmp, 0o600)
             os.replace(tmp, target)
             BACKFILLED.add(key)
-            print(f"[shim] 产物回写 {target} ({len(blob)} bytes)", file=sys.stderr)
+            STATS["backfilled"] += 1
+            ev("output.backfilled", {"target": target, "bytes": len(blob),
+                                     "sha8": hashlib.sha256(blob).hexdigest()[:8]})
         except Exception as e:
-            print(f"[shim] 产物回写异常 {filename}: {e}", file=sys.stderr)
+            ev("output.backfill_error", {"filename": filename, "err": str(e)}, "warn")
 
 
 
@@ -283,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        print(f"[shim] {fmt % args}", file=sys.stderr)
+        pass   # 访问日志由 http.request 事件取代（原始 access log 不可解析，还会灌满文件）
 
     # ---- helpers -------------------------------------------------------
     def _read_body(self) -> bytes:
@@ -424,12 +497,12 @@ class Handler(BaseHTTPRequestHandler):
                     dst.sendall(data)
                     total += len(data)
                     if total >= 512:
-                        print(f"[shim] ws {label} forwarded {total} bytes", file=sys.stderr)
+                        ev("ws.forwarded", {"label": label, "bytes": total})
                         total = 0
             except OSError:
                 pass
             finally:
-                print(f"[shim] ws {label} closed", file=sys.stderr)
+                ev("ws.closed", {"label": label})
                 try:
                     dst.shutdown(socket.SHUT_WR)
                 except OSError:
