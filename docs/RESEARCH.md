@@ -1,0 +1,599 @@
+# LibTV 本机调研记录
+
+> 调研日期：2026-12-27 · 提交路径于 2026-12-28 二次修正 · 状态：调研已收敛，实现规格见 `DESIGN.md`
+> 工作区：`~/Documents/Code/LibTV-Local-Proxy`
+
+**⚠️ 2026-12-28 修正**：提交层已换代——agent 经 comfy-mcp 的 35 个工具把远端当本机（§2、§4.5），
+不再需要自研提交脚本。远端集群事实与既定策略见 §3。
+
+---
+
+## 1. LibTV 应用本体
+
+| 项 | 值 |
+| --- | --- |
+| 安装位置 | `/Applications/LibTV.app`（Electron，约 1.0 GB） |
+| 版本 | 1.1.21 |
+| Bundle ID | `com.liblib.libtvdesktop`（LibLib 出品） |
+| 运行状态 | 调研时正在运行（主进程 `LibTV Desktop`，内部经 node `child_process` 派生子进程） |
+
+## 2. 应用数据目录 `~/Library/Application Support/LibTV Data/`
+
+```
+LibTV Data/
+├── cache/LibTVCache/accounts/<acctId>/projects/<pid>/   # 每次运行的缓存
+│   ├── submitted_workflow.json   # 提交给 ComfyUI 的 workflow（API prompt 格式）
+│   ├── run_info.json             # {chain, port, seed, workflow_sha256, missing, leftover_placeholders}
+│   ├── artifacts/                # 产物（mp4/jpg/flac…）
+│   ├── replicas/                 # 输入/参考素材副本
+│   └── comfyui/                  # 按批次/链路分组（batch2、chains/_b3_t2v 等，
+│                                 #   每个 chain 目录内同样有 submitted_workflow.json + history.json + run_info.json）
+├── projects/<acctId>/<pid>/      # 项目工作区（宿主管理，勿搬动）
+│   ├── project.json              # schema "libtv-project/v1"，workspaceId、primaryRoot、attachedDirectories
+│   ├── sessions/  environments/  canvas-replicas/  local-resources/
+│   ├── composite-video/  device-results/  apply-patch-journal/ …
+├── identity/installation.json
+├── cache-management/
+└── canda/                        # 内嵌 coding-agent 内核（"canda"）
+    ├── settings.json             # plugins: comfyui@public, libtv-app-tools@builtin, unified-computer-use@builtin
+    ├── agent-context/ agent-skills/ coding-agent/ plugins/ logs/ run/ data/
+```
+
+- 账号 ID：`bfee196bfabb9fdb`；项目：`22044319`、`22048914`、`22049940`、`25841254`
+
+### 核心机制（对做 Local Proxy 最关键）
+
+1. LibTV 把每个生成任务编译成 **标准 ComfyUI API workflow JSON**（`submitted_workflow.json`），
+   命名如 `chain: "api_audio_stable_audio_3_sfx"`。
+2. 提交到 ComfyUI 实例：`POST /prompt` → `GET /history/{prompt_id}` → `GET /view?...` 取产物。
+
+### ✅ 已证实的真实链路（2026-12-27 二次调研，修正早前推断）
+
+**此前"LibTV 在 127.0.0.1:8000 跑本地 ComfyUI"的说法是错的**——12-27 时生成由 agent 现写脚本直连远端
+`/prompt`（那套脚本已废弃）。现行链路：
+
+```
+LibTV 画布 → canda agent → mcp__public_comfyui_comfy_local__*（35 个工具）
+  → 每个工具 = _run_comfy(...) 包一层 comfy CLI（comfy-cli 1.12.0）
+  → comfy run --workflow <path> → "local" 目标解析读 background 键
+  → http://10.203.3.52:8000-8002（§4.5 配方，无本机 ComfyUI）
+```
+
+证据：
+- `comfyui/flux_fill/run1/state.json` 明确记录 `"base": "http://10.203.3.52:8000"`
+- 缓存里的 `run_batch2.py`、`run_first_test.py` 等是 agent 当年生成的提交脚本（含远程 IP，已失效）
+- `canda/agent-context/project/22049940/` 下有对应任务与 thread 记录
+
+### ✅ comfyui@public 插件解剖（12-27 上午判为"未参与链路"，12-28 修正：**它是通路 2 的主力**）
+
+- = **Comfy-Org/comfy-mcp v0.2.0**（Apache-2.0）+ Canda 补丁 + 捆绑 `comfy-cli` 引擎（1.12.0）
+- 启动方式：`.mcp.json` → `python3 bin/server.py`（MCP server 名 `comfy-local`），
+  HOME 重定向到 `canda/data/plugins/public/comfyui/home`；工具名前缀
+  `mcp__public_comfyui_comfy_local__`
+- **35 个工具全部是 `_run_comfy(...)` 包一层 comfy CLI**，不是自己实现 HTTP：
+
+| 工具族 | 工具 | 包装的 comfy 子命令 |
+| --- | --- | --- |
+| 提交/作业 | `run_workflow`(=`comfy run --workflow`，吃 API **或 UI-export**，`wait=True` 时按节点/采样步推 MCP progress)、`job_status`、`watch_job`、`cancel_job`、`fetch_outputs`、`get_execution_error` | `comfy run` / `jobs …` |
+| 工作流槽位 | `list_workflow_slots`、`set_workflow_slot`、`vary_workflow`、`validate_workflow` | `comfy workflow slots/preset` |
+| 模板库 | `search_templates`（**内置 558 条官方模板**）、`get_template`、`fetch_template`(=`templates fetch --out`) | `comfy templates …` |
+| 节点/发现 | `discover`、`list_nodes`、`search_nodes`、`get_node`、`nodes_inputs/outputs/config/details`、`nodes_deps_on`、`nodes_deped_by`、`detect_runtime`、`get_features`、`get_version`、`deps_parse/scan` | 本地安装扫描 |
+| 模型 | `search_models`、`download_model`、`install_models`、`check_models` | `comfy models …` → **硬编码 `127.0.0.1:8188`，必须靠 `proxy.py` 转发** |
+| 实例/工作区 | `server_info`、`which`、`get_queue`、`get_logs`、`launch_comfyui`、`stop_comfyui`、`restart_comfyui`、`select_workspace`(Canda 补丁) | `comfy --where local …` |
+
+- **实测调用统计**（两个在用项目的 `session.jsonl`）：
+  `search_models`×6、`watch_job`×3、`server_info`×3、`run_workflow`×3、`fetch_outputs`×3、
+  `validate_workflow`×1、`search_templates`×1、`list_workflow_slots`×1、`get_template`×1、
+  `fetch_template`×1、`get_queue`×1、`get_logs`×1
+- **实测提交台账**（`…/public/comfyui/home/Library/Application Support/comfy-cli/jobs/*.json`，3 条全 `completed`，
+  12-27 14:38–14:43）：`workflow: projects/25841254/comfy_chenmo_workwear.json`、
+  `where:"local"`、`host:"10.203.3.52"`、`port:8000`、产物 `/view?filename=minimax_h3_image_t2i_0021{6,7,8}_.png`
+  → 证明 `run_workflow` 经 §4.5 的 background 键直接落到远端，**本机不需要任何 ComfyUI**
+- 12-27 上午那两条结论已过期：`config.ini` 当时只有 `enable_tracking=False`、从未 set-default
+  → 现已被 §4.5 配方改写（background 键 + 工作区）；「server.py 不读地址环境变量」仍然成立，
+  但**不需要**读——地址由 comfy-cli 的配置决定，所以无需 patch 插件
+- ⚠️ `launch_comfyui`/`stop_comfyui` 会在 Mac 上试图操作本机 ComfyUI（已实测 `stop` 打到 pid=1 无害）
+  → agent 侧应禁用，或靠 `server_info` 先确认没有本机工作区
+3. `run_info.json` 带 `workflow_sha256`、`missing`、`leftover_placeholders` —— 说明 LibTV 侧有
+   模板→占位符填充→校验 的流水线。
+4. 例（22049940 最近一次）：`stable_audio_3_medium` + `t5gemma_b_b_ul2` → KSampler(uni_pc_bh2, 30 steps, cfg 7)
+   → `SaveAudioAdvanced(libtv/audio-*, flac)`。
+
+## 3. 远程集群与既定策略
+
+### 远程集群
+
+- 宿主机 `10.203.3.52`（局域网），3 个 ComfyUI 0.49.3 实例：`8000 / 8001 / 8002`，各独占一张 RTX 4090 24GB
+- 模型池三端共享：`C:\Users\Lenovo\ComfyUI-Shared\models\`（Windows 宿主）
+- 能力偏向：MiniMax H3 图/视频 + Qwen-Image 编辑 + Music3 / Stable Audio 3 音频
+- 空闲判断：`/queue` running+pending==0；选路读 `/system_stats` 平铺字段 `vram_free`
+- 上传限制：`/upload/image` 不接受 `overwrite=true`；大素材先压到长边 ≤1024
+
+### 既定策略（与 Local Proxy 直接相关）
+
+- **不使用本机 ComfyUI**，一律走远程三实例
+- **直连 `/prompt`，不使用 8787 的 MiniMax-Design 本地代理** ← 说明此前已有一个本地代理实验
+- 只顶替 LibTV 的【生成】类入口（image / video / audio music·sfx），本地推理不耗积分
+- 素材理解、剪辑合成、画布编排、导演台等仍必须走 LibTV 原生工具
+- 长期规则：发现远程 ComfyUI 可顶替某 LibTV 能力时必须主动提醒（判据：有节点≠能跑，须确认权重实装）
+
+## 4. 待讨论问题（Local Proxy 方向）
+
+1. ~~拦截点在哪~~ → 已查明：**没有固定的 ComfyUI 客户端入口**，生成走"agent 写脚本直连远程"。
+   因此 Local Proxy 的候选形态：
+   - **A. 本机假 ComfyUI（推荐）**：代理监听 `127.0.0.1:8000`，实现 /prompt /history /view /upload/image /queue /system_stats，
+     背后路由到远程三端口。agent/脚本把 base 改成 localhost 即可，其余零改动；
+     顺带解决 `10.203.3.52` 硬编码问题。
+   - **C. 顶替 comfyui@public 插件**：原判「需 patch server.py，成本高，暂不选」**已作废**——
+     插件只是 comfy-cli 的包装，地址由 comfy-cli 的 `background` 键决定（§4.5），**插件零改动**即可远程化。
+     唯一需要本机服务的仍是 `models` 族（硬编码 8188）→ `proxy.py` 因此是**必经件**而非兜底
+     （实测 `search_models` 是最高频 comfy 工具，6 次）。
+2. 提交前的 `workflow_sha256`/`leftover_placeholders` 类校验原先在自研脚本本地侧执行，代理改包不会被 LibTV 拒。
+   → 这套校验现由 comfy-cli 的 `comfy workflow slots` / `validate_workflow` 承担，结论不变。
+3. 画布上资产的云端身份 vs 本地缓存：✅ 已解决——通路 1 由 shim 回写 `resources/`，
+   通路 2 由 `fetch_outputs` 落项目 `comfy_out/`，进时间线再走 `place_local_asset`。
+4. LibTV 云 API（积分类：tts、人声分离、云端擦除等）是否也要纳入代理范围——另一条线，未查。
+
+## 4.5 ✅ 已验证：让 comfy-cli 把 10.203.3.52 当本机（2026-12-27 实测打通）
+
+**这条即「通路 2」的实现基础**：comfy-mcp 的 `run_workflow`/`jobs` 族全部经此键落到远端
+（实测台账见 §2：3 条 job 记录 `host:"10.203.3.52", port:8000`，全 `completed`）。
+
+comfy-cli（引擎 1.12.0）解析 "local" 目标有**两条不同路径**：
+
+| 命令族 | 解析路径 | 远程化手段 |
+| --- | --- | --- |
+| `jobs` / `run` / `logs` / `stop` 等 | `host_port.resolve_host_port`：`--host/--port` flag > **config.ini `background` 键** > 127.0.0.1:8188 | 写 background 键即可 |
+| `models`（list-folders/list-folder/search/show） | `target.resolve_target(where=...)`：**不读 background**，硬编码回落 `127.0.0.1:8188` | 必须让 8188 有服务 |
+
+### 配方（两步，均已实测）
+
+1. **background 键**（jobs 族直连远程）：
+   在 `canda/data/plugins/public/comfyui/home/Library/Application Support/comfy-cli/config.ini`
+   追加 `background = (10.203.3.52, 8000, 1)`。
+   - 格式 `(host, port, pid)`，config_manager 加载时 `psutil.Process(pid)` 判存活，
+     **pid=1（launchd）恒真** → 键不会被清除；服务器存活本身由 HTTP `GET /history`==200 判定
+   - 实测：`comfy --json --where local jobs ls`（无 flag）→ `"host":"10.203.3.52","port":8000`，返回真实远程任务
+2. **本机 8188 TCP 转发器**（models 族 + 兜底）：
+   本工作区 `proxy.py`，`--multi` 映射 8188/8189/8190 → 远程 8000/8001/8002。纯 TCP，HTTP+WebSocket 通吃。
+   - 实测：`comfy models list-folders` → 远程 43 个文件夹；`models list-folder loras` → 真实文件列表
+   - 等价 SSH 隧道（无需额外代码）：`ssh -N -L 8188:127.0.0.1:8000 <user>@10.203.3.52`（远程已绑 0.0.0.0，直连亦可）
+
+### 引擎手动调用（脱离 LibTV 调试用）
+
+```
+CANDA_PRODUCT_PYTHON=/Applications/LibTV.app/Contents/Resources/app-runtime/python/bin/python3.13
+PYTHONPATH=<解包后的 vendor-py313.zip 目录>   # bin/server.py 会解包到临时目录；zip 直接进 PYTHONPATH 会因 psutil .so 失败
+HOME=<plugin home>
+"<plugin>/engine/comfy" --json --where local <子命令>
+```
+launcher（Go, canda-comfy-engine-launcher）只读 `CANDA_PRODUCT_PYTHON`，exec `python -m comfy_cli`；
+vendor 解包 + PYTHONPATH + COMFY_BIN 全由 `bin/server.py` L80-94 负责。
+
+### 注意事项
+
+- `comfy model download` 是**本地文件系统**操作（写入 default workspace 的 models/），不经过服务器
+  → 给远程池加模型 = scp 到 `C:\Users\Lenovo\ComfyUI-Shared\models\<folder>\`（共享池，免重启）
+- `launch_comfyui`/`stop_comfyui` MCP 工具会操作 Mac 本机（stop 打到 pid=1 无害，launch 应避免）
+
+### ✅ UI「添加模型/本机模型」已验证：不走 comfy-mcp（2026-12-27 解包 app.asar 证实）
+
+- 前端（Next.js `Resources/web/app`）i18n：`localModelSectionTitle`=「本地 H3 模型」、
+  「使用个人显卡跑本地 H3 模型，免积分生成」、`localModelHostUnsupportedDesc`=
+  「本机 H3 需要 NVIDIA 独立显存，当前系统不在支持范围内」→ **Mac 上此功能不可用**
+- 实现在主进程 `app.asar/main/local-h3-startup-dependencies-*.js`：
+  1. 自有下载器：硬编码权重 `minimax_h3_{audio_vae_fp32,fl2va_pruned_int8_convrot,ref2va_pruned_int8_convrot,video_vae_fp16}.safetensors`、
+     `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`、`{0,1}_comfyui_bf16.safetensors`；
+     sha256 校验（`/^[a-f0-9]{64}$/`）+ `runtime.json` 清单
+  2. 自启私有 ComfyUI：`python_embeded/python.exe -s ComfyUI/main.py --listen 127.0.0.1 --port 0
+     --models-directory <私有> --input/--temp/--output/--user-directory --extra-model-paths-config <y>
+     [--vram-headroom N] [--fast-disk] --disable-auto-launch`（`python_embeded` = Windows 便携布局）
+  3. 直接 HTTP/WS 提交：`/prompt` `/upload/image` `/history` `/ws`——与 comfy-cli/comfy-mcp 零关系
+- agent 侧本地生成走 **LibTV 自有画布 MCP 工具**（`mcp-tools-*.js`：`create_video_node`/`generate_video`
+  带 quality=轻量版(INT8+NVFP4)/满血版(BF16)），工具描述明确「档位未安装→让用户去『本地模型』页处理」
+- **推论**：background/8188 配方只影响 comfy-mcp（agent 的 35 个工具），不影响 UI 添加模型；
+  UI 的本机 H3 是 LibTV 私有 ComfyUI（随机端口+私有模型目录），也不读 comfy-cli 配置
+
+### 画布选模型的三条路径（i18n 证据，2026-12-27）
+
+1. **云端模型**：零安装，画布/agent(`create_video_node`) 默认可选，耗积分
+   （「你可以改用云端 H3 生成」「它建出的是云端模型节点」）
+2. **本机 H3**：须先在「本机模型」页装档位（轻量/满血 + Turbo 加速档），且须**本地会话**
+   （`localH3ModelCloudSessionUnavailable`：云端会话不支持本地 H3）；免积分但成片上传云端审核；
+   **Windows 桌面端专属**——`modelsDirHostUnsupportedHint`：「本机 H3 只在 Windows 桌面端提供，
+   **启动 ComfyUI 也没用**」→ UI 检查平台+GPU，假 ComfyUI 骗不过本机模型开关
+3. **远程集群模型池**：不进画布选择器；只能经 agent 的 comfy-mcp 工具（通路 2）或直连 `/prompt` 使用
+
+### 本机 H3 门槛与 Guardian 协议逆向（2026-12-27，回答「叫它以为本机有模型，生成走局域网」）
+
+**门槛链（全部在 main process，已定位到函数）**：
+
+| # | 门槛 | 位置 | 实现 |
+|---|------|------|------|
+| G1 | 平台 | `model-license-consent-store-CMsG-xoa.js` `function ea(e){return e==="win32"}`（导出 `isLocalH3SupportedHost`） | 一行，darwin 直接 false |
+| G2 | 存储根 | `local-h3-startup-dependencies` `Na()`：非 win32 返回 `{kind:"unsupported-platform"}`；`Hc()` 用 `Y.win32.join(LOCALAPPDATA,...)` | Mac 无 LOCALAPPDATA |
+| G3 | GPU | `li()`：`e.gpu()` 返回 `non-nvidia/unknown` → throw `accelerator-unavailable`；`Wr()` nvidia 驱动 major≥pn | Mac 必挂 |
+| G4 | 安装态 | `Me()` 校验模型文件：size + **headSha256/tailSha256**（首尾块哈希，清单硬编码在 `zr`，如 `minimax_h3_fl2va_bf16` 66GB）；`Fe()` 校验 runtime 目录（`ComfyUI/main.py`+`python_embeded/python.exe`）；`state/runtime.json` manifest（schemaVersion:2, releaseId=`h3-managed-v1-20260928`, forkId=`comfy-v0.36.0-libtv-h3-v1`, upstream=0.36.0, torch=`2.13.0+cu130`） | 权重哈希不可伪造 |
+| G5 | 启动鉴权 | **Guardian 协议**（防假 ComfyUI，就是「启动 ComfyUI 也没用」的实现） | 见下 |
+
+**Guardian 协议（已完整还原，可在 JS 侧实现）**：
+- spawn：`python_embeded/python.exe -s ComfyUI/main.py --listen 127.0.0.1 --port 0 --models-directory ... --extra-model-paths-config ...`，stdio 管道，父进程监视子进程存活（witness）
+- 父→子 bootstrap（56B）：`"H3B1"` + u32BE generation + 16B instance + 32B secret（`ee.randomBytes` 现场生成）
+- 子→父 attestation：`[u32BE len][JSON][32B HMAC]`，HMAC=sha256(secret, `"libtv:h3:report-v1\0"+payload`)；JSON 键须排序：`fork_id,generation,instance,model_paths_sha256,nodes,port,upstream_version,version`；父校验 forkId/upstream/gen/instance/port/nodes⊇requiredNodes/model_paths_sha256
+- 连接握手：GET `/.libtv/h3/challenge` + `X-LibTV-H3-Challenge-Nonce`(16B hex) → 响应 `{version:"1",generation,instance,proof}`，proof=HMAC(secret, `"libtv:h3:conn-v1\0"+u32BE(gen)+instance+nonce`)
+- 每个 HTTP/WS 请求带 `X-LibTV-H3-{Version,Generation,Timestamp,Nonce,Mac}`，Mac=HMAC(secret, `"libtv:h3:req-v1\0"+gen+instance+u64ts+nonce+u16(methodLen)+method+u16(pathLen)+path+wsFlag)；**响应不验签**
+- 健康探测：连上后 GET `/system_stats`，`qu()` 校验 `system.os=="win32" && embedded_python==true && pytorch_version=="2.13.0+cu130" && devices[0].type=="cuda" && vram_total>0`
+- 客户端传输硬编码 `host:"127.0.0.1", port:<attested port>`
+
+**远端集群前提已验证 ✅**：`curl 127.0.0.1:8188/object_info`（proxy→10.203.3.52:8000）1403 节点，
+`MiniMaxH3ImageToVideo/MiniMaxH3ReferenceToVideo/ComfyMathExpression/ComfySwitchNode/ResolutionSelector/VAEDecodeAudio` 等 requiredNodes **全部存在**；
+远端是标准 ComfyUI 0.49.3（无 Guardian 验签，`/system_stats` 返回 os=win32/embedded_python=false/torch 2.10.0+cu130——proxy 改写两处字段即可过 `qu`）。
+
+**欺骗方案（两条路）**：
+- 方案 A（推荐先试，零 asar 改动）：❌ 不存在——G1/G3 在 JS 里硬编码，没有环境变量后门（已扫 `process.env.*`，无 h3/debug 开关）
+- 方案 B（asar patch + shim）：
+  1. 备份 app.asar；改 5 个函数：`ea` 放行 darwin、`Na`/`Hc` darwin 路径、`li` 去掉 accelerator throw、`Me`/`Fe` 直接返回 ready、`hf` 去掉 model_paths_sha256 比对
+  2. 伪造安装树：`~/Library/Application Support/LibTV/local-h3/{runtime/{ComfyUI/main.py,python_embeded/python.exe(=shim)},state/runtime.json(按 manifest schema 伪造),models/...}`
+  3. `python_embeded/python.exe` 放一个 shebang Python shim（Mac 可执行任意文件名）：读 stdin 56B bootstrap → 起本地 HTTP/WS 反代到 10.203.3.52:8000（改写 /system_stats、应答 challenge）→ 用 secret 签 attestation 写 stdout → 常驻保活 witness
+  4. 风险：破坏代码签名（Electron 一般仍能跑，需实测）、自动更新覆盖（app-update.yml）、renderer 侧可能还有独立校验（`$s`/`Gs` 等 IPC schema）、Guardian spawn 在 darwin 的行为未知
+- 工程量：shim ~200 行 Python + 5 处 minified 补丁；半天到一天试验周期
+
+**✅ 原型已验证（2026-12-27）：`shim.py` + `test_guardian.py` 全绿**
+- test_guardian.py 复刻 LibTV 父进程侧（hf/Qu/Qn/qu 逻辑），对 shim.py 走完：
+  bootstrap(56B stdin) → attestation(stdout [u32][JSON][HMAC] 验签+键排序+nodes⊇requiredNodes，1403 节点取自远端)
+  → challenge/proof → 签名 GET /system_stats（改写后过 qu 四道闸）→ 签名 GET /history（39 条真实远端数据）
+  → POST /prompt（远端回校验错误，证明 body 转发通）→ WS /ws 隧道 101
+- 坑：ComfyUI /prompt body 须 `{"prompt":<graph>}` 包装；WS Sec-WebSocket-Key 须 base64(16B)（aiohttp 严格校验）
+- 剩余工作（未做）：app.asar 5 函数补丁 + 伪造安装树 + 真 app 实测（风险：签名/自动更新/renderer 校验）
+
+### ✅✅ 端到端打通（2026-12-27 深夜，真 app 实测 ready）
+
+**11 处 asar 补丁**（`patch_asar.py`，全部 count==1 断言）：
+1. `ea` 放行 darwin；2. `li` accelerator throw noop；3. `Na` darwin 存储根；4. `Hc` storage root 路径；
+5. `Fe` runtime 校验直接 ready；6. `Me` 模型组校验直接 ready；7. spawn 前 runtime.json/VC-worker 检查旁路；
+8. `hf` 去掉 modelPathsSha256 与安装清单的比对；9. preflight 磁盘空间闸；
+10. `Yn`（G6 verify-installation）平台闸 `win32||darwin` + `x64||arm64`；11. `verifyAccelerator` GPU kind 强制 true。
+
+**关键协议修正（真 app 才暴露，test 复刻时曾照抄错误理解）**：
+- **报告控制通道是子进程 fd 3（stdio[3]），不是 stdout**：transport `{kind:"bytes",stream:"control"}` 时
+  spawn stdio 4 个 pipe，父进程读 `f.stdio[3]`；stdout/stderr 只进 managedLogs。shim 必须 `os.write(3,att); os.close(3)`（EOF 触发 finishReport）。
+- **attestation 长度前缀覆盖 payload+HMAC**：`hf()` 要求 `e.length===4+r`，即 `r=len(payload)+32`（不是 len(payload)）。
+- **challenge 响应必须空 body + 凭证在响应头**：`nf()` 校验 `o.body.length===0`，
+  从 rawHeaders 读 `x-libtv-h3-{version,generation,instance,proof}`；且后续签名请求钉在同一 keep-alive socket 上。
+- 报告校验还要求 `nodes` 数组按 UTF-8 字节严格升序（`pf()`），payload 键序=uf 排序、紧凑 JSON（与 `ff()` 重序列化逐字节相等）。
+
+**实测结果**：模型管理页开关托管环境 → `startRequested→spawned→ready`（gen=11，pid 5907，spawnToReady 25.7s，
+主要耗时在 shim 拉远端 /object_info 1403 节点）；shim 常驻，challenge/system_stats 均由真 app 发起并通过。
+部署细节见 `patch_asar.py` + `shim.py` + `test_guardian.py`（测试已同步 fd3、framing、challenge 头、keep-alive 复用四项复刻，全绿）。
+**下一步**：画布本地会话生成 → 观察 shim `POST /prompt` 转发与 WS 进度回流。
+
+### 画布选本机 H3 模型：选择器逆向（2026-12-28）
+
+画布 app 打包在 `main/canvas-headless-bundle.cjs`（6.4MB，含全部 i18n 与模型常量，源路径
+`external/liblibai/apps/liblibtv/src/constant/minimaxH3Models.ts`）：
+
+- **模型常量**：`LOCAL_RUNTIME_VENDOR="libtv-local"`；`H3_LITE_MODEL_KEY="minimax-h3-lite"`、
+  `H3_FULL_MODEL_KEY="minimax-h3-full"`；`H3_PROMPT_MAX_LENGTH=4000`；`H3_TURBO_DEFAULT=true`。
+- **选择器条目**（i18n）：`h3ModelName="MiniMax H3"`；两档位 **H3 轻量版**（tag 轻量版，
+  "INT8 量化，消费级显卡可跑"）/ **H3 满血版**（tag 满血版，"BF16 原精度，画质上限更高"）；
+  节点 `params.model` 写入 modelKey；节点 config settings=[ratio,resolution,duration,promptOptimize]。
+- **会话模式硬约束**：`localH3ModelCloudSessionUnavailable`=「云端会话不支持本地 H3 模型，
+  请移除输入框中的 H3 模型，或切换到本地会话后再发送」→ agent 对话必须用**本地会话**。
+- **agent 工具链**：`planManagedH3AgentRequest`/`planHeadlessManagedH3Draft`：
+  `create_video_node`/`generate_video` 的 `quality=lite|full` → modelKey；已有节点非 H3 本地模型 →
+  throw `local-h3-node-required`；quality 与节点 modelKey 档位不符 → `edition-mismatch`。
+- **H3 专属开关**：「生成加速」(Turbo，默认开，需装 Turbo LoRA 组件才自动加速)；
+  「H3 专属提示词优化」= MiniMax 云端服务，联网耗积分（画面仍本机/局域网渲染）。
+- **未部署门控文案**：`h3NotDeployed="{name}尚未部署"`、`h3CapabilityMissing="{name}尚未部署当前生成模式"`
+  （引导去模型管理装组件）。档位/能力安装态来自 `state/runtime.json`（schemaVersion:2）+ 各能力清单，
+  我们目前只把 `Fe()/Me()` 打补丁恒 ready、**尚未伪造 runtime.json**——若画布显示「尚未部署」，
+  需按 `Kl()` 的 schema 伪造：`{schemaVersion:2,releaseId,archiveSha256(64hex),expandedBytes>0,forkId,upstreamVersion,installedAt,windowsNativeRuntime}`。
+- **运行态提示**：`managedEnvironmentRunningHint`=「现在可以在画布上用本地模型生成视频了」——
+  托管环境 ready 后画布入口即开放。
+- 成品输出目录：`~/Library/Application Support/LibTV/local-h3/outputs`。
+
+## 4.7 ✅ 端到端打通实录（2026-12-28，补丁版 LibTV + shim 反代局域网 4090）
+
+**结论：画布 Agent 用「本地 H3 轻量版」出片成功，产物回流到画布节点并给出本地绝对路径，全程不耗积分、不碰云端。**
+
+链路（一次成功 attempt 的实际事件序列，主进程日志 `~/Library/Application Support/LibTV/logs/main.log`，ts 为 UTC）：
+
+```
+LibTV 主进程 spawn python_embeded/python.exe（generation 递增）
+  → shim 读 stdin 56B bootstrap（H3B1/gen/instance/secret）→ 随机端口起反代
+  → fd3 写 attestation（fork_id/nodes/port…+HMAC）→ close(3) 触发 EOF
+  → GET /.libtv/h3/challenge（conn proof）+ GET /system_stats（rewrite 过 qu()）
+  → POST /prompt → 上游 10.203.3.52:8000（真 4090，出片 ~140–170s）
+  → /ws 隧道透传进度：h3.generation-progress "first-progress" → "listener-ended"
+  → GET /history/<promptId> 归一化 + 产物回写 → is() 判定 kind:"completed"
+  → h3-runtime-memory-released {generation:5, phase:"succeeded"}
+  → background-task-changed status:"succeeded" phase:"delivered"
+```
+
+产物回流两级落盘（sha256 逐字节一致 `eb10445a…06268b`，3,139,425 B）：
+
+1. shim 经 `/view?type=output` 原子写入受管目录：
+   `~/Library/Application Support/LibTV/local-h3/outputs/<outputNamespace>/video_00001_.mp4`
+   （0600、nlink=1、命名空间目录内恰好 1 个文件——`ic()` 判据全部满足）
+2. 主进程 delivery 阶段复制到项目资源：
+   `~/Library/Application Support/LibTV Data/cache/LibTVCache/accounts/bfee196bfabb9fdb/projects/22049940/resources/本地 H3 视频.mp4`
+
+### 关键坑：history 产物项的严格键集校验（本轮唯一卡点）
+
+`local-h3-startup-dependencies-*.js` 里 `is(e,t)` 是历史校验器，校验顺序（任一失败即 `be()` →
+抛「H3 生成 Runtime 响应或操作身份无效」→ `h3-observation-failed {failures:N}` 每 ~32s 递增，
+任务永远 running，最终超时/runtime-crashed）：
+
+| 校验 | 要求 |
+| --- | --- |
+| 顶层 | `Object.keys(history)` **恰好** `[promptId]`（空对象＝`{kind:"pending"}`） |
+| status | `status_str==="success" && completed===true`；`error+completed:false` 走 interrupted/failed 分支 |
+| prompt | `prompt[1]===promptId` 且 `Ar(prompt[2])===graphDigest`（`Sr()` 稳定序列化，int/float 不影响） |
+| outputs | 键必须 ⊆ `{"92"}` ∪ {graph 中 `class_type=="LoadVideo"` 的节点}，且必须有 `92` |
+| 产物 | `outputs[92].images.length===1`，且 `Te(item,["filename","subfolder","type"])` **键集完全相等** |
+| 文件名 | `Zo=/^video_[0-9]{5,}_.mp4$/u`；`subfolder===record.outputNamespace`；`type===\"output\"` |
+
+原生 ComfyUI（0.49.3）的产物项多带 `metadata` 与 `id` → 每次轮询 `be()`。
+**修复：shim 在返回 `/history*` 前把产物项裁成恰好三键**（`_normalize_history()`）。
+此前怀疑的 int→float（`denoise:1→1.0`）与 graphDigest 均已被排除。
+
+completion 后主进程用 `Ar([\"h3-authenticated-history-v1\", operationId, outputNamespace,
+runtimeGeneration, promptId, graphDigest, fileName])` 做完成凭证，因此 filename/subfolder 不可改写。
+
+### shim 侧实现要点（本工作区 `shim.py`）
+
+- 回写发生在**响应 /history 之前**（先落盘再让主进程读 completed），临时文件建在 `outputs` 之外
+  （`local-h3/`）再 `os.replace` 进命名空间目录，避免 readdir 看到多于 1 个文件
+- `BACKFILLED` 去重；已存在同名本地文件直接跳过（幂等）
+- 上游实例不能靠环境变量（spawn 会清洗环境）→ sidecar `local-h3/shim-upstream.json`
+- 取证：`/tmp/h3_probe/{prompt,history}.json`（`H3_DEBUG_DIR`，注意 history 会被每次轮询覆盖）、日志 `/tmp/h3_shim.log`
+
+### 部署 / 复现步骤
+
+```
+# 1) 部署 shim（python.exe 是脚本 + shebang，非真二进制）
+{ printf '#!/usr/bin/python3\n'; cat runtime/shim.py; } \
+  > "$HOME/Library/Application Support/LibTV/local-h3/runtime/h3-managed-v1-20260928/python_embeded/python.exe"
+# 2) 让 LibTV 重新 spawn（generation++）；不要在任务 running 时 kill，否则 H3_INTERRUPTED / h3-task-runtime-crashed
+pkill -f "python_embeded/python.exe"
+```
+
+运行副本必须是 `/private/tmp/LibTV-P.app`（`./patch/build.sh --deploy` 装产物、`--seed-bundle` 重建副本）：
+macOS「App 管理」TCC 会让工作区内的 `.app` 里 `cp`/`touch` 一律 `Operation not permitted`（沙箱开关无关），
+所以仓库里不放 bundle——原先的 `LibTV-patched/`（1.0 GB 残破副本）已删除，补丁产物只有 `build/app.asar.patched`。
+另：启动务必用 `/tmp` 副本，别被原版（`/Applications/LibTV.app`，逐锚点 `PATCHABLE`）接管。
+
+### ✅ 图生视频链路验证（2026-12-28，i2v / r2v 两轮全绿）
+
+`/upload/image` 是长连接隧道里**唯一**可带 body 的写接口（`nf()` 白名单只放
+`GET /prompt|/history|/view|/object_info|/system_stats` + `POST /upload/image`），
+主进程对它的响应做严格键集校验（`es()`/`Qt()` 系）：
+
+| 校验 | 要求 |
+| --- | --- |
+| 文件名 | 本地按 `h3-<uuidv4>.<ext>` 生成，`/^h3-[0-9a-f-]{36}\.(png\|jpg\|jpeg\|webp\|mp4\|mov\|webm\|m4a\|mp3\|wav)$/iu` |
+| body | `content-type` 必须匹配 `tf` 的 multipart 正则；multipart 原样转发即可（请求体没有 64 KiB 限制，见下方「r2v 混合参考契约」的更正） |
+| 顶层键 | **恰好** `name` / `subfolder` / `type`（可选再带 `asset`） |
+| 值 | `name===我们发过去的文件名`、`subfolder===""`、`type==="input"` |
+| asset 键集 | **恰好** `id` / `name` / `asset_hash` / `size` / `mime_type` / `tags`（缺/多任一 → 校验失败） |
+
+坑（第二个，已修）：原生 ComfyUI 0.49 的 `asset` 多返回 `preview_url` → 提交即失败。
+**修复：shim `_normalize_upload()`** 裁顶层键并把残缺 `asset` 整个丢弃（`asset` 是可选字段，宁缺毋滥）。
+取证对比可见效果：`/tmp/h3_probe/upload_raw.json`（上游原始，含 `preview_url`）
+vs `/tmp/h3_probe/upload.json`（归一化后，6 键 asset）。
+
+两条 capability 的实际图差异（`/tmp/h3_probe/prompt.json` 实测）：
+
+| | i2v（generation 6） | r2v（generation 7） |
+| --- | --- | --- |
+| 主节点 | `MiniMaxH3ImageToVideo` | `MiniMaxH3ReferenceToVideo` |
+| 输入接法 | 同一模板节点，只填 `first_frame=["114",0]`（未填的 `last_frame` 被 host 丢弃） | `ref_images.ref_image_0/1` → `LoadImage` 137 / 139（模板槽 `Ia.r2v.images=["137","139"]`，超出则新建 `libtv-ref-image-N`） |
+| UNET | `minimax_h3_fl2va_pruned_int8_convrot.safetensors`（**lite 版 t2v/i2v/flf2v 共用同一个 frame 权重**，不存在 t2v 专用 unet） | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` |
+| turbo LoRA | `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`（t2v/i2v/flf2v 共用） | `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` |
+| 共用 | `qwen3vl_32b_minimax_h3_nvfp4_awq` clip + `minimax_h3_video_vae_fp16` / `minimax_h3_audio_vae_fp32` | 同 |
+
+权重清单在 `model-license-consent-store-*.js` 里是硬编码 artifact 组：
+`h3-lite-frame-model`（fl2va int8_convrot，20,970,379,616 B）/ `h3-lite-reference-model`（ref2va int8_convrot）/
+`h3-lite-text-encoder`（nvfp4_awq）/ `h3-common-vaes`；turbo 组 `t2v=i2v=flf2v=fl2v_turbo_8step`、`r2v=ref2v_turbo_4step`。
+远端 `10.203.3.52:8000/object_info` 已确认这 4 个文件全部实装（UNETLoader 14 项、LoraLoaderModelOnly 11 项可见）。
+
+数量约束（`model-license-consent-store-*.js`）：`r2v → images>=1`；其余
+`videos+audios===0 && images===(t2v?0 : i2v?1 : 2)`（flf2v=2）。
+**capability 由画布 Agent 自行判定，1 张图必然被路由到 i2v**；要跑 r2v 必须在指令里
+显式写「模式=参考生视频 / capability 传 r2v」并给 ≥2 张参考图，否则不会触发。
+
+实测结果（本机 shim + 局域网 4090，零积分）：
+
+```
+i2v: 1 upload → prompt 200 → outputs/13994541-…/video_00001_.mp4 2,754,888 B
+     → resources/视频.mp4   sha256 a0647561…fa461（736x1312 / 24fps / 5.17s）
+r2v: 2 upload → MiniMaxH3ReferenceToVideo → outputs/f95fa555-…/video_00001_.mp4 3,575,590 B
+     → resources/视频_1.mp4 sha256 74e2729f…f66ee（736x1312 / 24fps / 124 帧 / 5.167s）
+     终态 h3-runtime-memory-released {generation:7, phase:"succeeded"}
+     background-task-changed status:"succeeded" phase:"delivered"，observation-failed 0
+```
+
+`SaveVideo` 的 `filename_prefix` 即 `<outputNamespace>/video`，落盘名 `video_00001_.mp4`，
+两级落盘 sha256 逐字节一致；delivery 到项目资源后的文件名跟随节点标题（非固定）。
+
+### ✅ flf2v（首尾帧）验证（2026-12-28，generation 8，全绿）
+
+**flf2v 不是独立节点类**：`local-h3-startup-dependencies-*.js` 里只有
+`MiniMaxH3ImageToVideo` 与 `MiniMaxH3ReferenceToVideo` 两个类，flf2v 复用
+`MiniMaxH3ImageToVideo`，靠模板槽位区分（`Ia.i2v.images=["114"]` vs
+`Ia.flf2v.images=["114","127"]`），提交后实测接线是：
+
+```
+105:104 MiniMaxH3ImageToVideo  first_frame=["114",0]  last_frame=["127",0]
+        width/height/length = 736 / 1312 / 124      unet = minimax_h3_fl2va_pruned_int8_convrot
+        clip=["105:13"]  vae=["105:11"]             lora = minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16
+114 LoadImage  h3-c21d32fe-….png   ← 第一帧（2720x1536）
+127 LoadImage  h3-d4e5d0ab-….png   ← 尾帧（1376x768）
+92  SaveVideo  filename_prefix "a2ab4516-…/video"
+```
+
+要点：**flf2v/i2v/t2v 模板的节点 id 带 `105:` / `140:` 前缀**（模板限定名），只有
+`LoadImage`(114/127)、`SaveVideo`(92)、VAE(119/120) 是扁平 id；`outputs` 仍必须挂在键 `92` 下，
+`is()` 的校验因此不受影响。
+
+顺带挖到帧数公式（节点 `105:107` = `ComfyMathExpression`）：
+`max(5, round(a*24)) + (5 - (max(5, round(a*24)) % 17)) % 17`，`a` 为秒数（`105:111` PrimitiveFloat）
+→ 5 秒 ⇒ 120 → **124 帧**（规则是补齐到 `帧数 % 17 == 5`），这解释了实测 `length:124` / 5.167s。
+
+首尾帧语义用 PSNR 定量验证（ffmpeg 中心裁 9:16 → lanczos 到 736x1312 后比对）：
+
+| 比对 | PSNR |
+| --- | --- |
+| 输出首帧 vs 第一帧输入 | **11.90 dB** |
+| 输出末帧 vs 尾帧输入 | **28.73 dB**（几乎逐像素一致） |
+| 对照：输出首帧 vs 尾帧输入 | 8.51 dB |
+| 对照：输出末帧 vs 第一帧输入 | 8.64 dB |
+
+配对方向差 3–20 dB，说明两图确实按 first/last 顺序生效、没有接反。
+不对称（末帧贴得极紧、首帧被重组）是 H3 自身行为：输入是横构图，被重组成 9:16 竖构图时首帧内容会重新取景。
+
+回流与终态：`outputs/a2ab4516-…/video_00001_.mp4` 3,105,565 B
+→ `resources/视频_2.mp4`，sha256 `45cf533f…c2eef0` 逐字节一致；
+`h3-runtime-memory-released {generation:8, phase:"succeeded"}` →
+`background-task-changed status:"succeeded" phase:"delivered"`，`observation-failed` 计数 0。
+上游 `/history` 原始响应里产物项仍带 `metadata` + `id`（见 `/tmp/h3_probe/history.json`），
+`_normalize_history()` 依旧是必需的。
+
+触发 flf2v 的指令要点：画布 Agent 面对 2 张图会在 r2v / flf2v 之间自行选择，必须显式写
+「模式=首尾帧，capability 传 flf2v，第一帧=X、最后一帧=Y（按此顺序）」，否则会被路由成 r2v。
+
+### r2v 混合参考（ref_videos / ref_audios）契约（静态逆向；下列实链结果见后续小节）
+
+更正早前的错误说法：**`/upload/image` 的请求体没有 64 KiB 限制**。两个常量各是各的：
+
+| 常量 | 位置 | 含义 |
+| --- | --- | --- |
+| `Br = 64*1024` | `model-license-consent-store-*.js` | `LOCAL_H3_PROMPT_OPTIMIZE_BODY_MAX_BYTES`，**prompt 优化请求**（JSON）的 body 上限 |
+| `Yt = 64*1024` | `local-h3-startup-dependencies-*.js` | `es(nt(X, Yt), z)` —— 上传**响应**的读取上限（JSON 很小），不是请求上限 |
+
+真正的素材上限是 `LOCAL_H3_INPUT_LIMITS`（`rt`）：
+
+```
+image  maxCount 9,  maxBytes 16 MiB     image content-types: png / jpeg / webp
+video  maxCount 3,  maxBytes 50 MiB     video:  video/mp4 / quicktime / webm
+audio  maxCount 3,  maxBytes 15 MiB     audio:  mpeg / wav / mp4 / aac / flac
+maxTotalCount 12 · minClipSec 2 · maxClipSec 15 · maxTotalSecPerKind 15
+```
+
+`Kt = {images:9, videos:3, audios:3}` 是构图时的槽位上限（与上面一致）。
+上传走同一个 `/upload/image` 端点：`h3-<uuid>.<ext>`，扩展名由 content-type 反推
+（`Jo` 正则里带 mp4/mov/webm/m4a/mp3/wav 正是因为如此）；视频先 `Buffer.from(bytes)` 全量读进内存，
+并带 `hasAudio` 标记。
+
+r2v 专属的图构建规则（`hn()`）：先把模板里所有 `ref_(images|videos|video_audios|audios).*` 槽删干净再按实际输入重建：
+
+```js
+// 图：模板槽 Ia.r2v.images = ["137","139"]；超出槽位则新建 LoadImage
+for (i of images) { const u = slots[i] ?? `libtv-ref-image-${i}`;
+    i < slots.length ? setExisting(u,"LoadImage","image",name) : addNode(u,{class_type:"LoadImage",inputs:{image:name}});
+    gen[`ref_images.ref_image_${i}`] = [u,0]; }
+for (const id of slots.slice(images.length)) delete graph[id];      // 没用到的模板节点会被删除
+// 视频：每个两级节点
+for (i of videos) { u=`libtv-ref-video-${i}`; d=`libtv-ref-video-components-${i}`;
+    addNode(u,{class_type:"LoadVideo",inputs:{file:name}});
+    addNode(d,{class_type:"GetVideoComponents",inputs:{video:[u,0]}});
+    gen[`ref_videos.ref_video_${i}`] = [d,0];
+    if (hasAudio) gen[`ref_video_audios.ref_video_audio_${i}`] = [d,1]; }   // 视频自带音轨才接
+// 音频
+for (i of audios) { u=`libtv-ref-audio-${i}`;
+    addNode(u,{class_type:"LoadAudio",inputs:{audio:name}});
+    gen[`ref_audios.ref_audio_${i}`] = [u,0]; }
+```
+
+这解释了 `is()` 里那句奇怪的产物校验 `ns()`：**outputs 的键必须 ⊆ `{"92"}` ∪ 「class_type 为
+LoadVideo 的节点」** —— 因为 `LoadVideo`/`GetVideoComponents` 会在 history 里产生额外输出项。
+远端 `10.203.3.52:8000` 三个节点都在：`LoadVideo(file)` / `LoadAudio(audio)` / `GetVideoComponents(video)`；
+LibTV 自己出的 mp4 带 AAC 音轨（5.167s，落在 2–15s 片段窗口内），可直接当视频参考喂进去。
+
+### ✅ r2v 混合参考（图片 + 视频）实链（2026-12-28，两轮全绿）
+
+两轮提交的实际图（`/tmp/h3_probe/prompt.json`），`MiniMaxH3ReferenceToVideo`(136)：
+
+```
+ref_images.ref_image_0            → 137 LoadImage  h3-….png
+ref_images.ref_image_1            → 139 LoadImage  h3-….png
+ref_videos.ref_video_0            → libtv-ref-video-components-0 [0]
+ref_video_audios.ref_video_audio_0→ libtv-ref-video-components-0 [1]     ← 视频带 AAC 音轨才接这一路
+libtv-ref-video-0 LoadVideo {file:"h3-….mp4"} → GetVideoComponents {video:[libtv-ref-video-0,0]}
+```
+
+远端 `/history` 直接印证了产物键校验的设计：该 prompt 的 `outputs` 键是
+`["libtv-ref-video-0", "92"]` —— 正是 `ns()` 允许 「`{"92"}` ∪ LoadVideo 节点」的原因。
+上传的参考视频 3,999,432 B / 5.17s（`maxBytes 50 MiB`、`2–15 s` 窗口内），走的还是同一个
+`/upload/image`，扩展名 `.mp4`（`Jo` 正则放行）。
+
+两轮结果（`attempt a4331f30` / `9ee35191`）：
+
+```
+1) outputs/fd382182-…/video_00001_.mp4 3,501,070 B → resources/视频_3.mp4  sha256 9f215983…3103f
+2) outputs/a981e137-…/video_00001_.mp4 3,520,991 B → resources/视频_4.mp4  sha256 23b5497b…ca4c5c
+   均为 736x1312 / 124 帧 / 5.167s，双流 h264 + aac；status succeeded / phase delivered，observation-failed 0
+```
+
+host 还会把参考素材写成带标签的提示词片段喂给模型（`LOCAL_H3_PROMPT_REFERENCE`），实测 prompt 里出现
+`<Picture 1> 是橘猫望窗图… <Video 1> 是最新那段本地生成的橘猫视频，取其运动节奏…`。
+
+### ✅ r2v 溢出参考图（`libtv-ref-image-N`）实链（2026-12-28）
+
+3 张参考图 > 模板槽位 2，host 按 `hn()` 的溢出分支新建 `LoadImage` 节点（不是复用模板槽位）：
+
+```
+ref_images.ref_image_0 → 137                LoadImage h3-7ed58668-….png     (模板槽位)
+ref_images.ref_image_1 → 139                LoadImage h3-e40e7eae-….png     (模板槽位)
+ref_images.ref_image_2 → libtv-ref-image-2  LoadImage h3-f83ecccc-….png     (溢出新建)
+```
+
+远端 `/history`：prompt `2fce7dc8` status success，`outputs` 键只有 `["92"]` —— 溢出节点不带产物项，
+`ns()` 依旧通过；图节点总数 22→23。本轮 3 次 `/upload/image`（无视频），
+产物 `outputs/136ce9bc-…/video_00001_.mp4` 3,557,851 B → `resources/视频_5.mp4`，
+sha256 `00bed974…65ee6b` 两端一致，736x1312 / 124 帧。
+
+> 附带结论：之前「Agent 只肯接 2 张图」不是工具上限，而是画布上确实没有第三张要求的素材；
+> 明确要求「用画布现有素材里再挑一张」后一次就溢出成功。手工连线 UI 不必再走。
+
+### ✅ r2v 独立音频参考（`ref_audios` / `LoadAudio`）实链（2026-12-28）
+
+素材：`ffmpeg -i 视频_5.mp4 -vn -c:a copy` 抽出的 AAC 轨，5.167s / 84,545 B / 32 kHz，
+容器 `.m4a`（在 `audio 3×15 MiB`、`2–15s` 窗口内）。通过 Agent 输入框「添加附件 → 本地上传」导入，
+附件 chip 随消息一起提交；不要用 `cmd+a` + `Delete` 清 composer（画布聚焦时可能误删节点）。
+
+实际图（`prompt_id 28a51150`，远端 `/history` status success，`outputs=["92"]`）：
+
+```
+ref_images.ref_image_0 → 137                LoadImage h3-73f9117b-….png
+ref_audios.ref_audio_0 → libtv-ref-audio-0  LoadAudio {audio:"h3-9e74eb53-….m4a"}
+```
+
+与静态逆向一致：音频不复用模板槽位，固定新建 `libtv-ref-audio-${i}`；本轮 2 次 `/upload/image`
+（1 图 + 1 m4a），prompt 中以 `<Audio 1>` 引用。产物
+`outputs/b3e87593-…/video_00001_.mp4` 3,324,928 B → `resources/视频_6.mp4`，
+sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-failed` 0。
+
+至此 r2v 的三类参考（`ref_images` 含溢出、`ref_videos`/`ref_video_audios`、`ref_audios`）均已实链覆盖。
+
+### 失败码观测表（便于后续回归定位）
+
+| 现象 | 根因 |
+| --- | --- |
+| `h3-observation-failed {failures:N}` 递增 | history 产物项键集不合法（metadata/id） |
+| `h3-task-runtime-crashed reason:"runtime-crashed"` | 任务中被 pkill（部署时机错） |
+| `H3_INTERRUPTED` | 上游/本机被打断 |
+| `H3_TARGET_NOT_LOCAL_NODE` | 重试指向了非本地 H3 节点 |
+| 上传后提交即失败（无 running 任务） | `/upload/image` 响应顶层键或 `asset` 键集不合法（原生多带 `asset.preview_url`） |
+
+## 5. 下一步可做的验证实验
+
+- 让 shim 支持**并行多 attempt**（多命名空间同时回写）与队列选路（8000/8001/8002 按 `vram_free`）
+- 伪造 `state/runtime.json`（§4.6 末段 schema），看能否把模型管理页从「补丁恒 ready」升级为自洽状态
+- ~~图生视频链路（`MiniMaxH3ReferenceToVideo` + `/upload/image`）跑通与否尚未验证~~
+  → **已验证，i2v / r2v 双轮全绿**，见 §4.7「图生视频链路验证」
+- ~~补齐 `flf2v`（首尾帧，2 张输入图）~~ → **已验证全绿**，见 §4.7「flf2v（首尾帧）验证」
+- ~~带 `ref_videos` / `ref_audios` 的 r2v 混合参考形态~~ → **全部实链验证**：
+  `ref_videos` + 视频自带音轨（`ref_video_audios`）、`libtv-ref-image-N` 溢出（3 图）、
+  独立 `ref_audios`（`LoadAudio`，m4a/AAC）均通过，见 §4.7
+- 把 shim 的产物回写改成流式（大文件时 `/view` 全量 read 会占内存）

@@ -1,0 +1,9 @@
+# 二进制与产物：不进仓库（重建路径见 patch/build.sh）
+vendor/
+build/
+
+# 指向厂商安装的解包符号链接
+reference/app.asar.unpacked.orig
+
+__pycache__/
+*.pyc

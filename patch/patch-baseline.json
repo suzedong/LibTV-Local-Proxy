@@ -1,0 +1,75 @@
+{
+  "app_version": "1.1.21-1300",
+  "targets": {
+    "/tmp/libtv_asar/main": {
+      "sha256": null,
+      "anchors": {
+        "G1 platform gate ea": "PATCHED",
+        "G3 GPU gate li": "PATCHED",
+        "G2 Na platform": "PATCHED",
+        "G2 Hc storage root": "PATCHED",
+        "G4 Fe runtime inspect -> ready": "PATCHED",
+        "G4 Me model inspect -> ready": "PATCHED",
+        "G5 spawn runtime.json + VC-runtime worker checks": "PATCHED",
+        "Guardian hf model_paths_sha256 compare drop": "PATCHED",
+        "preflight disk-space gate": "PATCHED",
+        "G6 Yn verify-installation platform gate": "PATCHED",
+        "G7 verifyAccelerator force true": "PATCHED",
+        "consent chunk 名匹配": "OK",
+        "local-h3 chunk 名匹配": "OK",
+        "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
+      }
+    },
+    "/tmp/LibTV-P.app/Contents/Resources/app.asar": {
+      "sha256": "6c3182ae6f81285b296e9eeb6c225472e9d72dcebcf684d20268abcfc4e93d6f",
+      "anchors": {
+        "G1 platform gate ea": "PATCHED",
+        "G3 GPU gate li": "PATCHED",
+        "G2 Na platform": "PATCHED",
+        "G2 Hc storage root": "PATCHED",
+        "G4 Fe runtime inspect -> ready": "PATCHED",
+        "G4 Me model inspect -> ready": "PATCHED",
+        "G5 spawn runtime.json + VC-runtime worker checks": "PATCHED",
+        "Guardian hf model_paths_sha256 compare drop": "PATCHED",
+        "preflight disk-space gate": "PATCHED",
+        "G6 Yn verify-installation platform gate": "PATCHED",
+        "G7 verifyAccelerator force true": "PATCHED",
+        "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
+      }
+    },
+    "/Users/szd/Documents/Code/LibTV-Local-Proxy/build/app.asar.patched": {
+      "sha256": null,
+      "anchors": {
+        "G1 platform gate ea": "PATCHED",
+        "G3 GPU gate li": "PATCHED",
+        "G2 Na platform": "PATCHED",
+        "G2 Hc storage root": "PATCHED",
+        "G4 Fe runtime inspect -> ready": "PATCHED",
+        "G4 Me model inspect -> ready": "PATCHED",
+        "G5 spawn runtime.json + VC-runtime worker checks": "PATCHED",
+        "Guardian hf model_paths_sha256 compare drop": "PATCHED",
+        "preflight disk-space gate": "PATCHED",
+        "G6 Yn verify-installation platform gate": "PATCHED",
+        "G7 verifyAccelerator force true": "PATCHED",
+        "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
+      }
+    },
+    "/Applications/LibTV.app/Contents/Resources/app.asar": {
+      "sha256": "8484bfa56bdb35bf12a065388761e6075b84c7310b2c7647aa43c39223e0849f",
+      "anchors": {
+        "G1 platform gate ea": "PATCHABLE",
+        "G3 GPU gate li": "PATCHABLE",
+        "G2 Na platform": "PATCHABLE",
+        "G2 Hc storage root": "PATCHABLE",
+        "G4 Fe runtime inspect -> ready": "PATCHABLE",
+        "G4 Me model inspect -> ready": "PATCHABLE",
+        "G5 spawn runtime.json + VC-runtime worker checks": "PATCHABLE",
+        "Guardian hf model_paths_sha256 compare drop": "PATCHABLE",
+        "preflight disk-space gate": "PATCHABLE",
+        "G6 Yn verify-installation platform gate": "PATCHABLE",
+        "G7 verifyAccelerator force true": "PATCHABLE",
+        "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
+      }
+    }
+  }
+}

@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""契约回归：产物回写的不变量（DESIGN.md §3.7，§9 缺口 2）。
+
+主进程只认「命名空间目录里恰好 1 个本地普通文件」，并要求 nlink==1、权限收紧。
+回写实现因此必须：临时文件落在 outputs **之外**再 rename 进去、chmod 0600、
+按 (subfolder, filename) 去重、失败不留半成品。这里逐条钉住。
+
+跑法：python3 test_backfill_invariants.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime"))
+import shim
+
+BLOB = b"\x00\x00\x00 ftypisom" + b"z" * 4096
+TMP_PREFIX = ".h3-artifact-"
+
+
+def history(subfolder: str, filename: str, completed: bool = True) -> bytes:
+    entry = {"outputs": {"92": {"images": [{"filename": filename,
+                                            "subfolder": subfolder, "type": "output"}]}},
+             "status": {"status_str": "success", "completed": completed}}
+    if not completed:
+        entry["status"]["status_str"] = "error"
+    return json.dumps({"pid-1": entry}).encode()
+
+
+class _Server:
+    """假上游：按 /view 查询串决定返回内容，并统计被请求次数。"""
+
+    def __init__(self, status: int = 200, blob: bytes = BLOB):
+        self.hits, self.queries, self.status, self.blob = 0, [], status, blob
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.hits += 1
+                outer.queries.append(self.path)
+                if outer.status != 200:
+                    self.send_response(outer.status)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(outer.blob)))
+                self.end_headers()
+                self.wfile.write(outer.blob)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class _Case:
+    """临时受管目录 + 打补丁的 shim 全局，退出即还原。"""
+
+    def __init__(self, server: _Server):
+        self.server = server
+        self.root = tempfile.mkdtemp(prefix="h3-backfill-")
+        self.outputs = os.path.join(self.root, "outputs")
+        os.makedirs(self.outputs, mode=0o700)
+        self.saved = (shim.OUTPUTS_DIR, shim.BACKFILLED, shim.UPSTREAM_HOST,
+                      shim.UPSTREAM_PORT, shim.tempfile.mkstemp)
+        shim.OUTPUTS_DIR = self.outputs
+        shim.BACKFILLED = set()
+        shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = "127.0.0.1", server.port
+        self.mkstemp_dirs = []
+        real = tempfile.mkstemp
+
+        def spy(*a, **k):
+            self.mkstemp_dirs.append(k.get("dir") or (a[2] if len(a) > 2 else None))
+            return real(*a, **k)
+
+        class _TF:
+            mkstemp = staticmethod(spy)
+        shim.tempfile = _TF()
+        self._real_tempfile = tempfile
+
+    def run(self, data: bytes):
+        shim._backfill_outputs(data)
+
+    def close(self):
+        shim.tempfile = self._real_tempfile
+        shim.OUTPUTS_DIR, shim.BACKFILLED, shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = self.saved[:4]
+        for dirpath, _dirs, files in os.walk(self.root):
+            for f in files:
+                os.unlink(os.path.join(dirpath, f))
+        os.rmdir(self.outputs) if not os.listdir(self.outputs) else None
+
+
+def _files_under(d: str):
+    out = []
+    for dirpath, _dirs, files in os.walk(d):
+        for f in files:
+            out.append(os.path.join(dirpath, f))
+    return out
+
+
+def with_case(fn, status: int = 200, blob: bytes = BLOB):
+    srv = _Server(status, blob)
+    case = _Case(srv)
+    try:
+        fn(case)
+    finally:
+        case.close()
+        srv.close()
+    return case
+
+
+def test_written_file_is_private_regular_single_link():
+    def check(c: _Case):
+        c.run(history("ns-9", "h3_v.mp4"))
+        t = os.path.join(c.outputs, "ns-9", "h3_v.mp4")
+        assert os.path.isfile(t)
+        st = os.stat(t)
+        assert stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o600, oct(stat.S_IMODE(st.st_mode))
+        assert st.st_nlink == 1, "硬链接会被主进程判为不可信产物"
+        assert open(t, "rb").read() == BLOB
+    with_case(check)
+
+
+def test_namespace_dir_holds_exactly_one_file():
+    def check(c: _Case):
+        c.run(history("ns-9", "h3_v.mp4"))
+        c.run(history("ns-7", "h3_v2.mp4"))
+        assert sorted(os.listdir(c.outputs)) == ["ns-7", "ns-9"]
+        for d in ("ns-7", "ns-9"):
+            assert len(os.listdir(os.path.join(c.outputs, d))) == 1, os.listdir(os.path.join(c.outputs, d))
+    with_case(check)
+
+
+def test_temp_file_never_lands_inside_outputs():
+    def check(c: _Case):
+        c.run(history("ns-9", "h3_v.mp4"))
+        assert c.mkstemp_dirs and all(d == c.root for d in c.mkstemp_dirs), c.mkstemp_dirs
+        assert not [p for p in _files_under(c.outputs) if os.path.basename(p).startswith(TMP_PREFIX)]
+        assert not [p for p in _files_under(c.root) if os.path.basename(p).startswith(TMP_PREFIX)]
+    with_case(check)
+
+
+def test_idempotent_no_refetch_no_dup():
+    def check(c: _Case):
+        data = history("ns-9", "h3_v.mp4")
+        c.run(data)
+        hits_after_first, files_after_first = c.server.hits, len(_files_under(c.outputs))
+        c.run(data)
+        assert files_after_first == 1
+        assert len(_files_under(c.outputs)) == 1, "重复落盘/多出一份产物"
+        assert c.server.hits == hits_after_first, "已回写还重复拉流"
+    with_case(check)
+
+
+def test_existing_local_file_is_not_refetched():
+    def check(c: _Case):
+        d = os.path.join(c.outputs, "ns-9")
+        os.makedirs(d, mode=0o700)
+        with open(os.path.join(d, "h3_v.mp4"), "wb") as fh:
+            fh.write(b"local")
+        before = c.server.hits
+        c.run(history("ns-9", "h3_v.mp4"))
+        assert c.server.hits == before, "本地已有还去上游拉"
+        assert open(os.path.join(d, "h3_v.mp4"), "rb").read() == b"local", "不得覆盖既有产物"
+    with_case(check)
+
+
+def test_failed_fetch_leaves_no_partial_file():
+    def check(c: _Case):
+        c.run(history("ns-9", "h3_v.mp4"))
+        assert not os.path.exists(os.path.join(c.outputs, "ns-9", "h3_v.mp4"))
+        assert _files_under(c.root) == [], _files_under(c.root)
+    srv = _Server(status=404)
+    c = _Case(srv)
+    try:
+        check(c)
+    finally:
+        c.close()
+        srv.close()
+
+
+def test_incomplete_status_is_not_backfilled():
+    def check(c: _Case):
+        c.run(history("ns-9", "h3_v.mp4", completed=False))
+        assert _files_under(c.outputs) == []
+    with_case(check)
+
+
+def test_empty_subfolder_writes_at_outputs_root():
+    def check(c: _Case):
+        c.run(history("", "h3_v.mp4"))
+        assert os.path.isfile(os.path.join(c.outputs, "h3_v.mp4"))
+        assert os.listdir(c.outputs) == ["h3_v.mp4"]
+    with_case(check)
+
+
+def test_dedup_key_includes_subfolder():
+    def check(c: _Case):
+        c.run(history("ns-a", "same.mp4"))
+        c.run(history("ns-b", "same.mp4"))
+        assert os.path.isfile(os.path.join(c.outputs, "ns-a", "same.mp4"))
+        assert os.path.isfile(os.path.join(c.outputs, "ns-b", "same.mp4"))
+    with_case(check)
+
+
+if __name__ == "__main__":
+    fns = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for name, fn in fns:
+        fn()
+        print(f"✅ {name}")
+    print(f"\n{len(fns)} 项通过（产物回写不变量）")
