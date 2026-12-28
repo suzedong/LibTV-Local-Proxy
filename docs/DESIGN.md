@@ -441,6 +441,7 @@ sha256 是否等于工作区 `shim.py`。`--record` 写 `patch-baseline.json`（
 | 现象（日志/状态） | 根因 | 第一手证据 |
 | --- | --- | --- |
 | `h3-observation-failed {failures:N}` 每 ~32 s 递增，任务永 running | history 产物项键集不合法（`id`/`metadata`） | `/tmp/h3_probe/history.json` |
+| `h3-observation-failed {failures:1}` **只在收尾时一条**，几秒后 attempt 仍 `succeeded` | **不是契约违规**：观测 = `GET /history/<promptId>`（asar offset 14772420：`withGenerationClient(... request("GET", "/history/"+promptId))` → `is(nt(d,xs), c)`），而「完成的那次轮询」要在响应前把产物从远端拉回落盘（§3.7 / D9）——4 MB 局域网传输超过了主进程给单次观测的超时。主进程按 `failures` 计数、下次成功即归零，只有连续到阈值才 `h3-observation-abandoned` → `generation-failed`。`ctl smoke` 把它算进「主进程侧失败码」→ 判 ❌，**判定要看 `failures` 是否为 1 且无 `h3-observation-abandoned`** | attempt #22：观测超时 11:57:13.809Z → shim `output.backfilled` 4,400,855 B + `/history` 200 在 11:57:15.002Z（+1.19 s）；#23：12:14:34.746Z → 12:14:35.370Z（+0.62 s）；异常 `LocalH3RuntimeUnavailableError: H3 受管 Runtime 暂时没有响应`，栈顶在 Timeout 回调 |
 | `h3-task-runtime-crashed reason:"runtime-crashed"` | 任务 running 时 `pkill` 掉 shim（部署时机错） | `main.log` |
 | `H3_INTERRUPTED` | 上游或本机被打断 | 同上 |
 | `H3_TARGET_NOT_LOCAL_NODE` | 重试指向了非本地 H3 节点（agent 选错节点） | 同上 |
@@ -818,7 +819,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 / `test_multi_upstream_routing.py` ✅ 18 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品；§11.1 亲和（prompt/client/artifact/assets 四张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品 | **2026-12-28 实测的契约缺口**：远端 0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（#19 10:24:09Z、#20 10:36:00Z 各一次 `history.normalized{dropped_keys:[id,metadata], bytes:171}`），正是主进程 `is()` 会拒的形态，归一化必须一直在路上；真 fixture 只有 #3 一次快照，别拿它当「远端不会变」的证据。无跨进程 e2e（用假上游 `ThreadingHTTPServer`，真远端升级只能靠 fixture 复检） |
+| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 / `test_multi_upstream_routing.py` ✅ 21 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **2026-12-28 实测的契约缺口**：远端 0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（#19 10:24:09Z、#20 10:36:00Z 各一次 `history.normalized{dropped_keys:[id,metadata], bytes:171}`），正是主进程 `is()` 会拒的形态，归一化必须一直在路上；真 fixture 只有 #3 一次快照，别拿它当「远端不会变」的证据。无跨进程 e2e（用假上游 `ThreadingHTTPServer`，真远端升级只能靠 fixture 复检） |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 4）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 2026-12-28 起经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的**新部署体冒烟** ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4）；新 shim（sha 与工作区一致）下 attempt **#16** `succeeded`/`published`/`deliveredAtMs` 非空，事件链 `start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized(dropped [id,metadata])→output.backfilled→heartbeat(backfilled:1)`，产物 0600 / `nlink==1` / 命名空间目录内唯一 / 文件名 `video_00001_.mp4` 合规，同字节成片回流到项目 `resources/视频_7.mp4`；`explain` 无 ERR（exit 0）、`doctor` 无 ERR（exit 0）、无 `h3-observation-failed`；**N1 后首跑 attempt #19**（内置三实例 + `policy=vram_free`，不再固定 `:8000`）：`route.selected{reason:"ws"}` 按 `[空闲, 显存]` 选 `:8000`（22847 MiB vs 1088/1252），`ws.routed → prompt.submitted → 每次 /history 轮询` 全程同实例，smoke 0 提醒；**attempt #20 实测**：`ctl generate` 提交 18:32:17 → `route.selected{reason:"ws"}` → `:8000`，终态 `succeeded/published/delivered=True`，产物 `4c49102f-…/video_00001_.mp4` 8,487,929 B（`0600`/nlink=1/目录内唯一/sha `50c5877a` == 事件），成片回流 `视频_11.mp4`；同一 shim 进程连做两次（#19/#20），心跳 `backfilled` 峰值升到 2；**#21 = sidecar 钉死 `:8001` + `policy=fixed`**（不探测）在只剩 1.06 GB free 的卡上真跑：`generation=3`、产物 4,011,519 B / sha `ec2db13f`、回流 `视频_12.mp4`、smoke 0 提醒 → 钉死一台这条配置路径与「显存吃紧」都不是阻断项（§11.2） | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（attempt 在飞时「发送」变「处理中」，见 §11.2） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
@@ -826,7 +827,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 | Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；28 个模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，桌面依赖缺失为空 | 26 个依赖的本地 marker 只用于桌面预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证；新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样，且 6 个 BF16 变体仍缺远端权重 |
 
 **仍要补的测试**：
-1. ~~`test_multi_upstream_routing.py`~~ ✅ 18 项（2026-12-28，随 §11.1 落地；后两项属 §11.2）：三个假上游
+1. ~~`test_multi_upstream_routing.py`~~ ✅ 21 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8）：三个假上游
    （`/queue`、`/system_stats.devices[0].vram_free`、各自独立的 `history`/`view`/`uploads` 集合），
    在进程内起真 `shim.Handler`。断言：集群形态不把主选挪位；`/prompt` 先比空闲再比显存
    （最松但正在排队的 A 必输）；`client_id` 绑定赢过策略（显存变了也不换实例）；`/ws?clientId=` 绑实例后
@@ -839,6 +840,9 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
    §11.2 的两条：两个 attempt 同时在飞（各自 `prompt_id`/亲和/命名空间互不串，产物字节各归各卡）；
    同一 attempt 八个 handler 并发轮询 `/history`（命名空间里只有 1 份成品、`/view` 取件 ≤2、
    没有 `.h3-artifact-*` 残留）。
+   §11.1.8 的三条：同签名换 attempt / 换命名空间 / 换提示词仍回热卡（另一台显存更多也不换），且 `/ws`（先于 `/prompt`）
+   也按 `last_sig` 认签名；热卡 `pending=5` 时逃生阀生效、让位给空闲卡；`workflow_signature` 忽略文本/seed/命名空间
+   但**认节点类型与模型名**（`unet_name` 一变就是另一批权重 → 签名必须变）。
    假上游**故意**在 history 里多塞 `id`/`metadata` —— 路由与 §3.6 归一化必须共存。
    隔离要点：`H3_LOG_DIR`、`H3_ROUTE_FILE`（亲和表绝不能写进受管 `local-h3/`）、`OUTPUTS_DIR`、
    `H3_DEBUG_DIR=None`（契约 fixture `/tmp/h3_probe/` 不可被测试覆盖）。
@@ -922,8 +926,9 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
    所以旧 sidecar、旧测试（直接改这两个全局量）与 `policy=fixed` 的老行为一字不变。
 2. **亲和表** `local-h3/shim-routes.json`（0600，`mkstemp` + `os.replace` 原子写）：
    `prompts`(prompt_id→实例) / `clients`(client_id→实例) / `artifacts`(产物坐标→实例) /
-   `assets`(素材文件名→**确实持有该名字**的实例集合) / `backfilled`(已回写命名空间，跨进程，见 §11.2)。
-   每表按插入序剪枝（prompts/artifacts 500、clients 64、assets 200）；绑定即落盘，
+   `assets`(素材文件名→**确实持有该名字**的实例集合) / `graphs`(工作流签名→实例，见 8) /
+   `backfilled`(已回写命名空间，跨进程，见 §11.2)。
+   每表按插入序剪枝（prompts/artifacts 500、clients 64、assets 200、graphs 128）；绑定即落盘，
    启动时 `_load_state()` 回读并丢弃已不在集群里的绑定（表被剪/实例下线都不会指向空处）。
 3. **选路时机**：`POST /prompt` 前只读探各实例 `/queue`（`queue_pending+queue_running` 为空 = 空闲）与
    `/system_stats.devices[0].vram_free`，**空闲优先，再比显存**；探测结果缓存 2 s（`PROBE_TTL`），
@@ -942,8 +947,21 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 7. **`/system_stats`**：只改写 §3.5 那 4 个字段不变；`devices` 取**当前选路最优**那台的真实数字
    （按 `vram_free` 排序试，第一台不可达才回落），`qu()` 的四闸仍全过。
    `/queue` 聚合仍不做（主进程不读，优先级低）。
+8. **同流同卡（sticky）**：`vram_free` 排序回答的是「此刻谁闲」，但**同一个工作流回到跑过它的那台才快** ——
+   换卡 = 那批权重重新加载（§11.2 里 `vram_free` 低只是权重驻留，这里它反过来变成**反向**信号：热卡显存必然更紧）。
+   `workflow_signature(graph)` = `sha256(sorted(class_type) ++ sorted("k=v" 模型名输入))[:16]`，模型名输入取
+   `ckpt_name / unet_name / vae_name / clip_name / lora_name / control_net_name / model_name / style_name / embed_name`。
+   **故意不含**节点 id、连线、提示词文本、`seed`、`filename_prefix`：画布每次提示词都不同，拿全 graph 哈希就等于
+   sticky 永不命中（先写过这一版，是错的）。签名→实例进亲和表新表 `graphs`（剪枝 128），并记 `last_sig`。
+   `_pick(soft=find_graph(sig))` 只在**那台可达且 `queued <= STICKY_MAX_QUEUE`(=1)** 时才压过显存排序 ——
+   这是逃生阀：权重热只值一次加载，不值一整条队列。探测返回值因此多了 `queued`（`/queue` 的 running+pending），
+   `route.selected` 在 soft 命中时带 `reason:"graph"` + `sig` + `queued`。
+   **`/ws` 必须一起参与**：`/ws?clientId=` 先于 `/prompt` 到达，而 `/prompt` 把 `find_client(cid)` 当**硬** sticky
+   （无条件回那台）—— 若 `/ws` 仍按显存挑，graph sticky 就被吞掉，且进度事件会落到没在跑的那台。所以 `/ws` 用
+   `last_sig`（上次提交的签名）走同一条 soft 逻辑。
 
-新增事件（都带 `upstream`，与 §7.1 的事件流约定同一份）：`route.selected`（reason + 各候选的 `[空闲?, 显存 MiB]`）、
+新增事件（都带 `upstream`，与 §7.1 的事件流约定同一份）：`route.selected`（reason + 各候选的 `[空闲?, 显存 MiB]`；
+soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 `ws.routed`、`history.route_recovered`、`view.route_recovered`、`upload.name_divergence`、
 `upstream.unreachable`（WARN）；`start` 带 `cluster/policy/routes`，`heartbeat` 带 `cluster/policy`，
 `prompt.submitted`/`prompt.rejected`/`http.request`/`output.backfilled` 带 `upstream`。
@@ -958,7 +976,18 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 （`prompt_id=8bfb8ce8…`，`history.normalized` 18:24:09 → `output.backfilled` 18:24:11）、
 两侧失败码缺席、`succeeded/published/delivered=True`、产物 `video_00001_.mp4` 3,517,569 B
 `0600`/nlink=1/目录内唯一/sha `8d8ac81b` == 事件、成片回流 `视频_10.mp4`、心跳 `backfilled` 峰值 1。
-单元侧由 `tests/test_multi_upstream_routing.py` 18 项固化。
+单元侧由 `tests/test_multi_upstream_routing.py` 21 项固化（含 8 的三条：签名忽略文本/seed/命名空间、
+热卡优先、`queued` 超阀让位）。
+
+**同流同卡实测**（#22 / #23，2026-12-28 19:54 / 20:11 经 `ctl generate` 真点画布，同一份默认提示词）：
+#22 `route.selected{reason:"ws", upstream:":8001", candidates:{":8000":[true,22868], ":8001":[true,22921], ":8002":[true,1197]}}`
+→ 按 `[空闲, 显存]` 选到 `:8001`；跑完权重留在 `:8001`（free 从 22.9 GB 掉到 ~1.3 GB，`:8000` 反而 22.3 GB）。
+#23 `route.selected{reason:"graph", upstream:":8001", sig:"62c910c96c591421", queued:0}` ——
+**同一个工作流没被显存排序挪去 `:8000`，留在热卡上**（旧规则这里必然换卡）。两次终态都
+`succeeded/published/delivered=True`：#22 产物 4,400,855 B / sha `dc5b1d10` → `视频_13.mp4`；
+#23 产物 4,168,601 B / sha `d241bede` → `视频_14.mp4`。
+台账跨度 #22 2m55s、#23 2m50s —— **省了多少判不了**（n=2，远端排队与权重换入换出都在动）；
+能判的是「第二次不再需要把权重搬回另一张卡」这个动作确实发生了。
 
 ### 11.2 N2 并行多 attempt 🔶（我方侧已并发安全；并发入口被 LibTV 自己串行化）
 
