@@ -443,7 +443,7 @@ sha256 是否等于工作区 `shim.py`。`--record` 写 `patch-baseline.json`（
 | `h3-task-runtime-crashed reason:"runtime-crashed"` | 任务 running 时 `pkill` 掉 shim（部署时机错） | `main.log` |
 | `H3_INTERRUPTED` | 上游或本机被打断 | 同上 |
 | `H3_TARGET_NOT_LOCAL_NODE` | 重试指向了非本地 H3 节点（agent 选错节点） | 同上 |
-| 卡在 `spawned` 不进 `ready` | attestation framing/键序/nodes 升序不合法；或 `close(3)` 缺失 | shim 日志 `/tmp/h3_shim.log` |
+| 卡在 `spawned` 不进 `ready` | attestation framing/键序/nodes 升序不合法；或 `close(3)` 缺失 | 事件流里有 `attestation.built` 却没有 `attestation.sent` → 就是这条；traceback 看 `h3-shim.err.log`（§7.1） |
 | challenge 后立刻断连 | 响应带 body 或凭证放错位置（必须在 header） | `test_guardian.py` 步骤 3 |
 | `generation-failed`（远端） | 远端缺同名权重 / 节点缺失 | `/tmp/h3_probe/prompt.json` 对照远端模型池 |
 | 上传后**提交即失败**、无 running 任务 | `/upload/image` 响应顶层键或 `asset` 键集不合法（原生多带 `asset.preview_url`） | `/tmp/h3_probe/upload_raw.json` vs `upload.json` |
@@ -452,13 +452,74 @@ sha256 是否等于工作区 `shim.py`。`--record` 写 `patch-baseline.json`（
 取证点（当前默认开启，见 §11.8）：
 
 ```
-/tmp/h3_shim.log            # shim stderr（含回写、ws 转发、bootstrap gen）
+~/Library/Application Support/LibTV/logs/h3-shim.log    # shim 事件流（JSONL，schema 同主进程）
+~/Library/Application Support/LibTV/logs/h3-shim.err.log # shim stderr / traceback（此前完全丢失）
+~/Library/Application Support/LibTV/logs/h3-proxy.log    # 通路 2 转发器事件流
 /tmp/h3_probe/prompt.json   # 实际提交的 graph（含模型文件名、filename_prefix、节点 id 前缀 105:/140:）
 /tmp/h3_probe/history.json  # 归一化后的 history（注意每次轮询覆盖）
 /tmp/h3_probe/upload.json   # 归一化后的上传响应；upload_raw.json = 上游原始（对照 asset）
 ~/Library/Application Support/LibTV/logs/main.log   # 结构化事件（seq/scope/data）
 ~/Library/Application Support/LibTV/local-h3/state/tasks/<attemptId>.json
 ```
+
+### 7.1 日志与可观测：一份事件流，TUI 与人/AI 看同一份
+
+关键事实：**主进程日志本来就是 JSONL**，字段是
+`ts / seq / lvl / src / scope / msg / sid / pid / data`，`scope=host.local-h3.*` 的事件里带着
+`claim / generation-progress / tasks`（`operationId`、`attemptId`、`phase`、`reused`、`unusable`、`reason`）。
+所以可观测层的正确做法不是我方再发明一套格式，而是**对齐它**：合流只需要一个解析器。
+
+| 事件流 | 写入者 | 说明 |
+| --- | --- | --- |
+| `…/LibTV/logs/main*.log` | 主进程（只读，不能改） | 5 MB × 轮转；90% 是 `product.business` 网络噪声 → 按 scope/msg 白名单过滤 |
+| `…/LibTV/logs/h3-shim.log` | shim | 结构化事件流；与主进程同目录，一次 tail 就能跨进程看因果 |
+| `…/LibTV/logs/h3-proxy.log` | proxy | 同上（`src=proxy`、`scope=local.h3.proxy`） |
+| `…/LibTV/logs/h3-shim.err.log` | shim | `sys.stderr` 兜底，traceback 落这里。**此前 shim 崩溃是不可见的**：实测 main.log 里 `[shim]` 行 0 命中，spawn 时的 stderr 不被主进程落盘 |
+| `/tmp/h3_probe/*` | shim 调试落盘 | 请求/响应原文（含提示词），只用于取证，见 §11.8 |
+| `local-h3/state/tasks/*.json`、comfy-cli `jobs/*.json` | 主进程 / comfy-cli | 权威快照但无时序，用来交叉验证 |
+
+事件格式定义住在 `runtime/shim.py` 里而不是单独文件 —— 受管 `python.exe` = `shebang + shim.py 全文`，
+**shim 必须是单文件**；`proxy.py` 用 `shim.make_emitter(path, src, scope)` 复用同一份格式，避免两处漂移。
+5 MB 轮转（与主进程同量级）。`H3_LOG_DIR` 可重定向 —— **测试必须重定向**，否则回归事件会混进生产证据；
+`ctl.py` 认同一个开关，因此可以用 fixture 目录直接冒烟 `tail`/`explain`（不必起真 app）。
+
+⚠️ 一个必须记住的细节：两套日志的 `ts` 时区写法不同 —— 主进程写 `…+08:00`，我方写 `…Z`。
+窗口过滤和排序**必须先归一到 epoch**（`ctl._epoch`），按字符串比较会差 8 小时；显示统一用本地钟。
+
+shim 侧事件（`scope=local.h3.shim`）与 §7 失效表的对应关系：
+
+| 事件 | 意义 / 对应 §7 哪一行 |
+| --- | --- |
+| `start` / `bootstrap` / `nodes.fetched` / `attestation.built` / `attestation.sent` / `attestation.fd3_failed` | 运行时活着、认领走哪条通道；缺 `attestation.sent` → 补丁在但认领失败 |
+| `http.request`（`path` 归类，不带原始 query） | 取代 access log；一眼看出是 app 还是 comfy-cli 在打 |
+| `prompt.submitted` / `prompt.rejected` | 提交即失败（契约）→ §7 第 5 行 |
+| `history.normalized`（`dropped_keys`）/ `upload.normalized`（`asset_dropped`） | **补丁在起作用的直接证据**：裁掉 `id`/`metadata`、丢弃不完整 asset → §7 第 1、3 行 |
+| `output.backfilled`（`bytes`、`sha8`）/ `output.fetch_failed` | 产物有没有落到本地 → §7 第 1、4 行 |
+| `upstream.error` | 远端不通 → §7 第 6 行 |
+| `heartbeat`（30 s） | 没有心跳就分不清「空闲」与「死了」；`data` 带累计计数与最近 promptId |
+
+proxy 侧：`start` / `listen` / `connection.closed`（上下行字节 + 秒数）/ `upstream.unreachable` / `heartbeat`（60 s）。
+
+读接口（全部只读）：
+
+```
+python3 ctl.py tail --since 30m --level warn --json     # 合流三个源，main 走白名单；--follow 实时
+python3 ctl.py tail --attempt <attemptId 或 operationId>
+python3 ctl.py explain --since 60m                      # 事件流 × 任务台账 × §7 表 → 根因候选 + 证据
+```
+
+`explain` 首次运行就抓到三类假象：
+
+- `start` 事件带 `host_spawned`（= 有没有拿到 `--output-directory`）。不带 = **不是主进程 spawn 的 shim**
+  （手工或测试起的）→ 它的 400 / 回写事件不能当生产证据；但这本身是危险信号：手工起 shim 会与受管实例抢同一个 `local-h3`。
+- 归属用**全量** `start` 判（shim 可能跑很久，`start` 落在 `--since` 之外），证据仍按窗口取；
+  没有对应 `start` 的 shim 事件（单测在进程内直接调函数留下的）一律剔除 —— 否则 `explain` 会把回归测试
+  报成「✅ 产物回写本地 N 次」这种假证据。剔除条数会作为 INFO 显式说出来，不静默吞掉。
+- 同一 attemptId 上「产物观测失败」与「runtime 崩溃」常同时出现 → 同源，别当两个故障查。
+- 主进程还有 `h3-runtime-vram-headroom-skipped`：显存余量不足时**任务压根没起**，现象上像"卡住"。
+
+⚠️ 改完 `runtime/shim.py` 后受管副本仍是旧的 → `ctl doctor` 报 `受管 shim … DRIFT`；
+新事件流要在受管环境生效必须按 §8.2 重部署 + pkill（只在无 running 任务时做）。
 
 ---
 
@@ -470,6 +531,9 @@ sha256 是否等于工作区 `shim.py`。`--record` 写 `patch-baseline.json`（
 ./patch/build.sh                  # extract → verify → patch → pack → verify → 测试，产物 build/app.asar.patched
 ./patch/build.sh --deploy         # 再把产物装进运行副本 /tmp/LibTV-P.app（重启 app 才生效）
 ./patch/build.sh --seed-bundle    # 运行副本被 /tmp 清理后，从 /Applications/LibTV.app 重新复制一份
+# 推荐入口：python3 ctl.py build [--deploy [--seed]] [--dry-run|--json]
+#   同一条流水线，但跑完强制 verify_patch 复检产物、让 --deploy 的目标与 running 闸对齐，
+#   并顺带部署受管 shim（§8.2）——见 §8.6
 python3 patch/verify_patch.py --record    # 升级后把新版本已知good 状态固化为基线
 ```
 
@@ -516,9 +580,17 @@ python3 patch/verify_patch.py --record    # 升级后把新版本已知good 状�
   > "$HOME/Library/Application Support/LibTV/local-h3/runtime/h3-managed-v1-20260928/python_embeded/python.exe"
 pkill -f "python_embeded/python.exe"     # 触发 generation++ 重新 spawn
 python3 patch/verify_patch.py | grep 受管  # 部署后自检：受管 python.exe == runtime/shim.py
+# 等价入口：python3 ctl.py build —— 备份旧部署体(build/python.exe.prev-HHMMSS) → 写 shebang+全文
+#   → 0 running 才 pkill → verify_patch 复检；只改 shim 不想重打 asar 时别手搓 cp
 ```
 
-⚠️ 严禁在任务 running 时 pkill（→ `H3_INTERRUPTED` / `runtime-crashed`）。
+⚠️ 严禁在任务 running 时 pkill（→ `H3_INTERRUPTED` / `runtime-crashed`）：`ctl build` 与
+`ctl down --shim` 都在 pkill 前调 `assert_no_running()`，有 attempt 未落终态直接 `exit 1`。
+重载开关只有一个——pkill 让主进程 `generation++` 自己重新 spawn；**手工 spawn `python.exe` 会与受管实例抢同一个 `local-h3`**。
+
+改完 `runtime/shim.py` 只要没跑这一段，受管副本就还是旧版：`ctl doctor` 会报
+`受管 shim == runtime/shim.py  部署副本过期 {DRIFT}`，而且 §7.1 的事件流在生产里是空的
+（`ctl tail --src shim` 只能看到测试/手工 spawn 的残留）。`python3 ctl.py doctor` 末尾会直接告诉你能不能安全重部署。
 
 ### 8.3 指定上游实例
 
@@ -535,6 +607,14 @@ cp vendor/app.asar.orig /tmp/LibTV-P.app/Contents/Resources/app.asar
 rm -rf "$HOME/Library/Application Support/LibTV/local-h3"   # 清掉伪造安装树
 ```
 
+入口是 `python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-know-what-im-doing=…]`：
+
+- 回滚前先把副本里的**补丁版** asar 备份到 `build/app.asar.patched.from-<副本名>-HHMMSS`（回滚本身可再撤销）。
+- 目标副本在跑 → 默认拒绝（asar 换了不会重载），`--allow-running` 才放行，且仍要求 0 running。
+- `rm -rf local-h3/` 只在 `--purge` + 非空 `--i-know-what-im-doing` 时登记执行，并要求 0 running、无副本在跑。
+- 回滚后那个副本**不能再开**（原版 = `runtime-start-timeout`）：要么回到 `/Applications` 原版（放弃本机 H3），
+  要么 `python3 ctl.py build --deploy` 重打补丁。
+
 ### 8.5 通路 2（comfy-mcp）
 
 ```
@@ -543,7 +623,9 @@ rm -rf "$HOME/Library/Application Support/LibTV/local-h3"   # 清掉伪造安装
 background = (10.203.3.52, 8000, 1)      # pid=1(launchd) 恒存活 → 键不会被清除
 
 # ② models 族：必须让 8188 有服务
+python3 ctl.py up                            # nohup 常驻 + 按端口确认；等价于下面这行
 python3 runtime/proxy.py --multi           # 8188/8189/8190 → 8000/8001/8002
+python3 ctl.py down                          # 只停 proxy（不碰 shim）
 ```
 
 ⚠️ agent 侧禁用 `launch_comfyui`/`stop_comfyui`（会在 Mac 上试图操作本机 ComfyUI；已实测 `stop` 打到 pid=1 无害）。
@@ -556,12 +638,12 @@ python3 runtime/proxy.py --multi           # 8188/8189/8190 → 8000/8001/8002
 | --- | --- | --- |
 | `patch/patch_asar.py` + `patch/build.sh` | 只在构建期存在，运行时不参与 | 人（或 `ctl build`） |
 | `runtime/shim.py` | 随主程序生灭，端口随机、只在隧道内可达 | **LibTV 主进程**（作为约定的 `python_embeded/python.exe` spawn） |
-| `runtime/proxy.py` | 需要常驻，唯一我方要长期持有的进程 | 人 → 以后 LaunchAgent |
+| `runtime/proxy.py` | 需要常驻，唯一我方要长期持有的进程 | `ctl up`（nohup）→ 以后 `ctl install-service` |
 
 补丁不是「打完就完」：自动更新会覆盖 asar，`/tmp` 里的补丁副本会被清理，所以补丁必须当作**可重放的配方**看待，
 每次使用前用锚点判定 + sha256 校验，而不是假设它还在。
 
-本轮只实现**只读**部分（改东西的子命令下一轮加）：
+已实现的**只读**部分：
 
 ```
 python3 ctl.py doctor [--json]    # 体检，有 ERR 时 exit 1：锚点存活、产物 vs 正在跑的副本、
@@ -569,7 +651,40 @@ python3 ctl.py doctor [--json]    # 体检，有 ERR 时 exit 1：锚点存活�
                                   #   comfy-cli background 键、远端 3 实例健康 + 显存、running 任务计数
 python3 ctl.py status  [--json]   # 现场：/tmp 补丁副本及谁在跑、进程、本机端口、最近 attempt、
                                   #   最近 comfy job、日志体积
+python3 ctl.py tail    [--json]   # 合流事件流（shim / proxy / 主进程白名单），--since/--level/--follow
+python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 → 根因候选 + 证据行（AI 的入口，见 §7.1）
 ```
+
+已实现的**写操作**（每个都吃 `--dry-run`：打印的就是将要执行的同一条命令；`--json` 只输出计划、不执行）：
+
+```
+python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
+                      # = ./patch/build.sh（extract→patch→pack→锚点复检→4 个测试）
+                      #   跑完强制 verify_patch 复检产物；产物 sha ≠ 运行副本 → 只提示，必须显式 --deploy
+                      #   --deploy 会把选定的运行副本经 LIBTV_RUN_BUNDLE 传给 build.sh（闸与覆盖同一个目标）
+                      #   默认顺带部署受管 shim（shebang + runtime/shim.py 全文，先备份旧部署体）
+python3 ctl.py up      [--multi | --no-multi --port P --target H:PORT]
+                      # 起 proxy.py --multi（通路 2 models 族必经件），nohup detached + pid 文件；
+                      # 成败一律按 8188/8189/8190 端口判，pid 文件只用于展示；已全听则 no-op
+python3 ctl.py launch  [--bundle APP] [--force] [--wait SEC]
+                      # 只 open 动态发现的补丁副本；随后按可执行路径确认主进程真的起来了
+python3 ctl.py down    [--shim]       # 只停 proxy；pkill shim 必须显式 --shim
+python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-know-what-im-doing=…]
+                      # 把 vendor/app.asar.orig 拷回副本（先备份补丁版 asar 到 build/）；
+                      # 清受管安装树 local-h3/ 是破坏性操作，必须 --purge + 非空 --i-know-what-im-doing
+```
+
+§8.6 末段那五条规则全部落成代码级断言（不是「靠人记住」），违反即 `exit 1` 并说明原因：
+
+| 规则 | 落点 |
+| --- | --- |
+| 绝不从 `/Applications/LibTV.app` 启动 | `do_launch` 先按 realpath 判 `/Applications/` 前缀 → `Refused`；`--bundle` 也必须能在 `bundles()` 里命中，所以已安装原版永远当不了运行副本 |
+| 只从打过补丁的副本起 | `patched_bundles()`：逐副本跑 `verify_patch --json`，锚点不全者不可启动（vendor 回滚后的副本仍叫 `LibTV-*.app`，光看名字会被骗） |
+| 有 running 任务时拒绝 pkill shim / 拒绝重部署 | `assert_no_running()` ← `running_tasks()`（与 `doctor` 同一个判据）；被 `gate_deploy`、`deploy_shim`、`down --shim`、`rollback --purge` 调用 |
+| 绝不手动 spawn shim | `up`/`launch` 都不碰 `python.exe`；重载只走 `_reload_shim()` 的 `pkill`（主进程 `generation++` 后自己 spawn）；`proxy_pids()` 的正则刻意不匹配 `python_embeded/python.exe` |
+| 产物 sha ≠ 运行副本 → 先提示再 `--deploy` | `build` 末尾打印两侧 sha 差；只有 `--deploy` 才覆盖；`launch` 也会提示「用的是旧补丁」 |
+| 额外：别改正在跑的副本 | `gate_deploy` 第二道闸：目标副本有 pid 在跑 → 拒绝（asar 换了不会重载）；`--all`/`--purge` 同闸 |
+| 绝不碰远端 `launch_comfyui`/`stop_comfyui` | `ctl` 全程不连 MCP/agent 侧；远端只读 `/system_stats`（`system_stats()`） |
 
 首次跑就抓到真问题（说明这层只读体检值得存在）：
 
@@ -581,10 +696,11 @@ python3 ctl.py status  [--json]   # 现场：/tmp 补丁副本及谁在跑、进
 - `proxy.py` 三个端口都没在听 → 通路 2 的 `models` 族此刻必然失败，通路 1 不受影响。
 - 远端 8002 只剩 1.0/24.0 GB 显存 → 两条通路同时提交会在同一张 4090 上排队。
 
-`doctor`/`status` 全部只读：不改文件、不重启进程、不碰远端。写操作的子命令（`build/up/launch/tail/down/rollback`、
-`install-service`、`tui`）实现时必须焊死这几条规则：绝不从 `/Applications/LibTV.app` 启动；有 running 任务时
-拒绝 pkill shim / 拒绝重部署；绝不手动 spawn shim；绝不碰 `launch_comfyui`/`stop_comfyui`；
-产物 sha ≠ 运行副本 → 先提示再 `--deploy`。
+`doctor`/`status`/`tail`/`explain` 全部只读：不改文件、不重启进程、不碰远端。
+写操作的 `build/up/launch/down/rollback` 已按上表把五条规则落成断言（实测：`launch --bundle /Applications/LibTV.app`
+→ `拒绝 launch`；`rollback --purge` 不带确认 → `拒绝 rollback`；`build --dry-run`/`up --dry-run` 只打印命令）。
+还没实现的只有 `ctl install-service`（LaunchAgent 常驻 `proxy.py --multi`）和 `ctl tui`（§11.11）——
+`up` 目前是 nohup 手动常驻，重启机器后仍需人再跑一次。
 
 ---
 
@@ -594,7 +710,7 @@ python3 ctl.py status  [--json]   # 现场：/tmp 补丁副本及谁在跑、进
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
 | 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品 | 无跨进程 e2e（用假上游 `ThreadingHTTPServer`，真远端升级只能靠 fixture 复检） |
-| 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ⚠️（只读体检） + 真 app 手工 | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 无真 app 冒烟（`main.log` 事件序列断言） |
+| 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ⚠️（只读体检） + `ctl build/up/launch/down/rollback` ⚠️（写操作，§8.6 五条断言） + 真 app 手工 | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 无真 app 冒烟：现在可断言事件序列 `start(host_spawned)→bootstrap→nodes.fetched→attestation.sent→heartbeat`（前提：按 §8.2 把新 shim 部署到受管目录） |
 | 生成 | 真 app 手工 ✅ | t2v / i2v / r2v / flf2v 各 ×1 succeeded + delivered（§4） | 无 full 档位、无 Turbo 关闭、无多 attempt 并行 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
 
@@ -718,6 +834,10 @@ LibTV 自动更新会覆盖补丁，comfy 远端升级会改 history 形状。
 `H3_DEBUG_DIR` 默认开 → 提示词全量落 `/tmp`。改法：从 sidecar 读 `"debug_dir": null|"<path>"`；
 默认关；`history` 落盘改为带 prompt_id 后缀（现在被每次轮询覆盖，取证价值低）。
 
+已做的一半（2026-12-28，接可观测层时顺手修的隐患）：归一化与落盘**已解耦** —— `_normalize_upload`
+原先只在 `if H3_DEBUG_DIR:` 分支里被调用，关掉取证就会破坏 §3.8 契约；现在无条件归一化，落盘只是副作用。
+访问日志也已被 `http.request` 事件取代（`log_message()` 不再 print）。
+
 ### 11.9 N9 契约回归测试补齐 ✅（上线前必须的三项已完成）
 
 §9 缺口 1–3 已补齐（`tests/test_history_contract.py` / `tests/test_backfill_invariants.py` / `tests/test_upload_contract.py`，各 9 项，
@@ -738,13 +858,31 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 ⚠️ 顺带修正一处早前误记：Turbo 开关**不会**改变模型文件名（只切 LoRA 挂载与否），
 所以「Turbo 关闭 → 模型名变化」的推断不成立；真正的变化是采样步数与是否需要 turbo LoRA 文件。
 
+### 11.11 N11 统一入口与可观测层 🔶
+
+已落：`ctl doctor / status / tail / explain`（只读）+ `ctl build / up / launch / down / rollback`（写操作）
++ shim/proxy 事件流（§7.1）。未落，按依赖顺序：
+
+1. ~~**把新 shim 部署到受管目录**~~ ✅ 2026-12-28 12:46 已部署（当时无 shim 进程、0 running，不需要 pkill；
+   旧部署体备份在 `build/python.exe.prev-124637`，不进仓库）。`doctor` 的 `受管 shim DRIFT` 已归零；
+   生产事件流要等**下一次真生成**（主进程 spawn）才有内容 —— 冒烟断言的入口就是 §9 门禁那格。
+2. ~~`ctl build / up / launch / down / rollback`~~ ✅ 已实现（§8.6）：`up` 实测起 proxy（pid 4531，
+   事件 `start`+3×`listen` 落 `logs/h3-proxy.log`）、`down` 按 pgrep 精确 kill 并释放 8188/8189/8190；
+   `launch --bundle /Applications/LibTV.app` 与 `rollback --purge`（缺确认）均按预期 `exit 1` 拒绝；
+   `build --deploy` 会把闸盖在真正被覆盖的那个副本上（显式传 `LIBTV_RUN_BUNDLE`）。
+   **真跑 `build` 与真启动 app 仍未做**——那会覆盖运行副本 asar / 拉起 GUI，需要明确授权。
+3. `ctl install-service`：LaunchAgent `KeepAlive` 常驻 `proxy.py --multi`（通路 2 目前每次都得手工起）。
+4. `ctl tui`：只做 `doctor/status/tail/explain` 的 JSON 之上的薄壳 —— 三盏灯（补丁副本 / shim 心跳 / proxy 心跳）
+   + 合流时间线 + 钻取。日志设计已保证 TUI 与 AI 读同一份数据，不需要另做展示层协议。
+5. 冒烟断言：真 app 起一次生成，断言事件序列完整且 `explain` 无 ERR（这是 §9 门禁的最后一格）。
+
 ---
 
 ## 12. 未决问题（需要拍板）
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 是否把通路 2（`proxy.py` + background 键）纳入同一启动器 | ✅ 已定：统一入口 `ctl.py`（CLI 内核 + TUI 薄壳），`proxy.py` 用 LaunchAgent 常驻；通路 1 的 shim 仍由 LibTV 自己 spawn，启动器只体检不代管 | 只读部分已落地（§8.6）；写操作子命令与 `ctl install-service` 待实现 |
+| 1 | 是否把通路 2（`proxy.py` + background 键）纳入同一启动器 | ✅ 已定：统一入口 `ctl.py`（CLI 内核 + TUI 薄壳），`proxy.py` 用 LaunchAgent 常驻；通路 1 的 shim 仍由 LibTV 自己 spawn，启动器只体检不代管 | 只读层与写操作（`build/up/launch/down/rollback`）已落地（§8.6）；只剩 `ctl install-service` 与 `ctl tui` |
 | 2 | `launch_comfyui`/`stop_comfyui` 这两个 MCP 工具会不会在 Mac 本机误起真 ComfyUI | 已确认 `stop` 打到 pid=1 无害；`launch` 应避免 | agent 侧提示词禁用，或 comfy-mcp 补丁隐藏这两个工具 |
 | 3 | 通路 2 的载荷是否需要本地固化 | 两源现取现用（画布导出 UI 件 / comfy 模板库，§2.4），已无本地链路库 | 要「已在远端跑通」的可复现链时，用 `fetch_template` + `set_workflow_slot` 现场生成；不维护本地 workflow 库 |
 | 4 | LibTV 云 API（tts/人声分离/云端擦除）是否代理 | 未调研 | 另立一条线，不并入本架构 |
@@ -781,7 +919,8 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 
 ```
 LibTV-Local-Proxy/
-├── ctl.py       统一入口：doctor / status（只读体检与现场，见 §8.6）
+├── AGENTS.md  给 AI 的工作规则（硬规则 / 契约红线 / 门禁 / 已知坑，指向本文不重复推导）
+├── ctl.py     统一入口：doctor/status/tail/explain（只读）+ build/up/launch/down/rollback（写操作，见 §8.6）
 ├── docs/        DESIGN.md、RESEARCH.md
 ├── runtime/     shim.py（→ 受管 python_embeded/python.exe）、proxy.py（通路 2 转发器）
 ├── patch/       patch_asar.py（11 处锚点，单一事实源）、verify_patch.py、build.sh、patch-baseline.json
@@ -798,9 +937,9 @@ LibTV-Local-Proxy/
 
 | 文件 | 角色 | 状态 |
 | --- | --- | --- |
-| `ctl.py` | 统一入口（CLI 内核；TUI 以后只是它的薄壳） | ⚠️ 只读的 `doctor`/`status` 已实现并跑通（§8.6）；`build/up/launch/down/rollback/install-service/tui` 未实现 |
-| `runtime/shim.py` | 运行时替身（反代 + 协议 + 回写） | ✅ 已部署（受管 `python.exe` = shebang + 本文件全文，2026-12-28 校验无漂移） |
-| `runtime/proxy.py` | 通路 2 `models` 族的必经转发器（硬编码 8188） | ✅ 已验证（`search_models` 最高频，6 次调用）；⚠️ 当前未运行 |
+| `ctl.py` | 统一入口（CLI 内核；TUI 以后只是它的薄壳） | ⚠️ `doctor`/`status`/`tail`/`explain`（只读）+ `build`/`up`/`launch`/`down`/`rollback`（写操作，§8.6 五条断言）已实现；`up`/`down` 实测起停，`build`/`launch` 未真跑（需授权）；`install-service`/`tui` 未实现 |
+| `runtime/shim.py` | 运行时替身（反代 + 协议 + 回写）+ 事件流格式定义（单文件约束，见 §7.1） | ✅ 已部署到受管 `python.exe`（12-28 12:46，旧部署体存 `build/python.exe.prev-124637`）：`verify_patch` 判 `PATCHED-EXACT`、`doctor` 的 `受管 shim DRIFT` 归零；⚠️ 生产事件流要等下一次真生成（主进程 spawn）才有内容 |
+| `runtime/proxy.py` | 通路 2 `models` 族的必经转发器（硬编码 8188） | ✅ 已验证（`search_models` 最高频，6 次调用）；已接事件流 `h3-proxy.log`；⚠️ 当前未运行 |
 | `patch/patch_asar.py` | 11 处门禁补丁（锚点单一事实源） | ✅ 已应用 |
 | `patch/verify_patch.py` | 补丁漂移防线（§11.7） | ✅ 多目标判定 + 基线 diff + `--apply`；实测 4 个目标无漂移 |
 | `patch/build.sh` | 补丁流水线（§11.7 第 3 步） | ✅ 从零解包 → 判定 → 打补丁 → 打包 → 复检 → 测试；`--deploy` 显式装副本 |

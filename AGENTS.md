@@ -1,0 +1,103 @@
+# AGENTS.md — 在这个仓库里工作的规则
+
+项目：把 LibTV（macOS，`com.liblib.libtvdesktop` 1.1.21）画布上的「本机 H3」入口接到局域网三张 RTX 4090，
+**不改 LibTV 生成的 workflow**，只在运行时环境层替换：「LibTV 以为本机有个私有 ComfyUI fork，实际是反代到远端集群」。
+
+先读文档，别从代码猜设计：
+
+- `docs/DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 待办（§11）
+- `docs/RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
+
+## 两条通路（只有两条）
+
+| 通路 | 载体 | 生命周期 | 谁启动 |
+| --- | --- | --- | --- |
+| 1 本机 H3 托管 | `patch/patch_asar.py`（11 处门禁补丁）+ `runtime/shim.py` | shim 随主程序生灭，端口随机、只在隧道内可达 | **LibTV 主进程**（把 `python_embeded/python.exe` 当 shim spawn） |
+| 2 comfy-mcp 把远端当本机 | `runtime/proxy.py`（8188/8189/8190 → 10.203.3.52:8000/8001/8002）+ comfy-cli `background` 键 | 需要常驻，唯一我方长期持有的进程 | `python3 ctl.py up` |
+
+通路 2 的 `models` 族硬编码回落 `127.0.0.1:8188` → `proxy.py` 不是兜底，是必经件。
+
+## 关键路径（副本名会漂，必须动态发现）
+
+```
+仓库            ~/Documents/Code/LibTV-Local-Proxy
+原版备份        vendor/app.asar.orig（+ 同名 .unpacked 符号链接，缺它 extract 报 ENOENT）
+补丁产物        build/app.asar.patched            ← 唯一产物
+运行副本        /tmp/LibTV-<字母>.app 或 /private/tmp/…  ← 名字会变、可能多个并存、/tmp 会被清理
+受管安装树      ~/Library/Application Support/LibTV/local-h3/
+受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
+任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
+事件流 / 主进程日志  ~/Library/Application Support/LibTV/logs/
+                    （h3-shim.log、h3-proxy.log、h3-shim.err.log 与主进程 main*.log **同一目录**；
+                     `H3_LOG_DIR` 可整体改址 —— 测试就是这么隔离的，别污染生产日志）
+```
+
+`/tmp` 与 `/private/tmp` 是同一处：发现副本必须 `os.path.realpath` 归一，否则同一副本被数两遍。
+
+## 入口：一切经 `ctl.py`（别手搓 cp / pkill）
+
+```
+python3 ctl.py doctor [--json]      # 体检，有 ERR 则 exit 1；末尾直接告诉你能不能安全重部署
+python3 ctl.py status  [--json]     # 进程 / 端口 / 副本 / attempt 台账 / 日志体积
+python3 ctl.py tail    [--src shim,proxy,main --since 30m --level warn --attempt N --follow]
+python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
+python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
+python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
+```
+
+写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）。
+
+## 硬规则（违反 = 破坏运行中的环境，代码里已有断言）
+
+1. **绝不从 `/Applications/LibTV.app` 启动** —— 那份 asar 没打补丁，启动 = 托管环境起不来（`runtime-start-timeout`）。
+2. **有 running 任务时拒绝改运行体** —— 不 pkill shim、不 `build --deploy`、不回滚（→ `H3_INTERRUPTED` / `runtime-crashed`）。
+3. **绝不手动 spawn shim** —— 只有主进程会 spawn（`generation++`）；手工起会与受管实例抢同一个 `local-h3`。重载只走 pkill。
+4. **绝不碰远端 `launch_comfyui` / `stop_comfyui`**；对远端只读 `/system_stats`。
+5. **产物 sha ≠ 正在跑的副本** → 先提示，必须显式 `--deploy` 才覆盖（副本里可能有一次性 `[H3DBG]` 探针，会一并冲掉）。
+6. 未获明确授权：不重启/不改动运行中的托管环境、不删文件、不 `git commit`/`push`。
+7. 别在仓库目录里 `cp` app bundle：macOS「App 管理」TCC 会一律 `Operation not permitted`。仓库里**不放 bundle**。
+   `vendor/app.asar.orig.unpacked` 是指向 `/Applications/…/app.asar.unpacked` 的符号链接（`build.sh` 解包要它配对），
+   但**别用 Read/Grep 直读它**（会向用户要 Full Disk Access）——判定补丁状态用 `python3 patch/verify_patch.py`，
+   要看内容就复制到 `/tmp` 后在临时目录里查。
+8. 绝不往 `build/` 提交大产物：`build/python.exe.prev-*`、`app.asar.patched.from-*` 是回退备份，`.gitignore` 已排除，别 `git add -f`。
+
+## 契约红线（改 `runtime/shim.py` 前必须过一遍，完整见 DESIGN §3）
+
+- bootstrap = 56 B（`"H3B1"` + u32BE generation + 16B instance + 32B secret）；attestation 走 **fd 3**，且必须 `close(3)`。
+- attestation payload 键序 = `uf` 排序、紧凑 JSON、与主进程重序列化**逐字节相等**；`nodes` 按 UTF-8 字节严格升序且 ⊇ 29 个 requiredNodes。
+- challenge 响应 **body 必须为空**，凭证在响应头；签名请求被钉在同一 keep-alive socket → 必须正确回 `Content-Length`。
+- 转发前剥掉 6 个 `X-LibTV-H3-*` 签名头；`/system_stats` 只改 4 个字段（os / embedded_python / pytorch_version / devices）。
+- history：产物项键集**恰好** `{filename, subfolder, type}`（远端多带 `id`/`metadata` → 每次轮询被拒、任务永远 running）；`outputs` 键 ⊆ `{92} ∪ LoadVideo 节点`。
+- 产物落盘：**先落盘再返回 `/history`**；临时文件建在 `outputs/` 之外再 `os.replace`；0600、`nlink==1`、命名空间目录内恰好 1 个文件；文件名不可改写（完成凭证绑它）。
+- 不改 graph、不改产物名、不注册自定义节点。
+
+## 可观测层约定
+
+- `shim.py` 是**单文件**：部署形态 = 整份文件贴进 `python.exe`，拆模块会全 `ModuleNotFoundError`。事件格式（`_emit`/`ev`/`make_emitter`）由 `proxy.py` `import shim` 复用，别各写一套。
+- shim 侧**禁止再往 stderr 打印**：主进程把 stderr 逐行转进 `main*.log`，而那里只认白名单
+  （scope `host.local-h3` + 8 类 msg，见 `ctl.py MAIN_MSGS`）——非白名单文本 = 污染唯一可读日志。诊断走 JSONL 事件流。
+- 时间戳：主进程 `main-*.log` 的 ts 是**本地 +08:00 无时区标记**，我方是 UTC `Z`；跨源比较/`--since` 一律先归一到 epoch（`ctl.py _epoch()` 已处理，别退回字符串比较，差 8 小时）。
+- 事件只说明「发生过的通信」，不证明产物内容一致；shim 事件必须归属 `host_spawned` 为真的那次 `start`，孤儿事件剔除并报 INFO。
+
+## 改动的门禁
+
+- 改补丁 → 只改 `patch/patch_asar.py`（锚点单一事实源）；LibTV 升级后先 `python3 patch/verify_patch.py` 看 DRIFT，修完 `--record` 重写基线，再重部署。
+- 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）。
+- 任何改动后：4 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+
+```
+for t in tests/test_*.py; do H3_LOG_DIR=/tmp/h3_test_logs python3 "$t"; done   # 隔离日志，别污染生产
+python3 ctl.py doctor
+```
+
+跑测试需要能连远端 `10.203.3.52:8000`（`test_guardian.py` 走真远端，`/object_info` 约 25 s）。
+契约 fixture 在 `/tmp/h3_probe/`（`remote_history.json`、`history.json`、`upload_raw.json`、`upload.json`、`prompt.json`）——
+被 `/tmp` 清理后须人工重抓，**不可伪造**（伪造的 history 会让回归基线失去意义）。
+
+## 已知坑（别在这里重复踩）
+
+- 补丁副本名会漂，可能多副本并存且共用同一个 `local-h3` → 多实例并行会互相踩任务台账。
+- LibTV 自动更新会覆盖 `Contents/Resources/app.asar`：`doctor` 比对 `vendor` 与 `/Applications` 的 sha，不同就先刷新 vendor 备份。
+- 远端 8002 显存常吃紧（曾 1.0/24.0 GB free）；两条通路共用同一批 4090。
+- 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
+- `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配，且被补丁 #4 放行的 `GetVideoComponents` 会额外产生输出项。

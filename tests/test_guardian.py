@@ -97,12 +97,15 @@ def main():
     # 真实父进程把报告控制通道挂在子进程 fd 3（stdio[3]），bootstrap 走 stdin
     rep_r, rep_w0 = os.pipe()
     os.dup2(rep_w0, 3)  # 保证子进程继承到的写端就是 fd 3
+    log_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs")
+    os.makedirs(log_dir, exist_ok=True)
     proc = subprocess.Popen(
         [sys.executable, os.path.join(HERE, "..", "runtime", "shim.py"), "--ignored-args"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         pass_fds=(3,),
         env={**os.environ, "H3_SHIM_UPSTREAM": os.environ.get("H3_SHIM_UPSTREAM", "10.203.3.52"),
-             "H3_SHIM_UPSTREAM_PORT": os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000")},
+             "H3_SHIM_UPSTREAM_PORT": os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000"),
+             "H3_LOG_DIR": log_dir},
     )
     os.close(rep_w0)
     os.close(3)
@@ -234,6 +237,7 @@ def main():
         s.close()
 
         print("\n[test] ALL GUARDIAN PROTOCOL CHECKS PASSED")
+        print(f"[test] 事件流：{os.path.join(log_dir, 'h3-shim.log')}")
     finally:
         proc.kill()
         proc.wait()

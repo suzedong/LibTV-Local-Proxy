@@ -49,7 +49,9 @@ SESSION = None  # dict(generation, instance, secret)
 # 字段刻意对齐主进程 main.log（它本来就是 JSONL：ts/seq/lvl/src/scope/msg/sid/pid/data），
 # 这样 TUI 与人/AI 只需要一套解析。shim 必须是单文件（受管 python.exe = shebang + 本文件全文），
 # 所以格式定义住在这里；proxy.py 用 `from shim import ev` 复用，避免两处漂移。
-LOG_DIR = os.path.expanduser("~/Library/Application Support/LibTV/logs")
+# 默认落在主进程同一个 logs 目录（合流 tail 只看一处）；测试用 H3_LOG_DIR 指到临时目录，
+# 别把回归事件混进生产日志。主进程 spawn 时会清洗环境变量，所以默认值必须是真实路径。
+LOG_DIR = os.environ.get("H3_LOG_DIR") or os.path.expanduser("~/Library/Application Support/LibTV/logs")
 LOG_PATH = os.path.join(LOG_DIR, "h3-shim.log")        # 结构化事件流（JSONL）
 ERR_PATH = os.path.join(LOG_DIR, "h3-shim.err.log")    # traceback / stderr 兜底，非 JSON
 LOG_ROTATE = 5 * 2 ** 20                               # 与主进程同量级
@@ -60,7 +62,8 @@ _log_lock = threading.Lock()
 # 归一化到底改了什么 —— 「补丁在起作用」的直接证据
 NORM = {}
 STATS = {"requests": 0, "prompts": 0, "uploads": 0, "history_polls": 0, "backfilled": 0,
-         "upstream_errors": 0, "last_path": None, "last_status": None, "last_prompt_id": None}
+         "upstream_errors": 0, "challenges": 0, "system_stats": 0,
+         "last_path": None, "last_status": None, "last_prompt_id": None}
 
 
 def _ts() -> str:
@@ -68,28 +71,39 @@ def _ts() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
 
 
-def ev(msg: str, data=None, lvl: str = "info", scope: str = "local.h3.shim") -> None:
+def _emit(path: str, src: str, scope: str, msg: str, data, lvl: str) -> None:
     """一行一事件。日志本身出错绝不能影响协议。"""
     global _seq
     with _log_lock:
         _seq += 1
-        line = json.dumps({"ts": _ts(), "seq": _seq, "lvl": lvl, "src": LOG_SRC, "scope": scope,
+        line = json.dumps({"ts": _ts(), "seq": _seq, "lvl": lvl, "src": src, "scope": scope,
                            "msg": msg, "sid": SID, "pid": os.getpid(), "data": data or {}},
                           ensure_ascii=False) + "\n"
         try:
-            os.makedirs(LOG_DIR, exist_ok=True)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             try:
-                if os.path.getsize(LOG_PATH) > LOG_ROTATE:
-                    os.replace(LOG_PATH, LOG_PATH[:-4] + ".1.log")
+                if os.path.getsize(path) > LOG_ROTATE:
+                    os.replace(path, path[:-4] + ".1.log")
             except OSError:
                 pass
-            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            with open(path, "a", encoding="utf-8") as fh:
                 fh.write(line)
         except OSError as exc:
             try:
-                sys.stderr.write(f"[shim] event log unavailable: {exc}\n")
+                sys.stderr.write(f"[{src}] event log unavailable: {exc}\n")
             except Exception:
                 pass
+
+
+def ev(msg: str, data=None, lvl: str = "info") -> None:
+    _emit(LOG_PATH, LOG_SRC, "local.h3.shim", msg, data, lvl)
+
+
+def make_emitter(path: str, src: str, scope: str):
+    """让别的进程复用同一套事件格式 —— 格式只能有一份，否则 TUI/AI 要写两套解析。"""
+    def emit(msg: str, data=None, lvl: str = "info") -> None:
+        _emit(path, src, scope, msg, data, lvl)
+    return emit
 
 
 def _path_class(p: str) -> str:
@@ -296,9 +310,11 @@ def _normalize_upload(data: bytes) -> bytes:
         return data
     keep = {k: obj[k] for k in ("name", "subfolder", "type", "asset") if k in obj}
     asset = keep.get("asset")
+    NORM["upload_dropped_keys"] = sorted(set(obj) - set(keep))
     if isinstance(asset, dict):
         akeep = {k: asset[k] for k in UPLOAD_ASSET_KEYS if k in asset}
         keep["asset"] = akeep if len(akeep) == len(UPLOAD_ASSET_KEYS) else None
+        NORM["upload_asset_dropped"] = sorted(set(asset) - set(akeep)) or ["<asset 不完整，整体丢弃>"]
         if keep["asset"] is None:
             keep.pop("asset")     # asset 是可选字段，残缺时宁可不给
     return json.dumps(keep).encode("utf-8") if keep != obj else data
@@ -368,22 +384,56 @@ class Handler(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300)
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in SIGNED_HEADERS and k.lower() not in ("host", "connection", "upgrade")}
-        conn.request(self.command, self.path, body=body or None, headers=headers)
-        resp = conn.getresponse()
-        data = resp.read()
+        try:
+            conn.request(self.command, self.path, body=body or None, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except OSError as exc:
+            STATS["upstream_errors"] += 1
+            ev("upstream.error", {"method": self.command, "path": path, "err": str(exc),
+                                  "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"}, "error")
+            raise
+        cls = _path_class(path)
+        STATS["requests"] += 1
+        STATS["last_path"], STATS["last_status"] = cls, resp.status
         if H3_DEBUG_DIR and self.command == "POST" and path == "/prompt":
             _dump(os.path.join(H3_DEBUG_DIR, "prompt.json"), body)
         if H3_DEBUG_DIR and self.command == "GET" and path.startswith("/history/"):
             _dump(os.path.join(H3_DEBUG_DIR, "history.json"), data)
-        if H3_DEBUG_DIR and self.command == "POST" and path == "/upload/image":
-            _dump(os.path.join(H3_DEBUG_DIR, "upload_raw.json"), data)
+        # 归一化必须与调试落盘解耦：关掉取证时契约照样要守
+        if cls == "upload":
+            raw = data
             data = _normalize_upload(data)
-            _dump(os.path.join(H3_DEBUG_DIR, "upload.json"), data)
+            if H3_DEBUG_DIR:
+                _dump(os.path.join(H3_DEBUG_DIR, "upload_raw.json"), raw)
+                _dump(os.path.join(H3_DEBUG_DIR, "upload.json"), data)
+            STATS["uploads"] += 1
+            if raw != data:
+                ev("upload.normalized", {"status": resp.status,
+                                         "dropped_keys": NORM.get("upload_dropped_keys"),
+                                         "asset_dropped": NORM.get("upload_asset_dropped")})
         if self.command == "GET" and path.startswith("/history"):
+            STATS["history_polls"] += 1
+            raw = data
             data = _normalize_history(data)
+            if raw != data:
+                ev("history.normalized", {"dropped_keys": NORM.get("history_dropped_keys"),
+                                          "bytes": len(raw) - len(data)})
         # 产物必须在主进程读到 completed 历史之前落到本地磁盘
         if self.command == "GET" and resp.status == 200 and self.path.split("?")[0].startswith("/history"):
             _backfill_outputs(data)
+        if cls == "prompt":
+            pid = None
+            try:
+                pid = json.loads(data).get("prompt_id")
+            except Exception:
+                pass
+            STATS["prompts"] += 1
+            STATS["last_prompt_id"] = pid
+            ev("prompt.submitted" if resp.status == 200 else "prompt.rejected",
+               {"prompt_id": pid, "status": resp.status}, "info" if resp.status == 200 else "error")
+        ev("http.request", {"method": self.command, "path": cls, "status": resp.status,
+                            "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"})
         self.send_response(resp.status, resp.reason)
         for k, v in resp.getheaders():
             if k.lower() in ("transfer-encoding", "connection", "content-length"):
@@ -400,6 +450,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body()
 
         if path == "/.libtv/h3/challenge":
+            STATS["challenges"] += 1
             nonce_hex = self.headers.get("X-LibTV-H3-Challenge-Nonce", "")
             nonce = bytes.fromhex(nonce_hex)
             s = SESSION
@@ -415,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/system_stats":
+            STATS["system_stats"] += 1
             conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=15)
             conn.request("GET", self.path)
             resp = conn.getresponse()
@@ -527,27 +579,32 @@ def main():
         except OSError:
             H3_DEBUG_DIR = None
     try:
-        sys.stderr = open("/tmp/h3_shim.log", "a", buffering=1)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        sys.stderr = open(ERR_PATH, "a", buffering=1)   # traceback 兜底；事件流另走 h3-shim.log
     except OSError:
         pass
-    print(f"[shim] === start pid={os.getpid()} upstream={UPSTREAM_HOST}:{UPSTREAM_PORT} outputs={OUTPUTS_DIR}", file=sys.stderr)
+    ev("start", {"pid": os.getpid(), "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+                 "outputs": OUTPUTS_DIR, "debug_dir": H3_DEBUG_DIR,
+                 # 主进程 spawn 时一定给 --output-directory；没有它就是我方手工/测试起的。
+                 # ctl explain 靠这个标记把非生产事件从证据里剔除（手工 shim 会与受管实例抢同一个 local-h3）
+                 "host_spawned": bool(OUTPUTS_DIR)})
     SESSION = read_bootstrap()
-    print(f"[shim] bootstrap ok gen={SESSION['generation']}", file=sys.stderr)
+    ev("bootstrap", {"generation": SESSION["generation"], "instance": SESSION["instance"].hex()[:16]})
     nodes = fetch_nodes()
-    print(f"[shim] nodes={len(nodes)}", file=sys.stderr)
+    ev("nodes.fetched", {"count": len(nodes)})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
 
     att = build_attestation(port, nodes, "0" * 64)
-    print(f"[shim] attesting port={port} len={len(att)}", file=sys.stderr)
+    ev("attestation.built", {"port": port, "bytes": len(att), "nodes": len(nodes)})
     # 父进程从 stdio[3]（fd 3）读取报告，EOF 时调用 finishReport()；stdout 仅是日志流
     try:
         os.write(3, att)
         os.close(3)
-        print("[shim] report written to fd3, fd3 closed (EOF)", file=sys.stderr)
+        ev("attestation.sent", {"via": "fd3"})
     except OSError as exc:
-        print(f"[shim] fd3 unavailable ({exc}); fallback to stdout", file=sys.stderr)
+        ev("attestation.fd3_failed", {"via": "stdout", "err": str(exc)}, "warn")
         sys.stdout.buffer.write(att)
         sys.stdout.buffer.flush()
         sys.stdout.buffer.close()
@@ -563,6 +620,7 @@ def main():
         os._exit(0)
 
     threading.Thread(target=drain_stdin, daemon=True).start()
+    threading.Thread(target=heartbeat, daemon=True).start()
     server.serve_forever()
 
 

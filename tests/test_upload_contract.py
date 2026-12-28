@@ -13,6 +13,8 @@ import json
 import os
 import sys
 
+# 测试事件绝不能进生产日志（explain 会把它们当生产证据）；必须在 import shim 之前设
+os.environ.setdefault("H3_LOG_DIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime"))
 import shim
 

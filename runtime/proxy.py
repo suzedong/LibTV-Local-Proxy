@@ -23,14 +23,23 @@ comfy-mcp 的全部 35 个工具（HTTP + WebSocket 都走 TCP）就会把远程
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import socket
 import sys
 import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shim  # noqa: E402  事件格式的唯一事实源（不能让 shim/proxy 各写一套）
 
 DEFAULT_TARGETS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
 DEFAULT_LISTEN_PORTS = [8188, 8189, 8190]
 BUFFER = 65536
+LOG_PATH = os.path.join(shim.LOG_DIR, "h3-proxy.log")
+ev = shim.make_emitter(LOG_PATH, "proxy", "local.h3.proxy")
+STATS = {"connections": 0, "bytes_to_upstream": 0, "bytes_to_client": 0,
+         "upstream_errors": 0, "listening": []}
 
 
 def parse_addr(value: str, default_host: str = "127.0.0.1") -> tuple[str, int]:
@@ -40,13 +49,14 @@ def parse_addr(value: str, default_host: str = "127.0.0.1") -> tuple[str, int]:
     return (value, 0)  # port 0 -> filled by caller mapping
 
 
-def pump(src: socket.socket, dst: socket.socket) -> None:
+def pump(src: socket.socket, dst: socket.socket, bucket: list) -> None:
     try:
         while True:
             data = src.recv(BUFFER)
             if not data:
                 break
             dst.sendall(data)
+            bucket[0] += len(data)
     except OSError:
         pass
     finally:
@@ -60,18 +70,25 @@ def handle(client: socket.socket, target: tuple[str, int], label: str) -> None:
     try:
         upstream = socket.create_connection(target, timeout=10)
     except OSError as exc:
-        print(f"[{label}] connect {target[0]}:{target[1]} failed: {exc}", flush=True)
+        STATS["upstream_errors"] += 1
+        ev("upstream.unreachable", {"label": label, "err": str(exc)}, "error")
         client.close()
         return
-    print(f"[{label}] {client.getpeername()} -> {upstream.getpeername()}", flush=True)
-    t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+    STATS["connections"] += 1
+    started = time.time()
+    up, down = [0], [0]
+    t1 = threading.Thread(target=pump, args=(client, upstream, up), daemon=True)
+    t2 = threading.Thread(target=pump, args=(upstream, client, down), daemon=True)
     t1.start()
     t2.start()
     t1.join()
     t2.join()
     client.close()
     upstream.close()
+    STATS["bytes_to_upstream"] += up[0]
+    STATS["bytes_to_client"] += down[0]
+    ev("connection.closed", {"label": label, "up_bytes": up[0], "down_bytes": down[0],
+                             "seconds": round(time.time() - started, 3)})
 
 
 def serve(listen_host: str, listen_port: int, target_host: str, target_port: int) -> None:
@@ -80,12 +97,22 @@ def serve(listen_host: str, listen_port: int, target_host: str, target_port: int
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((listen_host, listen_port))
     srv.listen(64)
-    print(f"[{label}] listening on {listen_host}:{listen_port}", flush=True)
+    STATS["listening"].append(listen_port)
+    print(f"[{label}] listening on {listen_host}:{listen_port}  事件流: {LOG_PATH}", flush=True)
+    ev("listen", {"label": label, "host": listen_host, "port": listen_port,
+                  "upstream": f"{target_host}:{target_port}"})
     while True:
         client, _ = srv.accept()
         threading.Thread(
             target=handle, args=(client, (target_host, target_port), label), daemon=True
         ).start()
+
+
+def heartbeat(interval: float = 60.0) -> None:
+    started = time.time()
+    while True:
+        time.sleep(interval)
+        ev("heartbeat", dict(STATS, uptime_s=round(time.time() - started, 1)))
 
 
 def main() -> int:
@@ -112,6 +139,9 @@ def main() -> int:
             tp = 8000
         pairs = [(lp, th, tp)]
 
+    ev("start", {"pid": os.getpid(),
+                 "pairs": [f"{p}->{th}:{tp}" for p, th, tp in pairs]})
+    threading.Thread(target=heartbeat, daemon=True).start()
     for port, th, tp in pairs[1:]:
         threading.Thread(target=serve, args=(lh, port, th, tp), daemon=True).start()
     try:

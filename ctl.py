@@ -1,25 +1,38 @@
 #!/usr/bin/env python3
 """LibTV 本地代理的统一入口（CLI 内核；TUI 只是它的一层薄壳）。
 
-本轮只实现**只读**的两个子命令，因为它们能立刻发现真实的失效：
+只读（不改任何东西）：
 
-    python3 ctl.py doctor     # 体检：补丁存活 / 产物与运行副本是否一致 / proxy 是否在听 /
-                              #        comfy-cli background 键 / 远端 3 实例健康 / 是否有 running 任务
-    python3 ctl.py status     # 现场：进程、端口、最近 attempt 台账、comfy job 台账、日志位置
-    两者都支持 --json（给 TUI / CI / 以后的 build 流水线消费）
+    doctor / status   体检与现场：补丁存活、产物 vs 正在跑的副本、proxy 是否在听、
+                      comfy-cli background 键、远端 3 实例健康、是否有 running 任务
+    tail / explain    事件流合流读取，以及「事件流 × 台账 × 失效表 → 根因候选」
 
-安全边界：doctor/status 不改任何东西。up/launch/build/rollback 会在下一轮加进来，
-它们的规则是：绝不从 /Applications 启动、有 running 任务时拒绝 pkill shim、
-绝不手动 spawn shim、绝不碰 launch_comfyui/stop_comfyui。
+写操作（都支持 --dry-run 先打印将执行的命令、--json 给 TUI/CI 消费）：
+
+    build      ./patch/build.sh，跑完强制 verify_patch 复检；产物 sha ≠ 正在跑的副本时，
+               只有再给 --deploy 才覆盖副本
+    up         起 proxy.py --multi（通路 2 的必经件）；按端口确认，不信 pid 文件；
+               绝不在这里起 shim（shim 只能由 LibTV 主进程 spawn）
+    launch     只 open 动态发现的补丁副本；/Applications/LibTV.app 一律拒绝（那是原版）
+    down       只停 proxy；pkill shim 需要显式 --shim，且 0 running 才放行
+    rollback   把 vendor/app.asar.orig 拷回补丁副本（副本内回原版）；
+               清受管安装树 local-h3/ 需要 --purge + 非空 --i-know-what-im-doing
+
+安全边界（§8.6 末段，每条在代码里都有断言，不靠人记住）：
+绝不从 /Applications 启动；有 running 任务时拒绝 pkill shim / 拒绝重部署；
+绝不手动 spawn shim；绝不碰远端 launch_comfyui/stop_comfyui；
+产物 sha ≠ 运行副本 → 先提示再 --deploy。
 """
 from __future__ import annotations
 
 import argparse
+import calendar
 import glob
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -37,6 +50,15 @@ TASKS = os.path.join(MANAGED, "state", "tasks")
 VENDOR_ASAR = os.path.join(ROOT, "vendor", "app.asar.orig")
 BUILD_ASAR = os.path.join(ROOT, "build", "app.asar.patched")
 VENDOR_ASAR2 = "/Applications/LibTV.app/Contents/Resources/app.asar"
+SHIM_SRC = os.path.join(ROOT, "runtime", "shim.py")
+PROXY_SRC = os.path.join(ROOT, "runtime", "proxy.py")
+BUILD_SH = os.path.join(ROOT, "patch", "build.sh")
+INSTALLER = os.path.join(MANAGED, "installer", "installer.exe")
+# 受管 runtime 目录名带 releaseId（h3-managed-v1-20260928）→ 升级会改名，必须 glob
+MANAGED_EXE = os.path.join(MANAGED, "runtime", "*", "python_embeded", "python.exe")
+# 我方唯一要长期持有的进程（proxy）在这里留 pid 文件，只为 status 显示；
+# 起停的判定一律按端口（见 do_up），pid 文件过期不会误判
+PIDS_DIR = os.path.expanduser("~/Library/Application Support/LibTV/pids")
 
 COMFY_CLI_HOME = os.path.expanduser(
     "~/Library/Application Support/LibTV Data/canda/data/plugins/public/comfyui/home"
@@ -110,6 +132,12 @@ def bundles() -> list[dict]:
     return out
 
 
+def active_bundle(bs: list[dict] | None = None) -> dict | None:
+    """承载补丁的副本：正在跑的那个优先，否则最新 asar 的那个（副本名会漂，不能硬编码）。"""
+    bs = bundles() if bs is None else bs
+    return next((b for b in bs if b["pids"]), None) or (bs[0] if bs else None)
+
+
 def anchors_report(targets: list[str]) -> dict:
     """复用 patch/verify_patch.py --json，锚点判定只有一处定义。"""
     cmd = [sys.executable, VP, "--json", "--only", "asar"]
@@ -132,10 +160,10 @@ def task_rows(limit: int = 6) -> list[dict]:
         rows.append({"attemptId": d.get("attemptId"), "ordinal": d.get("ordinal"),
                      "phase": d.get("phase"), "terminalReason": d.get("terminalReason"),
                      "runtimeGeneration": d.get("runtimeGeneration"),
-                     "progress": d.get("lastProgressPercent"),
-                     "stage": d.get("lastProgressStage"),
+                     "progress": d.get("lastProgressPercent"), "stage": d.get("lastProgressStage"),
                      "delivered": bool(d.get("deliveredAtMs")),
-                     "createdAtMs": d.get("createdAtMs")})
+                     "progressAtMs": d.get("lastProgressAtMs"),
+                     "createdAtMs": d.get("createdAtMs"), "path": p})
     rows.sort(key=lambda r: r.get("createdAtMs") or 0, reverse=True)
     return rows[:limit]
 
@@ -172,6 +200,12 @@ def pgrep(pattern: str) -> list[int]:
         return []
 
 
+def running_tasks(rows: list[dict] | None = None) -> list[dict]:
+    """未落终态的 attempt。写操作子命令的统一闸门：这里有东西就得停手。"""
+    return [r for r in (rows if rows is not None else task_rows(400))
+            if (r.get("phase") or "") not in TERMINAL]
+
+
 def doctor() -> tuple[list[dict], dict]:
     checks: list[dict] = []
 
@@ -179,7 +213,7 @@ def doctor() -> tuple[list[dict], dict]:
         checks.append({"name": name, "level": level, "detail": detail, "hint": hint})
 
     bs = bundles()
-    active = next((b for b in bs if b["pids"]), None) or (bs[0] if bs else None)
+    active = active_bundle(bs)
     labels = {BUILD_ASAR: "仓库产物 build/app.asar.patched", VENDOR_ASAR2: "已安装原版 /Applications"}
     for b in bs:
         labels[b["asar"]] = f"副本 {os.path.basename(b['path'])}" + ("（正在跑）" if b["pids"] else "")
@@ -189,7 +223,9 @@ def doctor() -> tuple[list[dict], dict]:
         add("补丁锚点", ERR, f"verify_patch 无法运行：{ar.get('error')}")
     else:
         for target, blob in ar["targets"].items():
-            st = blob["anchors"]
+            # verify_patch 把「受管 python.exe」锚点附加到每个目标上；那一条由下面单独判，
+            # 否则同一个 DRIFT 会在每个 asar 目标后重复报 6 次（假故障）
+            st = {k: v for k, v in blob["anchors"].items() if not k.startswith("受管 python.exe")}
             bad = [k for k, v in st.items() if v in ("DRIFT", "AMBIGUOUS", "MISSING-FILE")]
             patched = sum(1 for v in st.values() if v == "PATCHED")
             name = labels.get(target, target)
@@ -202,7 +238,7 @@ def doctor() -> tuple[list[dict], dict]:
                 add(f"补丁锚点 :: {name}", INFO, f"{len(st)} 项判定，其中 PATCHED={patched}")
 
     if not bs:
-        add("补丁副本", ERR, "/tmp 下没有 LibTV-*.app 副本", "./patch/build.sh --seed-bundle")
+        add("补丁副本", ERR, "/tmp 下没有 LibTV-*.app 副本", "python3 ctl.py build --deploy --seed")
     elif len(bs) > 1:
         add("补丁副本并存", WARN,
             "、".join(f"{os.path.basename(b['path'])}({'跑着' if b['pids'] else '闲置'}, asar …{(b['sha'] or '')[:8]})"
@@ -219,10 +255,10 @@ def doctor() -> tuple[list[dict], dict]:
     if a is None:
         add("补丁产物", ERR, f"缺 {BUILD_ASAR}", "跑 ./patch/build.sh")
     elif b is None:
-        add("运行副本", ERR, "没有可用的 /tmp/LibTV-*.app", "./patch/build.sh --seed-bundle（/tmp 里的副本会被清理）")
+        add("运行副本", ERR, "没有可用的 /tmp/LibTV-*.app", "python3 ctl.py build --deploy --seed（/tmp 里的副本会被清理）")
     elif a != b:
         add("产物 == 运行副本", WARN, f"sha 不同：build …{a[:8]} / 运行 …{b[:8]}",
-            "./patch/build.sh --deploy 覆盖（运行副本里可能有手工探针，会一并冲掉）")
+            "python3 ctl.py build --deploy 覆盖（运行副本里可能有手工探针，会一并冲掉）")
     else:
         add("产物 == 运行副本", OK, a[:16])
 
@@ -244,17 +280,17 @@ def doctor() -> tuple[list[dict], dict]:
         bad = [s for s in shim_label if s != "OK"]
         add("受管 shim == runtime/shim.py", ERR if bad else OK,
             "部署副本与工作区一致" if not bad else f"部署副本过期 {set(bad)}",
-            "按 DESIGN.md §8.2 重新部署（有 running 任务时别 pkill）" if bad else "")
+            "python3 ctl.py build（部署 shim + 复检；有 running 任务时它会拒绝）" if bad else "")
 
     alive = [p for p in LISTEN_PORTS if port_open(p)]
     if len(alive) == len(LISTEN_PORTS):
         add("通路 2 转发器", OK, f"127.0.0.1:{alive} 全部在听（models 族可用）")
     elif alive:
         add("通路 2 转发器", WARN, f"只有 {alive} 在听，缺 {sorted(set(LISTEN_PORTS) - set(alive))}",
-            "重启：python3 runtime/proxy.py --multi")
+            "先 python3 ctl.py down 再 python3 ctl.py up（半套监听会让 models 族随机失败）")
     else:
         add("通路 2 转发器", WARN, "8188/8189/8190 都没在听",
-            "python3 runtime/proxy.py --multi（否则 comfy-cli 的 models 族全部失败）")
+            "python3 ctl.py up（= proxy.py --multi，否则 comfy-cli 的 models 族全部失败）")
 
     ok, detail = background_key()
     add("comfy-cli background 键", OK if ok else ERR, detail,
@@ -273,7 +309,7 @@ def doctor() -> tuple[list[dict], dict]:
             add(f"远端 {u['port']}", ERR, u["error"], "集群/端口不通；别用 launch_comfyui 去'修'")
 
     rows = task_rows(limit=200)
-    running = [r for r in rows if (r.get("phase") or "") not in TERMINAL]
+    running = running_tasks(rows)
     add("正在生成的任务", INFO if running else OK,
         f"{len(running)} 个 running / 共 {len(rows)} 个 attempt",
         "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else "")
@@ -302,7 +338,7 @@ def status() -> dict:
                      "workflow": d.get("workflow"), "outputs": len(d.get("outputs") or [])})
     logs = {n: (os.path.getsize(f), int(os.path.getmtime(f)))
             for n, f in [(os.path.basename(f), f) for f in
-                         glob.glob(os.path.join(APP_DIR, "logs", "*.log")) + ["/tmp/h3_shim.log"]]
+                         glob.glob(os.path.join(LOGS, "*.log"))]
             if os.path.isfile(f)}
     with ThreadPoolExecutor(max_workers=3) as ex:
         ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
@@ -357,14 +393,764 @@ def show_status(s: dict) -> None:
     print(f"  共 {len(s['logs'])} 个，合计 {total:,} B")
 
 
+LOGS = os.environ.get("H3_LOG_DIR") or os.path.join(APP_DIR, "logs")   # 与 shim/proxy 同一个开关，便于用 fixture 冒烟
+SRC_PATTERNS = {"shim": "h3-shim*.log", "proxy": "h3-proxy*.log", "main": "main*.log"}
+# 主进程日志 90% 是 product.business 网络噪声，白名单只留能定位问题的 scope/msg
+MAIN_SCOPES = ("host.local-h3",)
+MAIN_MSGS = ("h3-observation-failed", "h3-task-runtime-crashed", "runtime-start-timeout",
+             "generation-failed", "runtime-crashed", "root claim", "reconcile",
+             "h3-runtime-vram-headroom")
+LVL_ORDER = {"debug": 0, "info": 1, "warn": 2, "error": 3}
+
+
+def sources(want: list[str]) -> dict[str, list[str]]:
+    out = {}
+    for w in want:
+        out[w] = sorted(glob.glob(os.path.join(LOGS, SRC_PATTERNS[w])), key=os.path.getmtime, reverse=True)
+    return out
+
+
+def read_tail(path: str, max_bytes: int = 3_000_000) -> list[str]:
+    """只读文件尾部：main*.log 单个 5 MB、共 47 MB，全量 parse 会让 tail 自己变成瓶颈。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        return lines[1:] if size > max_bytes else lines   # 截断窗口时丢掉半行
+    except OSError:
+        return []
+
+
+def _epoch(ts) -> float:
+    """ts 不统一：主进程写 +08:00，我方写 …Z。字符串比较会差 8 小时，必须先归一到 epoch。"""
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?",
+                     str(ts or "").strip())
+    if not m:
+        return 0.0
+    e = float(calendar.timegm(time.strptime(f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}",
+                                            "%Y-%m-%d %H:%M:%S")))
+    if m.group(5):
+        e += float("0." + m.group(5))
+    tz = m.group(6)
+    if tz and tz != "Z":
+        digits = tz[1:].replace(":", "")
+        e -= (1 if tz[0] == "+" else -1) * (int(digits[:2]) * 3600 + int(digits[2:]) * 60)
+    return e
+
+
+def parse_events(files: list[str], cutoff: str = "") -> list[dict]:
+    evs = []
+    cut = _epoch(cutoff) if cutoff else 0.0
+    for f in files:
+        for line in read_tail(f):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue                                    # stderr 兜底行 / 半行
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            t = _epoch(d.get("ts"))
+            if cut and t < cut:
+                continue
+            if d.get("src") == "main":
+                s, m = str(d.get("scope", "")), str(d.get("msg", ""))
+                if not any(s.startswith(p) for p in MAIN_SCOPES) and not any(k in m for k in MAIN_MSGS):
+                    continue
+            d["_file"] = os.path.basename(f)
+            d["_t"] = t
+            evs.append(d)
+    evs.sort(key=lambda d: (d["_t"], d.get("seq", 0)))
+    return evs
+
+
+def since_iso(spec: str) -> str:
+    if not spec:
+        return ""
+    m = re.fullmatch(r"(\d+)([smhd])", spec)
+    if not m:
+        raise SystemExit(f"--since 要形如 90s / 15m / 2h / 3d，不是 {spec!r}")
+    secs = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - secs))
+
+
+def fmt_event(e: dict, width: int = 150) -> str:
+    data = json.dumps(e.get("data") or {}, ensure_ascii=False)
+    t = e.get("_t") or 0.0
+    # 显示本地时间：主进程 ts 带 +08:00、我方带 Z，直接切片会把两套时钟混着排
+    clock = f"{time.strftime('%H:%M:%S', time.localtime(t))}.{int((t % 1) * 1000):03d}" if t else str(e.get("ts", ""))[11:23]
+    return (f"{clock} {str(e.get('lvl', 'info')):<5} "
+            f"{str(e.get('src', '?')):<5} {str(e.get('msg', '')):<24} {data[:width]}")
+
+
+def do_tail(args) -> int:
+    srcs = sources([w for w in re.split(r"[,\s]+", args.src) if w])
+    for name, files in srcs.items():
+        if not files:
+            print(f"ℹ️  没有 {name} 事件流（{os.path.join(LOGS, SRC_PATTERNS[name])}），它可能从没起过",
+                  file=sys.stderr)
+    evs = parse_events([f for fs in srcs.values() for f in fs], since_iso(args.since))
+    if args.scope:
+        evs = [e for e in evs if args.scope in f"{e.get('scope','')} {e.get('msg','')}"]
+    if args.level:
+        evs = [e for e in evs if LVL_ORDER.get(str(e.get("lvl")), 1) >= LVL_ORDER[args.level]]
+    for needle in (args.grep, args.attempt):
+        if needle:
+            evs = [e for e in evs if needle.lower() in json.dumps(e, ensure_ascii=False).lower()]
+    if args.max:
+        evs = evs[-args.max:]
+    if args.json:
+        print(json.dumps(evs, ensure_ascii=False, indent=2))
+    else:
+        for e in evs:
+            print(fmt_event(e))
+        print(f"—— {len(evs)} 条（src={args.src} since={args.since or '全部'}）", file=sys.stderr)
+
+    if not args.follow:
+        return 0
+    offs = {f: os.path.getsize(f) for fs in srcs.values() for f in fs}
+    print("── follow（Ctrl-C 退出）", file=sys.stderr)
+    try:
+        while True:
+            time.sleep(1)
+            for fs in srcs.values():
+                for f in fs:
+                    try:
+                        size = os.path.getsize(f)
+                    except OSError:
+                        continue
+                    if size < offs.get(f, 0):            # 轮转：文件被换小
+                        offs[f] = 0
+                    if size == offs.get(f, 0):
+                        continue
+                    with open(f, "rb") as fh:
+                        fh.seek(offs[f])
+                        chunk = fh.read()
+                    offs[f] = size
+                    for line in chunk.decode("utf-8", "replace").splitlines():
+                        line = line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            e = json.loads(line)
+                        except ValueError:
+                            continue
+                        if args.level and LVL_ORDER.get(str(e.get("lvl")), 1) < LVL_ORDER[args.level]:
+                            continue
+                        print(fmt_event(e))
+    except KeyboardInterrupt:
+        return 0
+
+
+def do_explain(args) -> int:
+    """事件流 × 任务台账 × §7 失效表 → 根因候选。给 AI 的是结论+证据，不是 47 MB 原文。"""
+    srcs = sources(["shim", "proxy", "main"])
+    evs = parse_events([f for fs in srcs.values() for f in fs], since_iso(args.since))
+    by: dict[str, list] = {}
+    for e in evs:
+        by.setdefault(str(e.get("msg")), []).append(e)
+    rows = task_rows(40)
+    out = []
+
+    def f(level: str, claim: str, evidence: str, next_step: str = "") -> None:
+        out.append({"level": level, "claim": claim, "evidence": evidence, "next": next_step})
+
+    # 事件归属：主进程 spawn 的 shim 一定拿到 --output-directory（事件里叫 host_spawned）。
+    # start 可能落在 --since 之外（shim 会跑很久），所以归属用全量 start 判，证据仍按窗口取。
+    all_starts = [e for e in parse_events(srcs.get("shim", []), "") if e.get("msg") == "start"]
+
+    def host_sp(st: dict) -> bool:
+        if "host_spawned" in st:
+            return bool(st["host_spawned"])
+        return bool(st.get("outputs"))        # 旧事件没有显式标记，退回同一判据
+
+    real_sids = {s.get("sid") for s in all_starts if host_sp(s.get("data") or {})}
+    noise_sids = {s.get("sid") for s in all_starts if not host_sp(s.get("data") or {})}
+    if noise_sids:
+        bad = [s for s in all_starts if s.get("sid") in noise_sids]
+        f(WARN, f"{len(bad)} 次 shim start 不带 outputs —— 不是主进程 spawn 的（手工或测试）",
+          fmt_event(bad[-1]), "手工起 shim 会和受管实例抢同一个 local-h3 目录；只在 tests/ 里这么干")
+
+    # 只信两类：主进程 spawn 的 shim 的事件、以及非 shim 源。单测在进程内直接调 shim 函数
+    # 留下的事件（有事件、没 start）一律剔除，否则 explain 会把回归测试当生产证据
+    def trusted(e: dict) -> bool:
+        if e.get("src") == "shim":
+            return e.get("sid") in real_sids
+        return e.get("sid") not in noise_sids
+
+    dropped = [e for e in evs if not trusted(e)]
+    evs = [e for e in evs if trusted(e)]
+    by = {}
+    for e in evs:
+        by.setdefault(str(e.get("msg")), []).append(e)
+
+    if real_sids:
+        ref = [s for s in all_starts if s.get("sid") in real_sids]
+        f(OK, f"主进程 spawn 的 shim 起过 {len(ref)} 次，最近 pid={ref[-1].get('pid')}",
+          fmt_event(ref[-1]), "多次 start = 每次 pkill/更新都会 generation++（这是唯一重载开关）")
+        orphan = [e for e in dropped if e.get("src") == "shim"]
+        if orphan:
+            f(INFO, f"{len(orphan)} 条 shim 事件被剔除（没有对应 start，或来自手工/测试 spawn）",
+              fmt_event(orphan[-1]), "tests/ 已用 H3_LOG_DIR 隔离；还看到就说明有脚本没设")
+    else:
+        stray = [e for e in dropped if e.get("src") == "shim"]
+        if srcs.get("shim"):
+            f(WARN, "事件流里没有任何 host spawn 的 shim start —— 生产 shim 没在跑（刚部署完要等一次真生成）",
+              fmt_event(stray[-1]) if stray else f"查 {srcs['shim']}",
+              "python3 ctl.py doctor；确认 app 是从补丁副本启动的")
+        else:
+            f(ERR, f"{args.since} 内连 shim 事件流文件都没有 —— 补丁没生效，或 app 不是从补丁副本起的",
+              "（无 h3-shim.log）", "python3 ctl.py doctor")
+    if by.get("attestation.fd3_failed"):
+        f(WARN, "fd3 报告通道失败，走了 stdout 兜底", fmt_event(by["attestation.fd3_failed"][-1]))
+    if by.get("prompt.rejected"):
+        e = by["prompt.rejected"][-1]
+        f(ERR, "提交即失败（/prompt 非 200）", fmt_event(e),
+          "对照 /tmp/h3_probe/prompt.json 与 tests/test_history_contract.py")
+    if by.get("upstream.error"):
+        e = by["upstream.error"][-1]
+        f(ERR, "shim → 远端不通", fmt_event(e), "先看远端实例是否还活着（别用 launch_comfyui 修）")
+    if by.get("history.normalized"):
+        e = by["history.normalized"][-1]
+        f(OK, f"契约归一化在起作用：history 被改写 {len(by['history.normalized'])} 次", fmt_event(e))
+    for e in by.get("upload.normalized", [])[-1:]:
+        d = e.get("data") or {}
+        if d.get("asset_dropped"):
+            f(WARN, "上传素材被丢弃（asset 不完整）", fmt_event(e), "H3 会缺参考，先确认上游给的键集")
+    bf = by.get("output.backfilled", [])
+    if bf:
+        f(OK, f"产物回写本地 {len(bf)} 次", fmt_event(bf[-1]))
+    for msg, level, claim, nxt in [
+        ("h3-observation-failed", ERR, "主进程产物观测失败（§3.6 产物项键集）",
+         "跑 python3 tests/test_history_contract.py"),
+        ("runtime-start-timeout", ERR, "补丁失效：主进程等不到 runtime", "python3 ctl.py doctor && python3 ctl.py build --deploy"),
+        ("h3-task-runtime-crashed", ERR, "主进程观察到 runtime 崩溃（最常见原因是 running 时 shim 被 pkill 或重部署）",
+         "有 running 任务时绝不 pkill / 不重部署（DESIGN §7）"),
+        ("generation-failed", WARN, "远端缺权重或缺节点", "对照 /tmp/h3_probe/prompt.json 与远端模型池"),
+        ("h3-runtime-vram-headroom-skipped", WARN, "主进程因远端显存余量不足跳过 runtime（任务压根没起）",
+         "ctl doctor 看各端口 free；两条通路同时提交会互相抢卡"),
+    ]:
+        for k in list(by):
+            if msg in k and by[k]:
+                f(level, claim, fmt_event(by[k][-1]), nxt)
+                break
+    for e in (by.get("root claim") or [])[-1:]:
+        f(INFO, "主进程 root claim 走了回退链（§2.2）", fmt_event(e))
+
+    def attempts(needle: str) -> set:
+        return {str((e.get("data") or {}).get("attemptId")) for e in evs
+                if needle in str(e.get("msg")) and (e.get("data") or {}).get("attemptId")}
+
+    shared = attempts("observation-failed") & attempts("runtime-crashed")
+    if shared:
+        f(INFO, "同一 attemptId 上既有「产物观测失败」又有「runtime 崩溃」→ 两个信号同源，别当两个故障查",
+          f"attemptId={', '.join(sorted(shared))}")
+
+    px = by.get("listen", [])
+    conns = by.get("connection.closed", [])
+    if not px:
+        f(WARN, "通路 2 转发器没起（comfy-cli 的 models 族必失败）", f"查 {srcs['proxy'] or '（无 h3-proxy.log）'}",
+          "python3 ctl.py up（proxy.py --multi）")
+    else:
+        f(OK, f"proxy 监听 {len(px)} 个端口，窗口内转发 {len(conns)} 条连接", fmt_event(conns[-1]) if conns else fmt_event(px[-1]))
+    if by.get("upstream.unreachable"):
+        f(ERR, "proxy → 远端不通", fmt_event(by["upstream.unreachable"][-1]))
+
+    for name in ("shim", "proxy"):
+        hb = [e for e in by.get("heartbeat", []) if e.get("src") == name]
+        if hb:
+            age = time.time() - (hb[-1].get("_t") or 0.0)
+            if age > 180:
+                f(WARN, f"{name} 已 {int(age)}s 没发心跳（进程活着但不说话）", fmt_event(hb[-1]))
+
+    now_ms = int(time.time() * 1000)
+    for r in rows:
+        if r["phase"] == "running" and r.get("progressAtMs"):
+            idle = (now_ms - r["progressAtMs"]) / 1000
+            if idle > 300:
+                f(WARN, f"attempt {str(r['attemptId'])[:8]} 已 {int(idle)}s 无进度"
+                        f"（phase=running, {r.get('stage')} {r.get('progress')}%）",
+                  r["path"], "看 shim 的 history 轮询事件是否推进；远端显存见 ctl doctor")
+
+    # 结论严重度排序（不能复用 LVL_ORDER：那是日志级别，OK/ERR 不在里面，会把 ERR 排到最后）
+    sev = {ERR: 3, WARN: 2, INFO: 1, OK: 0}
+    out.sort(key=lambda d: -sev.get(d["level"], 0))
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        icon = {OK: "✅", WARN: "⚠️ ", ERR: "❌", INFO: "ℹ️ "}
+        for d in out:
+            print(f"{icon[d['level']]} {d['claim']}")
+            print(f"     证据 {d['evidence']}")
+            if d["next"]:
+                print(f"     下一步 {d['next']}")
+        if not out:
+            print(f"{args.since} 窗口内没有可判定的事件")
+    return 1 if any(d["level"] == ERR for d in out) else 0
+
+
+# ───────────────────────── 写操作层（build / up / launch / down / rollback）
+# 每条 §8.6 的安全规则都落成一个函数，调用点只有一句，规则不会因为换人调用而漏掉。
+
+class Refused(Exception):
+    """前置断言不满足 → 拒绝执行（exit 1，不是 traceback）。"""
+
+
+def step(plan: list[dict], argv: list[str], why: str) -> None:
+    """只登记，不执行：--dry-run 打印的就是这份 plan，所以它必须是真实会跑的命令。"""
+    plan.append({"cmd": " ".join(argv), "why": why})
+
+
+def managed_pids() -> list[int]:
+    return pgrep(r"python_embeded/python\.exe")
+
+
+def proxy_pids() -> list[int]:
+    """只匹配 proxy.py 自身：不能匹配 python_embeded/python.exe，那是主进程 spawn 的 shim。"""
+    return pgrep(r"runtime/proxy\.py")
+
+
+def assert_no_running(what: str) -> list[dict]:
+    run = running_tasks()
+    if run:
+        raise Refused(
+            f"{len(run)} 个 attempt 未落终态 → 拒绝 {what}"
+            f"（running 时重载运行体会把任务打成 H3_INTERRUPTED / runtime-crashed）。\n"
+            "  在跑的：" + "; ".join(f"#{r.get('ordinal')} {r.get('phase')} {r.get('stage')} {r.get('progress')}%"
+                                    for r in run[:4])
+            + "\n  等它到终态（python3 ctl.py tail --src shim,main --follow），或先取消任务")
+    return run
+
+
+def gate_deploy(why: str, b: dict | None = None) -> None:
+    """覆盖副本前必须过两道闸：无 running + 该副本已退出。b 不给就是「正在跑的/最新的副本」。"""
+    assert_no_running(why)
+    b = active_bundle() if b is None else b
+    if b and b["pids"]:
+        raise Refused(f"{os.path.basename(b['path'])} 正在跑（pid {', '.join(map(str, b['pids']))}）"
+                      f" → 拒绝 {why}：改 asar 不会重载，只会把副本改成半套状态")
+
+
+def bundle_at(path: str) -> dict | None:
+    """把任意 app 路径归一到 bundles() 的发现结果（realpath，/tmp 与 /private/tmp 同一个副本）。"""
+    want = os.path.realpath(path)
+    return next((b for b in bundles() if b["path"] == want), None)
+
+
+def patched_bundles() -> list[dict]:
+    """只认锚点判定为 PATCHED 的副本：vendor 回滚后的副本仍叫 LibTV-*.app，但补丁已经没了。"""
+    bs = bundles()
+    if not bs:
+        return []
+    rep = anchors_report([b["asar"] for b in bs])
+    out = []
+    for b in bs:
+        blob = (rep.get("targets") or {}).get(b["asar"]) or {}
+        st = {k: v for k, v in (blob.get("anchors") or {}).items()
+              if not k.startswith("受管 python.exe")}
+        if st and all(v in ("PATCHED", "OK") for v in st.values()):
+            out.append(b)
+    return out
+
+
+def app_pid(bundle: str, timeout: float = 25.0) -> int | None:
+    """open 是异步的：等主进程真的按可执行路径出现，别把「命令返回 0」当成「app 起来了」。"""
+    pat = re.escape(bundle) + r"/Contents/MacOS/LibTV$"
+    until = time.time() + timeout
+    while time.time() < until:
+        pids = pgrep(pat)
+        if pids:
+            return pids[0]
+        time.sleep(0.5)
+    return None
+
+
+def wait_ports(ports: list[int], want: bool, timeout: float = 8.0) -> list[int]:
+    """up/down 的完成判据一律按端口：pid 文件只用于展示，过期不会误判成败。"""
+    until = time.time() + timeout
+    while True:
+        got = [p for p in ports if port_open(p) is want]
+        if len(got) == len(ports):
+            return got
+        if time.time() >= until:
+            return got
+        time.sleep(0.3)
+
+
+def deploy_shim(dry: bool) -> int:
+    """把 runtime/shim.py 装进受管 python.exe（shebang + 全文），先留一份可回退的备份。"""
+    assert_no_running("部署 shim")
+    exe = sorted(glob.glob(MANAGED_EXE))
+    if not exe:
+        raise Refused(f"受管 runtime 不在（{MANAGED_EXE}）→ 没有可部署目标；"
+                      "从补丁副本启动一次 LibTV，主进程会重建 local-h3/")
+    if len(exe) > 1:
+        raise Refused("受管 runtime 有多个实例目录，部署目标有歧义：" + "、".join(exe)
+                      + "\n  只该有一个 h3-managed-v1-*；另一个说明升级没清干净，先手工确认")
+    target = exe[0]
+    body = open(SHIM_SRC, "rb").read()
+    if not body.endswith(b"\n"):
+        body += b"\n"
+    cur = open(target, "rb").read() if os.path.isfile(target) else b""
+    if hashlib.sha256(cur.split(b"\n", 1)[1] if cur.startswith(b"#!") else cur).hexdigest() \
+            == hashlib.sha256(body).hexdigest():
+        print(f"受管 shim 已是工作区版本（{os.path.basename(os.path.dirname(os.path.dirname(target)))}）")
+        return _reload_shim(dry)
+    bak = os.path.join(ROOT, "build", "python.exe.prev-" + time.strftime("%H%M%S"))
+    note(f"cp {target} {bak}", "留旧部署体，改坏了可回退（不进仓库）", dry)
+    note(f"#!/usr/bin/python3 + runtime/shim.py 全文 → {target}",
+         "部署形态必须是 shebang + 全文，verify_patch 按去 shebang 后的 sha 比对", dry)
+    if not dry:
+        shutil.copy2(target, bak)
+        print(f"  旧部署体 → {bak}")
+        with open(target, "wb") as fh:
+            fh.write(b"#!/usr/bin/python3\n" + body)
+    return _reload_shim(dry)
+
+
+def _reload_shim(dry: bool) -> int:
+    """重载开关只有一个：pkill 让主进程 generation++ 重新 spawn（0 running 已在调用前判过）。"""
+    pids = managed_pids()
+    if pids:
+        note("pkill -f 'python_embeded/python.exe'",
+             "只有主进程会重新 spawn（generation++）；手工 spawn 会与受管实例抢同一个 local-h3", dry)
+        if not dry:
+            subprocess.run(["pkill", "-f", "python_embeded/python.exe"])
+            print("已重载：下一次生成会 spawn 新 shim（事件流里 generation 递增）")
+    else:
+        print("没有在跑的 shim，无需 pkill（新 shim 在主进程下次 spawn 时生效）")
+    if not dry:
+        subprocess.run(f"{sys.executable} {VP} | grep 受管", shell=True)
+    return 0
+
+
+def note(cmd: str, why: str, dry: bool) -> None:
+    print(("[dry-run] " if dry else "") + cmd)
+    print(f"     ↳ {why}")
+
+
+def run_plan(plan: list[dict], dry: bool, as_json: bool = False) -> int:
+    """--dry-run 打印的就是要执行的同一条 shell 行，所以「看了 dry-run 就懂它会干什么」是成立的。
+    写操作的 --json 只输出计划（等同 dry-run）：让 TUI 先看命令，执行仍需显式不带 --json。"""
+    if as_json:
+        print(json.dumps({"dry_run": True, "steps": plan}, indent=2, ensure_ascii=False))
+        return 0
+    for s in plan:
+        note(s["cmd"], s["why"], dry)
+    if dry:
+        return 0
+    for s in plan:
+        sys.stdout.flush()          # 让「执行中的子进程输出」按真实顺序落在计划之后
+        rc = subprocess.run(s["cmd"], shell=True).returncode
+        if rc:
+            print(f"❌ 中止：{s['cmd']}（exit {rc}）", file=sys.stderr)
+            return rc
+    return 0
+
+
+def do_build(args) -> int:
+    v1, v2 = sha(VENDOR_ASAR), sha(VENDOR_ASAR2)
+    if v1 and v2 and v1 != v2:
+        print(f"⚠️ vendor 基线 …{v1[:8]} ≠ 已安装原版 …{v2[:8]}：LibTV 已自动更新，"
+              "产物会建在过期基线上。先刷新 vendor/app.asar.orig，再 verify_patch.py --record")
+    b = bundle_at(args.bundle) if args.bundle else None
+    if args.bundle and b is None:
+        raise Refused(f"--bundle {args.bundle} 不是 /tmp 下的 LibTV-*.app 副本"
+                      "（/Applications 的原版和仓库产物都不能当运行副本）")
+    if args.deploy and b is None:
+        b = active_bundle()
+    if args.deploy:
+        # 闸必须盖在「真正会被覆盖的那个副本」上 → 显式把运行副本传给 build.sh，不靠它的默认值
+        if b is None:
+            if not args.seed:
+                raise Refused("/tmp 下没有运行副本（会被系统清理）→ --deploy 要配 --seed，"
+                              "从 /Applications 复制一份再打补丁")
+            line = f"{BUILD_SH} --deploy --seed-bundle"
+            print("运行副本：新建 /tmp/LibTV-P.app（build.sh 的默认 LIBTV_RUN_BUNDLE）")
+        else:
+            gate_deploy("--deploy 覆盖运行副本", b)
+            line = (f"LIBTV_RUN_BUNDLE={shlex.quote(b['path'])} {BUILD_SH} --deploy"
+                    + (" --seed-bundle" if args.seed else ""))
+            print(f"运行副本：{b['path']}")
+    else:
+        line = BUILD_SH
+        if args.bundle:
+            print("ℹ️  --bundle 只在 --deploy 时有意义（build.sh 用它挑运行副本）")
+    plan = [{"cmd": line,
+             "why": "extract → patch → pack → 锚点复检 → 4 个测试（任一失败即停）"}]
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+
+    a = sha(BUILD_ASAR)
+    live = active_bundle()
+    blob = (anchors_report([BUILD_ASAR]).get("targets") or {}).get(BUILD_ASAR) or {}
+    bad = [k for k, v in (blob.get("anchors") or {}).items()
+           if not k.startswith("受管 python.exe") and v not in ("PATCHED", "OK")]
+    print(f"复检：产物 …{(a or '缺')[:8]} " + ("锚点全部 PATCHED" if not bad else f"❌ 漂移 {bad}"))
+    if bad:
+        return 1
+    if not args.deploy:
+        cur = live["sha"] if live else None
+        if a != cur:
+            print(f"⚠️ 产物 ≠ 正在跑的副本（运行 …{cur[:8] if cur else '无副本'}）：新补丁没生效。"
+                  "确认 0 running 后 python3 ctl.py build --deploy"
+                  "（副本里的一次性 [H3DBG] 探针会被一并冲掉）")
+    if args.no_shim:
+        print("--no-shim：跳过受管 shim 部署（ctl doctor 会报 受管 shim DRIFT）")
+    else:
+        deploy_shim(False)
+    return 0
+
+
+def do_up(args) -> int:
+    if not os.path.isfile(PROXY_SRC):
+        raise Refused(f"缺 {PROXY_SRC}")
+    ports = LISTEN_PORTS if args.multi else [args.port]
+    live = [p for p in ports if port_open(p)]
+    if len(live) == len(ports):
+        print(f"proxy 已在听 {live}，无需再起（要换上游先 ctl down）")
+        return 0
+    if live:
+        raise Refused(f"只有 {live} 在听、缺 {sorted(set(ports) - set(live))}："
+                      "半套监听会让 comfy-cli 的 models 族随机失败。先 python3 ctl.py down 再 up")
+    if not args.multi and args.port not in LISTEN_PORTS:
+        print(f"ℹ️  只转发 127.0.0.1:{args.port}：comfy-cli 的 models 族硬编码 8188，"
+              "换端口只为调试（常规用 --multi）")
+    conf = "--multi" if args.multi else f"--listen 127.0.0.1:{args.port} --target {args.target}"
+    out = os.path.join(LOGS, "proxy.out.log")
+    pidfile = os.path.join(PIDS_DIR, "proxy.pid")
+    plan = [{"cmd": f"mkdir -p {shlex.quote(PIDS_DIR)} {shlex.quote(os.path.dirname(out))}; "
+                    f"nohup {sys.executable} {PROXY_SRC} {conf} "
+                    f">> {shlex.quote(out)} 2>&1 & echo $! > {shlex.quote(pidfile)}",
+             "why": "proxy 是通路 2 的必经件（models 族硬编码回落 8188），detached 常驻；"
+                    "pid 文件只为 status 显示，成败一律按端口判"}]
+    plan.append({"cmd": f"python3 {os.path.join(ROOT, 'ctl.py')} tail --src proxy --since 60s --max 5",
+                 "why": "确认 listen / heartbeat 事件（人能看到它在起作用）"})
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    got = wait_ports(ports, True)
+    if len(got) == len(ports):
+        print(f"✅ {got} 全部在听 → 10.203.3.52:8000/8001/8002；事件流 {os.path.join(LOGS, 'h3-proxy.log')}")
+        return 0
+    print(f"❌ 只有 {got} 起来了：{os.path.join(PIDS_DIR, 'proxy.pid')} 记的 pid 可能已退出"
+          f"（stdout 见 {out}）", file=sys.stderr)
+    return 1
+
+
+def do_launch(args) -> int:
+    real = os.path.realpath(args.bundle) if args.bundle else ""
+    if real.startswith("/Applications/"):
+        raise Refused("/Applications/LibTV.app 里的 asar 未打补丁：从它启动 → 本机 H3 起不来"
+                      "（runtime-start-timeout）。只从 /tmp 下发现的补丁副本启动；"
+                      "副本被清了先 python3 ctl.py build --seed --deploy")
+    bs = bundles()
+    if not bs:
+        raise Refused("/tmp 下没有 LibTV-*.app 补丁副本 → python3 ctl.py build --deploy --seed")
+    b = bundle_at(real) if real else active_bundle(bs)
+    if b is None:
+        raise Refused(f"{args.bundle} 不在发现的副本里；可选："
+                      + "、".join(os.path.basename(x["path"]) for x in bs))
+    ok = patched_bundles()
+    if not ok:
+        raise Refused("没有副本通过锚点判定（补丁不在或被回滚过）→ python3 ctl.py build --deploy")
+    if b["path"] not in [x["path"] for x in ok]:
+        raise Refused(f"{os.path.basename(b['path'])} 补丁锚点不全 → 可启动的只有 "
+                      + "、".join(os.path.basename(x["path"]) for x in ok))
+    live = [x for x in ok if x["pids"]]
+    if live and not args.force:
+        raise Refused("已有补丁副本在跑：" + "; ".join(
+            f"{os.path.basename(x['path'])} pid={x['pids'][0]}" for x in live)
+            + "\n  它们共用同一个受管 local-h3（同一份任务台账），并行会互相踩。"
+              "确认要再起一个才用 --force")
+    run = running_tasks()
+    if run:
+        print(f"ℹ️  有 {len(run)} 个 attempt 在跑：启动新副本不会打断它们，"
+              "但此刻别 build --deploy / 别 pkill shim")
+    a = sha(BUILD_ASAR)
+    if a and a != b["sha"]:
+        print(f"⚠️ 即将启动的副本（…{(b['sha'] or '')[:8]}）≠ 仓库产物（…{a[:8]}）："
+              "用的是旧补丁。要拉平：先退出该 app（ctl down 不管主进程），再 python3 ctl.py build --deploy")
+    if not os.path.isfile(INSTALLER):
+        print(f"ℹ️  缺 {INSTALLER} 占位件：首次启动会走 vendor 回退链重建 local-h3/（约 1 分钟）")
+    plan = [{"cmd": f"open {shlex.quote(b['path'])}",
+             "why": f"补丁副本 {os.path.basename(b['path'])}（asar …{(b['sha'] or '')[:8]}）；"
+                    "shim 由主进程自己 spawn，ctl 绝不代起"}]
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    pid = app_pid(b["path"])
+    if pid is None:
+        print(f"❌ {os.path.basename(b['path'])} 没按可执行路径出现：启动失败"
+              "（查 main*.log 与 python3 ctl.py explain）", file=sys.stderr)
+        return 1
+    print(f"✅ {os.path.basename(b['path'])} pid={pid}")
+    if args.wait:
+        until = time.time() + args.wait
+        while time.time() < until:
+            if managed_pids():
+                print(f"受管 shim 已被主进程 spawn：pid={' '.join(map(str, managed_pids()))}")
+                break
+            time.sleep(1)
+        else:
+            print("⚠️ 等待窗口内没看到受管 shim —— 主进程可能还在装/校验，或补丁没放行："
+                  "python3 ctl.py tail --src shim --since 5m")
+    print("看它是否在起作用：python3 ctl.py tail --src shim,main --since 5m --follow")
+    return 0
+
+
+def do_down(args) -> int:
+    plan: list[dict] = []
+    pids = proxy_pids()
+    if pids:
+        step(plan, ["kill", *map(str, pids)], "只停我方常驻件：proxy（通路 2 转发器）")
+        step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "proxy.pid")],
+             "清掉我方记账用的 pid 文件（起停判据一直是端口，不留过期 pid 误导 status）")
+    else:
+        print("没有在跑的 proxy（ctl 只认 runtime/proxy.py，不匹配 shim）")
+    if args.shim:
+        assert_no_running("pkill shim")
+        if managed_pids():
+            step(plan, ["pkill", "-f", "python_embeded/python.exe"],
+                 "重载开关：主进程会 generation++ 重新 spawn（别手工 spawn）")
+        else:
+            print("没有在跑的受管 shim")
+    else:
+        print("只停 proxy。要重载 shim 得显式 --shim，且 0 running 才放行——shim 归主进程管")
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    still = [p for p in LISTEN_PORTS if port_open(p)]
+    print("✅ 8188/8189/8190 已释放" if not still
+          else f"⚠️ 仍在听 {still}：不是 ctl 起的进程（ctl status 看端口占用者）")
+    return 0
+
+
+def do_rollback(args) -> int:
+    v = sha(VENDOR_ASAR)
+    if not v:
+        raise Refused(f"缺 {VENDOR_ASAR}（原版备份）→ 无从回滚")
+    if args.all:
+        gate_deploy("--all 回滚全部副本")
+        targets = bundles()
+    else:
+        b = bundle_at(args.bundle) if args.bundle else active_bundle()
+        if b is None:
+            raise Refused("没有 /tmp 下的 LibTV-*.app 副本可回滚")
+        targets = [b]
+        if b["pids"]:
+            assert_no_running("回滚正在跑的副本")     # §8.6：有 running 一律拒绝改运行体
+            if not args.allow_running:
+                raise Refused(f"{os.path.basename(b['path'])} 正在跑：asar 换了也不会重载。"
+                              "先退出该 app（ctl down 不管主进程），确认要改再 --allow-running")
+    plan: list[dict] = []
+    for b in targets:
+        bak = os.path.join(ROOT, "build", f"app.asar.patched.from-{os.path.basename(b['path'])}"
+                          + "-" + time.strftime("%H%M%S"))
+        step(plan, ["cp", b["asar"], bak], "先留住补丁版：rollback 本身可以再撤销")
+        step(plan, ["cp", VENDOR_ASAR, b["asar"]],
+             f"{os.path.basename(b['path'])} 回到原版形态（…{v[:8]}），本机 H3 随之失效")
+    if args.purge:
+        if not args.i_know:
+            raise Refused("--purge 会 rm -rf 整个受管目录（任务台账 + 产物 + 受管 shim），"
+                          "必须同时给 --i-know-what-im-doing=delete-local-h3")
+        assert_no_running("--purge")
+        if any(x["pids"] for x in bundles()):
+            raise Refused("LibTV 还在跑 → 清 local-h3 会边清边建；先退出补丁副本")
+        if not os.path.isdir(MANAGED):
+            print(f"{MANAGED} 不在，无需 --purge")
+        else:
+            step(plan, ["rm", "-rf", MANAGED],
+                 "清掉伪造安装树（§8.4）；下次启动主进程会重新 claim/install")
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    print("回滚后这个副本不能再开（原版 = 托管环境起不来）："
+          "要么用 /Applications 的原版（放弃本机 H3），要么 python3 ctl.py build --deploy 重打补丁")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="ctl", description="LibTV 本地代理统一入口（当前为只读体检）")
+    ap = argparse.ArgumentParser(prog="ctl", description="LibTV 本地代理统一入口（当前为只读体检与可观测）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, help_txt in [("doctor", "体检：补丁 / 产物一致性 / proxy / 远端 / 台账"),
                            ("status", "现场：进程 / 端口 / 任务 / 日志")]:
         p = sub.add_parser(name, help=help_txt)
         p.add_argument("--json", action="store_true")
+
+    t = sub.add_parser("tail", help="合流读事件流（shim / proxy / 主进程白名单）")
+    t.add_argument("--src", default="shim,proxy,main")
+    t.add_argument("--since", default="30m", help="90s / 15m / 2h / 3d")
+    t.add_argument("--level", choices=["debug", "info", "warn", "error"])
+    t.add_argument("--scope", help="按 scope 或 msg 子串过滤")
+    t.add_argument("--grep", help="按事件 JSON 子串过滤")
+    t.add_argument("--attempt", help="只看某个 attemptId / operationId 相关事件")
+    t.add_argument("--max", type=int, default=120)
+    t.add_argument("--follow", action="store_true")
+    t.add_argument("--json", action="store_true")
+
+    x = sub.add_parser("explain", help="事件流 × 台账 × 失效表 → 根因候选（给 AI 用）")
+    x.add_argument("--since", default="60m")
+    x.add_argument("--json", action="store_true")
+
+    # 写操作：一律 --dry-run 先看命令、--json 给 TUI/CI；前置断言在函数里，不在人身上
+    b = sub.add_parser("build", help="跑补丁流水线（build.sh），跑完强制锚点复检 + 部署 shim")
+    b.add_argument("--deploy", action="store_true", help="产物装进运行副本（需 0 running 且副本已退出）")
+    b.add_argument("--seed", action="store_true", help="运行副本缺失时从 /Applications 复制一份（仅 --deploy 有效）")
+    b.add_argument("--bundle", help="指定运行副本（默认 = 正在跑的 / 最新的 LibTV-*.app）")
+    b.add_argument("--no-shim", dest="no_shim", action="store_true", help="跳过受管 shim 部署")
+    b.add_argument("--dry-run", dest="dry_run", action="store_true")
+    b.add_argument("--json", action="store_true")
+
+    u = sub.add_parser("up", help="起 proxy.py --multi（通路 2 的 models 族必经件）")
+    u.add_argument("--multi", default=True, action="store_true", help="8188/8189/8190 → 8000/8001/8002")
+    u.add_argument("--no-multi", dest="multi", action="store_false")
+    u.add_argument("--port", type=int, default=8188, help="单条转发时的监听端口")
+    u.add_argument("--target", default="10.203.3.52:8000", help="单条转发时的远端 host:port")
+    u.add_argument("--dry-run", dest="dry_run", action="store_true")
+    u.add_argument("--json", action="store_true")
+
+    la = sub.add_parser("launch", help="从补丁副本启动 LibTV（/Applications 一律拒绝）")
+    la.add_argument("--bundle", help="指定副本（默认 = 正在跑的 / 最新的补丁副本）")
+    la.add_argument("--force", action="store_true", help="已有补丁副本在跑时仍要再起一个")
+    la.add_argument("--wait", type=int, default=0, metavar="SEC",
+                    help="等主进程 spawn 受管 shim（0 = 不等）")
+    la.add_argument("--dry-run", dest="dry_run", action="store_true")
+    la.add_argument("--json", action="store_true")
+
+    d = sub.add_parser("down", help="停 proxy；重载 shim 需显式 --shim 且 0 running")
+    d.add_argument("--shim", action="store_true", help="pkill 受管 shim（触发 generation++ 重新 spawn）")
+    d.add_argument("--dry-run", dest="dry_run", action="store_true")
+    d.add_argument("--json", action="store_true")
+
+    r = sub.add_parser("rollback", help="把 vendor 原版拷回补丁副本；清受管树要 --purge")
+    r.add_argument("--bundle", help="指定副本（默认 = 正在跑的 / 最新的）")
+    r.add_argument("--all", action="store_true", help="回滚所有 /tmp 副本（需 0 running）")
+    r.add_argument("--allow-running", dest="allow_running", action="store_true",
+                   help="副本在跑时也回滚（仅在 0 running 时放行）")
+    r.add_argument("--purge", action="store_true", help=f"破坏性：rm -rf {MANAGED}")
+    r.add_argument("--i-know-what-im-doing", dest="i_know", default="", metavar="PHRASE",
+                   help="非空即确认 --purge")
+    r.add_argument("--dry-run", dest="dry_run", action="store_true")
+    r.add_argument("--json", action="store_true")
+
     args = ap.parse_args()
+
+    if args.cmd == "tail":
+        return do_tail(args)
+    if args.cmd == "explain":
+        return do_explain(args)
+    if args.cmd in ("build", "up", "launch", "down", "rollback"):
+        fn = {"build": do_build, "up": do_up, "launch": do_launch,
+              "down": do_down, "rollback": do_rollback}[args.cmd]
+        try:
+            return fn(args)
+        except Refused as exc:
+            print(f"❌ 拒绝 {args.cmd}：{exc}", file=sys.stderr)
+            return 1
 
     if args.cmd == "doctor":
         checks, extra = doctor()

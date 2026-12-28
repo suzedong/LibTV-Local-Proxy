@@ -112,7 +112,7 @@ LibTV 画布 → canda agent → mcp__public_comfyui_comfy_local__*（35 个工�
 ### 既定策略（与 Local Proxy 直接相关）
 
 - **不使用本机 ComfyUI**，一律走远程三实例
-- **直连 `/prompt`，不使用 8787 的 MiniMax-Design 本地代理** ← 说明此前已有一个本地代理实验
+- **LibTV 侧直连 `/prompt`，不走 8787** —— 8787 是 MiniMax Design 那条产品线的入口，与本项目并行而非上下级，详见 §6.2
 - 只顶替 LibTV 的【生成】类入口（image / video / audio music·sfx），本地推理不耗积分
 - 素材理解、剪辑合成、画布编排、导演台等仍必须走 LibTV 原生工具
 - 长期规则：发现远程 ComfyUI 可顶替某 LibTV 能力时必须主动提醒（判据：有节点≠能跑，须确认权重实装）
@@ -283,6 +283,9 @@ vendor 解包 + PYTHONPATH + COMFY_BIN 全由 `bin/server.py` L80-94 负责。
   `create_video_node`/`generate_video` 的 `quality=lite|full` → modelKey；已有节点非 H3 本地模型 →
   throw `local-h3-node-required`；quality 与节点 modelKey 档位不符 → `edition-mismatch`。
 - **H3 专属开关**：「生成加速」(Turbo，默认开，需装 Turbo LoRA 组件才自动加速)；
+  但当前 `buildModel().config.settings` 只登记 `ratio/resolution/duration/promptOptimize`，
+  **手动节点未显示 Turbo 开关**；`settings.turbo` 可由 Agent `generate_video` 的 `turbo` 参数写入，
+  缺省仍为 `H3_TURBO_DEFAULT=true`（下方有 standard/turbo 实链）。
   「H3 专属提示词优化」= MiniMax 云端服务，联网耗积分（画面仍本机/局域网渲染）。
 - **未部署门控文案**：`h3NotDeployed="{name}尚未部署"`、`h3CapabilityMissing="{name}尚未部署当前生成模式"`
   （引导去模型管理装组件）。档位/能力安装态来自 `state/runtime.json`（schemaVersion:2）+ 各能力清单，
@@ -345,6 +348,27 @@ bf6f4b99f4c498389df51aefec4dcd5a4d4709cac7c89d832ffca0e480dd8d66
 该 Web 补丁已纳入 `patch/patch_web.py`，并由 `patch/build.sh --deploy` 调用；
 脚本支持重复执行（已打补丁时只核对，不重复写）。
 
+### ✅ 手动 r2v + Turbo/Standard 同节点对照（2026-12-28）
+
+在项目 `22049940` 新建视频节点 `v-6gEjSr1qrj`，通过节点 composer 的「上传 → 本地上传」分两次加入
+一张由 `视频_6.mp4` 抽取的 PNG 和该 MP4 本体；节点显示「全能参考」，模型为「H3 轻量版」，
+比例 16:9、480P、5s，提示词优化关闭。两项参考的节点 ID 分别为
+`i-T8zPc3rj7e`（图片）和 `v-YyEjPc7Ltf`（视频）。
+
+| 轮次 | attempt / 来源 | request | ComfyUI workflow | 交付与校验 |
+| --- | --- | --- | --- | --- |
+| 手动 Turbo r2v | `UbeW8gkyDEJ9LT6a` / `user`（ordinal 14） | `lite`、`r2v`、`turbo=true`；1 image + 1 video + 0 audio；864×480、124 帧 | prompt `b7e1319e-46de-486b-bb46-07a148f0c387`；`MiniMaxH3ReferenceToVideo` 同时接收 `ref_images.ref_image_0`、`ref_videos.ref_video_0`、`ref_video_audios.ref_video_audio_0`；挂 `minimax_h3_ref2v_turbo_stepsv2_4step` LoRA，4 步 | `resources/视频节点 1_1.mp4`，1,883,524 B；sha256 `4441f13ee3542b547a304184066275d4eb68105cdc9f260f9d82a2bb149391f0`；24fps、124 帧、5.167s，含 AAC；与 `outputIdentity` 一致 |
+| Agent 标准 r2v | `67501a4f-456b-4649-b5eb-44609a20738c` / `agent`（ordinal 15） | **同一节点、同一提示词、同一组 referenceNodes**；`lite`、`r2v`、**`turbo=false`**；864×480、124 帧 | prompt `a08def37-cd01-4187-8e39-f05477775b23`；参考节点和接线不变；**无 Turbo LoRA**，步数原语 `143=20`（Turbo 为开关选择 `144=4`） | `resources/视频节点 1_2.mp4`，1,617,830 B；sha256 `24e867d4d1acf45cb01a7d618c11a6f8ebde614833b4eae407d79747266b4cda`；24fps、124 帧、5.167s，含 AAC；与 `outputIdentity` 一致 |
+
+结论：
+
+- 手动 UI 的图片/视频参考上传、`referenceNodes` 收集、r2v 路由、视频原声作为
+  `ref_video_audios`、远端生成、历史规范化和资源回写均已走通；`source.kind=user` 排除 Agent 代提交。
+- `turbo=false` 的标准分支也已真机走通，且与 Turbo 使用同一 r2v 图；差异是去掉 4-step LoRA、
+  采样步数改为 20。该轮之所以经 Agent，是因为当前手动节点 UI 没有 Turbo 开关，并非标准能力不可用。
+- 从 `createdAtMs` 到 `delivery=delivered` 的端到端墙钟分别约 217s 和 781s；这两轮只作功能证据，
+  不作为性能基准。全程未点击云端模型，未消耗积分。
+
 ## 4.7 ✅ 端到端打通实录（2026-12-28，补丁版 LibTV + shim 反代局域网 4090）
 
 **结论：画布 Agent 用「本地 H3 轻量版」出片成功，产物回流到画布节点并给出本地绝对路径，全程不耗积分、不碰云端。**
@@ -399,7 +423,7 @@ runtimeGeneration, promptId, graphDigest, fileName])` 做完成凭证，因此 f
   （`local-h3/`）再 `os.replace` 进命名空间目录，避免 readdir 看到多于 1 个文件
 - `BACKFILLED` 去重；已存在同名本地文件直接跳过（幂等）
 - 上游实例不能靠环境变量（spawn 会清洗环境）→ sidecar `local-h3/shim-upstream.json`
-- 取证：`/tmp/h3_probe/{prompt,history}.json`（`H3_DEBUG_DIR`，注意 history 会被每次轮询覆盖）、日志 `/tmp/h3_shim.log`
+- 取证：`/tmp/h3_probe/{prompt,history}.json`（`H3_DEBUG_DIR`，注意 history 会被每次轮询覆盖）、事件流 `…/LibTV/logs/h3-shim.log`（JSONL）+ `h3-shim.err.log`（traceback）
 
 ### 部署 / 复现步骤
 
@@ -659,3 +683,202 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
   `ref_videos` + 视频自带音轨（`ref_video_audios`）、`libtv-ref-image-N` 溢出（3 图）、
   独立 `ref_audios`（`LoadAudio`，m4a/AAC）均通过，见 §4.7
 - 把 shim 的产物回写改成流式（大文件时 `/view` 全量 read 会占内存）
+
+## 6. MiniMax Design 兼容调研（2026-12-28）
+
+> 起因：`本项目要兼容 MiniMax Design`。本节只记录**事实与边界**，不写实现规格；
+> 结论先行，其次取证，最后给可选路径与需拍板项。
+>
+> **定位约束（2026-12-28 用户明确）**：本项目**不做协议转换代理**，不接管 Design 的云 API /
+> Vibe DAG / 计费估价，也不把它翻译成 ComfyUI 协议；目标只有一个——
+> **把局域网 ComfyUI 伪装成 Design 眼里的「本机托管 ComfyUI」**，让 Design 既有的 ComfyUI
+> 客户端（iframe 编辑器与 `comfyui_local` 画布能力）原样使用远端 4090。
+> 因此 §6.2 的面 A **明确不在本项目范围内**，只作为边界记录。
+
+### 6.0 一句话结论
+
+**MiniMax Design 不需要在本项目重新逆向。** 它有**两个互不相干的面**：
+
+| 面 | 劫持点 | 与本项目定位的关系 |
+| --- | --- | --- |
+| **面 A** 云端网关 | 云 API 基址 `https://design.minimax.cn`；改 `gateway/dist/main.js` 可改指本机 8787，再做云协议↔ComfyUI 的转换 | ❌ **不做**（违反「不做协议转换」）；且已被独立项目覆盖：`~/Documents/Code/MiniMax-Design-Local-Proxy` |
+| **面 B** 托管 ComfyUI 后端 | `bundled-plugins/comfyui` 的 `hub/start-backend.py` 拉起本地 ComfyUI，固定 `127.0.0.1:18188` | ✅ **唯一目标**：纯 HTTP/WS 透传 + 少量本地状态伪装，与 LibTV shim 同构，且**没有 Guardian 那种防伪协议** |
+
+⇒ 面 B 的工程难度低于 LibTV 通路 1（无签名、无 attestation、无 asar 门禁）。
+需要过的不是协议关，而是**让 gateway 相信「后端已安装、且就是它托管的那一个」**这三道本地状态检查（§6.3）。
+
+### 6.1 取证基线（4.0.24，2026-12-28）
+
+| 项 | 值 |
+| --- | --- |
+| 安装位置 | `/Applications/MiniMax Design.app`，737 MB |
+| Bundle | `com.minimax.hub.global`，版本 `4.0.24`，`osx-arm64`（`Resources/sq.version`，Velopack 打包） |
+| 内部代号 | `hilo`（`@hilo/gateway-bundle`、`HILO_COMFYUI_*`、`window.__HILO_COMFYUI_CONVERTER__`） |
+| userData | `~/Library/Application Support/@hilo/MiniMax Hub Global`（`app.getPath("userData")`） |
+| `app.asar` | 108,804,423 B，sha256 `7d8f0e58875b028a915e08363ac5c0b300c2f23cedbbb32392f7f02c18017175` |
+| `gateway/dist/main.js` | 18,437,227 B，sha256 `ab5cd2d5ce62b067015b9584c22d17f9761518a3ef5b23f49c21a968d6a29a54` |
+| Electron fuses | `EnableEmbeddedAsarIntegrityValidation` **Disabled**、`OnlyLoadAppFromAsar` **Enabled** |
+
+两条关键推论：
+
+1. **改 asar 不会触发完整性校验**，但 `OnlyLoadAppFromAsar=Enabled` ⇒ 必须重打包成 asar，不能换成解包目录
+   （与 LibTV 不同：LibTV 那道坎是 `desktop-entry.json` 的 sha256 清单，见 §4.6 末尾）。
+2. **Design 没有 comfy-cli**：`comfy-cli` 命中 0、`127.0.0.1:8188` 命中 0（`app.asar` 全文扫描，
+   唯一 8188 命中是 SVG 路径坐标）。⇒ 本项目通路 2 的「8188 硬编码」结论**对 Design 完全不适用**，
+   `proxy.py` 也与 Design 无关。
+
+### 6.2 面 A：云端网关劫持（明确不做，仅记录边界）
+
+- 事实：Design 的生成请求走自家云协议（`/api/v1/*` + Vibe DAG + `cloudGateway`），基址
+  `https://design.minimax.cn`，Vibe 在 `https://hailuoai.com`。这不是 ComfyUI 协议，
+  **与 LibTV 的「本机 ComfyUI」劫持点不在同一层**。
+- 既有实现：`~/Documents/Code/MiniMax-Design-Local-Proxy`（git 24 提交，核验到 4.0.24）
+  - 网关双补丁，`transform_id: cloud_gateway_env_v1` 含两个替换点：**cloudGateway 环境变量链** +
+    **`IMAGE_DAG_CREDIT_ESTIMATES` 计费估价归零**（`src/gateway_profiles.py`）
+  - 本机 `127.0.0.1:8787` FastAPI（uvicorn），非接管请求原样透传云端
+  - 远端池与本项目同源：`comfyui.base_urls = 10.203.3.52:8000/8001/8002`，按任务轮询分配，
+    **上传、执行、结果下载始终同一实例**（`config.yaml`，等价于本项目 §11.1 想做但没做的实例亲和）
+  - 能力覆盖：H3 T2V / 首尾帧 / 图音 R2V、图片 t2i、edit、Storyboard DAG、扩图、擦除、
+    360° 全景、Music-3.0 等；产物落 `generated_files/`
+  - 运行痕迹核对：`~/Library/Application Support/MiniMaxDesignLocalProxy/`（`config.user.yaml` 指向三实例、
+    `gateway-profiles.user.json` 记录 4.0.22 的原/补 sha256、`proxy_state.sqlite3` 存任务台账、
+    `logs/minimax_h3_proxy.client.log` 有「接收/复用/拒绝/完成/实例切换」指标）
+- ⚠️ 当前状态：`/Applications` 里的 4.0.24 **是未打补丁的原版**（`gateway/dist/main.js` 仍是
+  `COMFYUI_BACKEND_ORIGIN="http://127.0.0.1:18188"`、原 sha256），8787 代理未运行 —— 与 LibTV 侧
+  「运行副本在 /tmp、原版未打补丁」是同一种现状。
+- **本项目只借鉴其「轮询 + 同实例亲和」的选路做法，不复用 8787 的任何协议转换、云请求或计费补丁。**
+
+### 6.3 面 B：托管 ComfyUI 后端（空白面，本项目可低成本接管）
+
+`Resources/bundled-plugins/comfyui/manifest.json`（v0.2.8）自述：「首次使用会下载官方托管的
+ComfyUI 后端包（后台安装）…之后每次打开节点自动启动后端」。实现全在 `hub/` 三个文件：
+
+| 文件 | 作用 | 关键事实 |
+| --- | --- | --- |
+| `hub/backend-bundle.json` | 后端清单（schemaVersion 3） | `darwin-arm64` **metal** 包 889,457,533 B（装后 1.86 GB），`launchArgs:["--enable-manager"]`；另有 win32 cuda12/cuda13 |
+| `hub/install-backend.py` | 下载/解包/建 venv | 参数 `--info` / `--start` / `--device-target` / `--region`；产出 `install_root/backend/current.json`、`.ready`、venv |
+| `hub/start-backend.py` | 启动托管的真 ComfyUI | 默认端口 **18188**；argv 见下；就绪判据 `GET /system_stats` |
+
+`start-backend.py` 的实际启动命令行（`main()` 实测阅读）：
+
+```
+<venv>/bin/python <ver>/ComfyUI/main.py
+  --port 18188
+  --base-directory <install_root>/userdata
+  --database-url sqlite:///<userdata>/user/ComfyUI.db
+  --enable-cors-header *            # iframe 在按 workspace 分配的 Gateway origin，必须放行跨源
+  --enable-manager                  # 来自 bundle 的 launchArgs
+  [user-launch-args.json 的内容]
+  [--extra-model-paths-config <local-models.yaml>]   # 复用本机已装 ComfyUI 的模型目录
+```
+
+**谁在调用**：`gateway/dist/main.js` 里 `COMFYUI_START_SCRIPT="hub/start-backend.py"`，
+统一走 `run(script, args) → 解析 stdout JSON`；`prepareComfyUiBackend()` 的顺序是
+
+```
+python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --start 并轮询 install-state.json
+  → 循环：probe() 通且 backend-state.json 与 bundle 匹配 → return
+          否则 run("hub/start-backend.py", [...startArgs, (running?"--restart":[])]) → 再 probe
+```
+
+**闸门清单（这就是「兼容」要过的全部门槛）**：
+
+| # | 闸门 | 位置 | 要求 | 远端原生是否满足 |
+| --- | --- | --- | --- | --- |
+| B1 | 后端归属 | `isManagedBackendRunning()`：读 `/system_stats` 的 `system.argv` | 必须含 `--base-directory`，值为**绝对路径**且 ∈ `comfyUiManagedDataDirs()` | ❌ 需伪造 argv |
+| B2 | 忙闲判定 | `backendQueueBusy()`：`/queue` | `queue_running`、`queue_pending` 都是数组 | ✅ |
+| B3 | 运行态数据根 | `getRunningBackendDataRoot()`：同样读 `system.argv` | 与 B1 同源，用于 model-paths 对齐 | ❌ 需伪造 argv |
+| B4 | 状态文件匹配 | `matches2(state, bundle)` | `backend-state.json` 的 `target/version/buildId` 与 `--info` 返回值**三者全等** | ❌ 需写状态文件 |
+| B5 | 安装态 | `bundleInfo()`：`installed = info.alreadyInstalled` | `current.json` 存在且其 `version/target/buildId` 与清单一致，并且 `<install_root>/backend/<directory>/.ready` 是文件；否则**下载 889 MB** | ❌ 只需两个小文件，不需要真 ComfyUI/venv |
+| B6 | `--restart` | `start-backend.py` 在 probe 通时接 `--restart`，先 `stop_managed_backend()` | 会按 pid 杀进程 | ⚠️ 反代场景需拦 |
+| B7 | 画布选择器 | `/api/v3/capabilities?source=model` 返回 `workflowId / installed / selectable / readiness / category` | 由前端 workflow 清单 + readiness 计算 | 🔶 未验证 |
+
+**最小信任链（2026-12-28 静态阅读已查清，尚未真 app 实测）**：
+
+1. `pluginDataDir("comfyui")` = `$HUB_PLUGIN_DATA_DIR` 或 `~/.hub/plugin-data/comfyui`
+   （`hubRoot()` 默认 `~/.hub`；不是 app userData）。
+2. `comfyUiManagedDataDirs()` 的首个候选固定是 `<controlRoot>/userdata`；
+   只要 `/system_stats.system.argv` 里的 `--base-directory` 填这个绝对路径，B1/B3 即通过。
+3. `install-backend.py --info` 的 `alreadyInstalled` 要求
+   `current.json` 的 `version/target/buildId` **精确等于**内置清单当前值：
+   `0.1.15` / `darwin-arm64` / `build-20261113085225`，且
+   `<install_root>/backend/<directory>/.ready` 存在（`directory` 缺省回退 `version`）。
+4. `prepareComfyUiBackend()` **先 probe 也不会跳过** `python.ensureEnv("comfyui")` 与 `--info`；
+   但这两个过了之后，循环开头 `probe() && matches2(state, bundle)` 成立即 return，
+   **不会调用 `start-backend.py`，也就不需要 backend venv、ComfyUI 源码或 1.86 GB 解包**。
+   `ensureEnv` 是插件脚本自己的 Python venv（用于跑 `install/start-backend.py`），
+   与 backend venv 不是同一个；该插件没有 `requirements.txt`，通常只需一个空 venv。
+5. `backend-state.json` 由真 start 脚本写出的形状为
+   `{pid, port, version, target, buildId, installDir, ...}`；`matches2` 只读其中三个版本字段。
+   `pid` 应填反代进程，供停止/归属路径使用（该路径另有存活性与 owner 判定，🔶 未逐项实测）。
+6. 因此最小伪装 = **18188 反代（含 `/system_stats` 的 argv 改写）+ `current.json` + `.ready`
+   + `backend-state.json`**，不需要改 `app.asar` 或 `gateway/dist/main.js`。
+
+**与 LibTV 的关键差异**：B1 是**唯一**的运行时指纹校验，且只校一个 `--base-directory` 字符串；
+没有 HMAC、没有 bootstrap、没有 challenge/绑定、没有 history 键集/权限/nlink 不变量。
+⇒ 面 B 的替身是「18188 HTTP/WS 反代 + 一处 `system.argv` 改写 + 三个本地状态文件」，
+而不是第二个 shim，更不是协议转换器。
+
+三个附带事实：
+
+- 画布的 `comfyui_local` 后端是**通用** ComfyUI（`BACKEND_COMFYUI_LOCAL="comfyui_local"`），
+  不等于 LibTV 的 MiniMax H3 私有 fork；`minimax_h3_fl2va` / `h3-lite` 在 `app.asar` 里命中 0，
+  Design 的 H3 是**云端模型**（`MiniMax-H3-Max`、`MiniMax-H3-Max-Turbo`，`backend: minimax_v3`）。
+- 插件态目录 `~/.hub/plugin-data/comfyui/` 当前只有 `userdata/models/` 与
+  `local-models-config-cache*.json`，**没有 `backend/`、`backend-state.json`** ⇒ 托管后端从未安装；
+  这正好是伪造安装态的干净起点。
+- Design 也有一个 headless「工作流编译器」：`ComfyUiWorkflowCompilerService` 用
+  `window.__HILO_COMFYUI_CONVERTER__.convert(...)` 在离屏窗口里编译图（空闲超时可配
+  `HILO_COMFYUI_COMPILER_IDLE_MS`），与 LibTV 的 `canvas-headless-bundle.cjs` 是同类机制。
+
+### 6.4 与 LibTV 的同构对照
+
+| 维度 | LibTV 1.1.21 | MiniMax Design 4.0.24 |
+| --- | --- | --- |
+| 本地推理载体 | 私有 ComfyUI fork（`local-h3/`），权重由官方下发 | 官方托管 ComfyUI bundle（889 MB，metal/cuda），权重自备 |
+| 启动者 | 主进程 spawn `python_embeded/python.exe` | `hub/start-backend.py`（由 gateway 调） |
+| 端口 | 随机（attestation 上报） | **固定 18188** |
+| 就绪判据 | bootstrap + fd3 attestation + challenge + `/system_stats` 四闸 | 仅 `GET /system_stats` |
+| 防伪 | HMAC 全链路（报告/连接/每请求） | **无**；只有 `system.argv --base-directory` 归属校验 |
+| 改 asar 的代价 | 11 处门禁补丁 + web chunk 平台闸 + `desktop-entry.json` 二次摘要 | 4.0.24 **未启用 asar 完整性校验**；改 `gateway/dist/main.js` 仅需保持 sha256 台账 |
+| 提交层 | LibTV 内部编译 graph 直连 `/prompt` | 云协议 `/api/v1/*`（面 A，**不做**）或插件内 ComfyUI 协议（面 B，**目标**） |
+| 产物回流 | `ic()` 三条不变量 + delivery 到 `resources/` | 面 A 落 `generated_files/`（不做）；面 B 的 iframe 预览走 `/view`，画布回流另见 L2 |
+| 远端池 | 10.203.3.52:8000-8002 | 同 |
+| 多实例选路 | 🔶 §11.1 未实现 | ✅ 已有（轮询 + 同实例上传/执行/下载 + 实例切换指标） |
+
+> 反向可借鉴项：Design 侧已经跑通的「同实例亲和（上传→执行→下载）」正是本项目 §11.1 的最大短板，
+> 且它的实现比本项目设想的「`/queue` + `vram_free` 选路」更简单——按任务轮询分配即可满足单机单人场景。
+
+### 6.5 唯一路径：把 18188 变成「Design 托管的本地 ComfyUI」
+
+不做面 A 的协议转换，也不合并两个项目。分两层验收，**L1 是 L2 的前置**：
+
+| 层 | 范围 | 需要的东西 | 状态 |
+| --- | --- | --- | --- |
+| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🔶 静态结论，未真 app 实测 |
+| **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 尚未调研 |
+
+实施要点（候选设计，不是已实现）：
+
+- **协议零改写**：不碰 `/prompt`、graph、`/history`、`/view` 的业务内容；只改写
+  `GET /system_stats` 的 `system.argv`（其余字段透传），并正确处理 CORS 与 WebSocket Upgrade。
+  这与 LibTV shim 的「图不改写」原则一致，但比它少掉全部 guardian/history 归一化逻辑。
+- **实例亲和是硬要求**：ComfyUI 的 `history`/`view`/`ws` 是实例本地的，必须把 `prompt_id`
+  （以及 WS 的 `clientId`）绑定到同一上游；上传、提交、轮询、下载不能跨实例。
+  可直接借鉴 8787 项目已验证的「轮询分配 + 同实例亲和」，不必先抽公共库。
+- **避免走到 spawn 分支**：先由人/`ctl` 把反代常驻在 18188，再打开 Design。
+  若 probe 不通或 state 不匹配，gateway 会调用 `start-backend.py`；probe 通但要切版本时还会带
+  `--restart`，其 `stop_managed_backend()` 会按 pid 结束进程（B6）。反代的 pid 与 state 需要自洽，
+  且在真后端已占用 18188 时拒绝接管。
+- **版本漂移**：`current.json` 与 `backend-state.json` 的 `target/version/buildId` 必须跟
+  `backend-bundle.json` 走；Design 或插件升级后先重新核对这三个值，再谈链路回归。
+
+### 6.6 需拍板
+
+| # | 问题 | 现状 | 建议 |
+| --- | --- | --- | --- |
+| 1 | 验收边界是 L1 还是必须到 L2 | 用户表述是「把局域网 ComfyUI 伪装成本地来用」；L1 已能让插件编辑器使用远端卡，L2 才涉及画布模型与产物回流 | 先做 L1 并真 app 验证，再按实际使用需要决定是否攻 L2 |
+| 2 | 反代代码放哪 | 本项目已有 `runtime/proxy.py`（纯 TCP，服务 8188）与 `runtime/shim.py`（HTTP/WS + 归一化） | 放本项目 `runtime/`，作为独立的 18188 伪装层；不复用 8787 的 FastAPI/任务台账 |
+| 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
+| 4 | 18188 常驻方式与端口冲突 | 目前无任何后端监听；真装托管后端后会占用该端口 | 反代启动前探测 `/system_stats` 的 argv，确认不是自己的伪装就退出并提示 |
+| 5 | 多实例策略 | 本项目 §11.1 未实现；8787 侧已有轮询 + 亲和 | 首版直接采用轮询 + `prompt_id/client_id` 亲和，不做 VRAM 选路 |
