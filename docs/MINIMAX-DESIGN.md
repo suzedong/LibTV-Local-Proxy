@@ -27,6 +27,14 @@ Design 与 LibTV 两条通路（`LibTV-DESIGN.md` §2.1）互不相干：不同�
 HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只用于内部选路与响应改写，
 转发仍保留原始 `self.path`。远端会对 `Sec-Fetch-Site: cross-site` 返回 403 空响应，
 因此 HTTP 与 WS 上游请求都剥离该头，浏览器侧 CORS/PNA 响应头由代理补齐。
+普通请求不自动重试或故障转移；流式 `/view` 若上游提前 EOF，代理按剩余 `Content-Length`
+检测截断并关闭客户端连接，响应头已发出后不再尝试补写 502。
+
+`GET /system_stats` 另有就绪缓存：成功响应保存 5 s；过期后仍立即返回最后成功体并由
+单飞后台任务刷新，冷启动则并发请求三台、采用首个 200 且可解析的响应（总等待预算 8 s）。
+成功体原子持久化到 `~/.hub/plugin-data/comfyui/system-stats-cache.json`，进程重启后可直接
+复用。缓存的是已完成 argv 重写的响应体，不改变 client/prompt/history 的实例亲和。
+`design-up` 使用 `spawn_detached()` 独立会话启动，并在 15 s 内轮询启动后的 stats。
 
 ---
 
@@ -51,7 +59,9 @@ bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号�
 `managedBy=libtv-local-proxy` 的 `current.json/.ready`，始终保留 `userdata/`。
 
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
-亲和映射只在内存，且不聚合 `/queue`、不复制上传；当前承诺边界是单 Design 编辑器/单 client。
+client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
+代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。它仍不聚合 `/queue`、不复制上传，
+当前承诺边界是单 Design 编辑器/单 client。
 
 ---
 
@@ -106,7 +116,7 @@ gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读
 但三台远端 `/object_info` 只读核对显示，新增 13 项初次只有 Music 3、Qwen Image int8 edit、
 H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
 **7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体仍缺 5 个文件。
-不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `LibTV-RESEARCH.md`。
+不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
 
 ---
 
@@ -116,16 +126,38 @@ H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/
 ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 调用
 `/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 直达成功：一次 `POST /prompt`
 到 `10.203.3.52:8001`，远端 `success`，`/view` 下载后在 v3 画布物化 MP4 并创建视频节点。
-这验证了 direct run 全链，不代表画布箭头的 ack 断链已修复，也未验证 I2V/R2V/LoRA。
-请求号与现场证据见 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
+这验证了 direct run 全链，但未验证 I2V/R2V/LoRA。后续复验中，`/open` 曾超时但同节点
+延迟回 ack；一次箭头先遇 `CANVAS_V3_REVISION_CONFLICT`，重载后的干净点击已成功提交
+`generation.start`（rev 17→18），却又在 `backend.begin` 因 18188 就绪探测失败、
+启动脚本报“端口被其他程序占用”而终止，未到 workflow `/run` 或 `/prompt`。
+因此旧的“已确认没有 `pluginOpenRequest` 消费点”仍只是待复验假设；详见
+`MINIMAX-DESIGN-RESEARCH.md` §2。
+请求号与现场证据见同文 §1.6。
 
 ---
 
 ## 7. 判据与测试（原 `LibTV-DESIGN.md` §9 表的 Design 行）
 
-| 现有 | 覆盖 | 缺口 |
-| --- | --- | --- |
-| `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；28 个模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，桌面依赖缺失为空 | 26 个依赖的本地 marker 只用于桌面预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证；新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样，且 6 个 BF16 变体仍缺远端权重 |
+**自动化与实测**
+
+- `test_design_proxy.py` ✅ 16 项（2026-12-28 晚）：安装态哈希/幂等/漂移拒绝/安全清理、
+  argv 改写（含 `/api/system_stats`）、`/system_stats` 就绪缓存（5 s TTL、过期先返旧体 +
+  单飞刷新、冷启动三台取首个 200、磁盘恢复）、client/prompt/file/name 亲和与重启恢复、
+  CORS/PNA、跨站头剥离、HTTP/WS 假上游往返、流式 `/view` 提前 EOF 时关闭连接且代理存活。
+- 安装链：28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、
+  双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 marker、幂等与只删自有文件。
+- 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、
+  `ready` 和桌面依赖状态见 §5，不在此重复。
+
+**缺口**
+
+- 26 个依赖的本地 marker 只用于桌面预检；实际采样已由一次 T2V internal direct run 证明，
+  但不能外推到其他图。
+- fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑。
+- 画布卡片 `/run` 的 ack 断链仍在；direct run 的 `/prompt`、远端 success、`/view`、
+  MP4 物化和 v3 视频节点回流已验证，详见 §6 与调研文档 §2。
+- I2V/R2V/LoRA、多 client `/queue` 聚合与混合素材仍未验证。
+- 新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样；6 个 BF16 变体仍缺远端权重。
 
 ---
 

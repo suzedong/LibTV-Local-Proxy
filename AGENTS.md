@@ -7,7 +7,8 @@
 
 - `docs/LibTV-DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
   **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 LibTV-RESEARCH §7**，别两处都写。
-  §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 才是还能做的（当前只剩 §11.4/11.5/11.6/11.8/11.10）。
+  §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 是还能做的；当前未收口的是
+  §11.2（GUI 无并发入口）、§11.4/11.5/11.6/11.8/11.10，其中 §11.10 为 ⚠️/🔶 混合。
 - `docs/MINIMAX-DESIGN.md` — **MiniMax Design 是第三条线，不属于下面两条通路**：18188 反代、28 个 template
   安装链、桌面依赖预检、自己的状态根 `~/.hub/plugin-data/comfyui/` 与清理闸门。改 `runtime/design_proxy.py`、
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
@@ -37,7 +38,7 @@ MiniMax Design（`127.0.0.1:18188` → 同一批远端）是**独立第三条线
 受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
 受管 proxy 副本  local-h3/proxy/{proxy,shim}.py                ← LaunchAgent 跑这份，不是仓库那份（TCC）
 上游集群 sidecar  local-h3/shim-upstream.json                   ← 缺省即用内置三实例（8000/8001/8002, vram_free）
-亲和表          local-h3/shim-routes.json                      ← prompt/client/artifact/assets 归属 + 已回写命名空间（0600）
+亲和表          local-h3/shim-routes.json                      ← prompts/clients/artifacts/assets/graphs + 已回写命名空间（0600）
 任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
 事件流 / 主进程日志  ~/Library/Application Support/LibTV/logs/
                     （h3-shim.log、h3-proxy.log、h3-shim.err.log 与主进程 main*.log **同一目录**；
@@ -51,11 +52,12 @@ MiniMax Design（`127.0.0.1:18188` → 同一批远端）是**独立第三条线
 ```
 python3 ctl.py doctor [--json]      # 体检，有 ERR 则 exit 1；末尾直接告诉你能不能安全重部署
 python3 ctl.py status  [--json]     # 进程 / 端口 / 副本 / attempt 台账 / 日志体积
-python3 ctl.py tail    [--src shim,proxy,main --since 30m --level warn --attempt N --follow]
+python3 ctl.py tail    [--src shim,proxy,main,design --since 30m --level warn --attempt N --follow]
 python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
-python3 ctl.py snapshot [--src shim,proxy,main --since 30m --level warn --events N --inspect N --json]
-python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + 合流时间线 + 1-9 钻取（有 ERR 则 exit 1）
-python3 ctl.py smoke [--since 4h --attempt N --json]
+python3 ctl.py snapshot [--src shim,proxy,main,design --since 30m --level warn --events N --inspect N --noise --json]
+python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
+                                    #   + n 折叠/展开心跳与高频轮询 + f 切到 design（Design 视图收起 LibTV 明细；有 ERR 则 exit 1）
+python3 ctl.py smoke [--since 3h --attempt N --json]  # --since 默认 3h；要覆盖最近 4h 可显式传 4h
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
                        #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
 python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--allow-parallel] [--json]
@@ -66,11 +68,21 @@ python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [-
                        #   --allow-parallel 只松我方 assert_no_running，别指望真能并行。
                        #   它只触发 + 追终态，契约判定仍是 smoke —— 闭环就是 generate → smoke
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
-python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
+python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once] [--refresh 10] [--dry-run]
+                       # 一键：通路 2 端口齐了 / 补丁副本在跑了就跳过，缺什么补什么，然后直接进 TUI
+                       #   常驻 proxy 副本过期（doctor 的「常驻 proxy 副本 == 工作区」）会自动同步 + 重启服务，
+                       #   不必再手工 install-service --force
+                       #   （不 pkill shim、不 spawn shim；/Applications 原版在跑时会拒绝，避免 open 只激活原版）
+python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait SEC] | rollback [--purge …]
+                       # launch/start 的 --wait 只等 shim（默认 0 = 不等）；主进程发现窗口约 180 s
 python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
 ```
 
-写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）。
+`ctl.py start` 另装了一个 macOS 命令 `libtv-h3`（`~/.local/bin/libtv-h3`，参数直接透传给 `start`）；
+它只是 `python3 ctl.py start` 的薄包装，仓库改名/挪位置后改 `LIBTV_H3_ROOT`（或重装那个脚本）。
+
+除 `start` 外，写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）；
+`start` 默认进入 TUI，目前只有 `--dry-run`，没有 `--json`。
 
 ## 硬规则（违反 = 破坏运行中的环境，代码里已有断言）
 
@@ -89,7 +101,7 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 ## 契约红线（改 `runtime/shim.py` 前必须过一遍，完整见 LibTV-DESIGN §3）
 
 - bootstrap = 56 B（`"H3B1"` + u32BE generation + 16B instance + 32B secret）；attestation 走 **fd 3**，且必须 `close(3)`。
-- attestation payload 键序 = `uf` 排序、紧凑 JSON、与主进程重序列化**逐字节相等**；`nodes` 按 UTF-8 字节严格升序且 ⊇ 29 个 requiredNodes。
+- attestation payload 键序 = `uf` 排序、紧凑 JSON、与主进程重序列化**逐字节相等**；`nodes` 按 UTF-8 字节严格升序且 ⊇ 28 个 requiredNodes。
 - challenge 响应 **body 必须为空**，凭证在响应头；签名请求被钉在同一 keep-alive socket → 必须正确回 `Content-Length`。
 - 转发前剥掉 6 个 `X-LibTV-H3-*` 签名头；`/system_stats` 只改 4 个字段（os / embedded_python / pytorch_version / devices）。
 - history：产物项键集**恰好** `{filename, subfolder, type}`（远端多带 `id`/`metadata` → 每次轮询被拒、任务永远 running）；`outputs` 键 ⊆ `{92} ∪ LoadVideo 节点`。
@@ -119,10 +131,13 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）；
   **只改 shim 不用 `--deploy`** —— `--deploy` 是覆盖 app 副本里的 asar，运行中的副本会被闸门拒。
   改完 `shim.py`/`proxy.py` 还要 `python3 ctl.py install-service --force`：通路 2 的 LaunchAgent 跑的是受管副本（TCC）。
-- 任何改动后：7 个测试套件（含第三条线的 `test_design_proxy.py`，它自己用临时目录隔离 `HUB_PLUGIN_DATA_DIR`）+ `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 任何改动后：7 个测试套件（含第三条线的 `test_design_proxy.py`，它自己用临时目录隔离
+  `HUB_PLUGIN_DATA_DIR`）+ `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
-  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 触发那一步用 `ctl generate`
+  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 当前 smoke 仍把单次
+  `h3-observation-failed{failures:1}` 计为失败（已知收尾超时误报，见 LibTV-DESIGN §7/§12#3）；
+  触发那一步用 `ctl generate`
   （要辅助功能授权、项目画布已打开；它会在 Return 前逐闸校验，闸没过就不会提交）。
 
 ```
@@ -149,13 +164,13 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
 - `verify_patch` 里「受管 python.exe == 工作区 shim.py」的 DRIFT **不是补丁漂移**，不阻断 `ctl build`
   （build 末尾的 `deploy_shim` 就是消除它的）；把它算进漂移会让「改 shim → build」这条路径死锁。
 - 远端 `vram_free` 低 **≠** 这张卡不能用：实测 `:8001` 只剩 1.06 GB free，钉死它（sidecar `policy=fixed`）
-  仍跑通一个 H3（attempt #21，2m36s，smoke 0 提醒），跑完再探那张卡有 22.38 GB free（驻留被释放）
+  仍跑通一个 H3（attempt #21，台账跨度 2m41s，smoke 0 提醒），跑完再探那张卡有 22.38 GB free（驻留被释放）
   —— 那 22.9 GB 是上次跑过模型留下的权重，新任务会把它换出。`_pick` 按 `vram_free` 排序只是偏好，**别加显存地板**（会把可用卡误剔）；
   两条通路共用同一批 4090。
 - `shim-upstream.json` 只在 shim 启动时读一次（`_apply_upstream_config()` 由 `main()` 调）→ 改或删 sidecar 之后
   必须 `ctl down --shim`（0 running 才允许）重载才生效，别指望运行中的 shim 重新读配置。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
-- `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配，且被补丁 #4 放行的 `GetVideoComponents` 会额外产生输出项。
+- `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配；outputs 允许集对 `LoadVideo`/`GetVideoComponents` 的放行还会让它们额外产生输出项（LibTV-DESIGN §3.6）。
 - `ctl up` **不能**用 `nohup … &`：那只挡 SIGHUP，proxy 仍在调用方进程组里，AI 的 Shell 一收尾就被整组杀掉
   （症状：当场三端口在听、几分钟后 `doctor` 又报没在听；pid 4531 / 42093 两次都这样）。
   常驻启动一律走 `ctl.py spawn_detached()`（中间进程 `os.setsid()` 后 fork，自己立刻退出）。

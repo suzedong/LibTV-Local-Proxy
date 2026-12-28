@@ -428,6 +428,10 @@ runtimeGeneration, promptId, graphDigest, fileName])` 做完成凭证，因此 f
 
 ### 部署 / 复现步骤
 
+> 以下是 2026-12-28 初次打通时的手工记录，**不是当前操作手册**。现在部署 shim 统一走
+> `python3 ctl.py build`（含动态路径、备份和 0 running 闸门），见 `LibTV-DESIGN.md` §8.2；
+> 不要直接照抄下面的固定版本路径和 `pkill`。
+
 ```
 # 1) 部署 shim（python.exe 是脚本 + shebang，非真二进制）
 { printf '#!/usr/bin/python3\n'; cat runtime/shim.py; } \
@@ -673,17 +677,13 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 | `H3_TARGET_NOT_LOCAL_NODE` | 重试指向了非本地 H3 节点 |
 | 上传后提交即失败（无 running 任务） | `/upload/image` 响应顶层键或 `asset` 键集不合法（原生多带 `asset.preview_url`） |
 
-## 5. 下一步可做的验证实验
+## 5. 后续仍开放的验证实验
 
-- 让 shim 支持**并行多 attempt**（多命名空间同时回写）与队列选路（8000/8001/8002 按 `vram_free`）
-- 伪造 `state/runtime.json`（schema 见本文「画布选本机 H3 模型：选择器逆向」末段），看能否把模型管理页从「补丁恒 ready」升级为自洽状态
-- ~~图生视频链路（`MiniMaxH3ReferenceToVideo` + `/upload/image`）跑通与否尚未验证~~
-  → **已验证，i2v / r2v 双轮全绿**，见 §4.7「图生视频链路验证」
-- ~~补齐 `flf2v`（首尾帧，2 张输入图）~~ → **已验证全绿**，见 §4.7「flf2v（首尾帧）验证」
-- ~~带 `ref_videos` / `ref_audios` 的 r2v 混合参考形态~~ → **全部实链验证**：
-  `ref_videos` + 视频自带音轨（`ref_video_audios`）、`libtv-ref-image-N` 溢出（3 图）、
-  独立 `ref_audios`（`LoadAudio`，m4a/AAC）均通过，见 §4.7
-- 把 shim 的产物回写改成流式（大文件时 `/view` 全量 read 会占内存）
+- 伪造 `state/runtime.json`（schema 见本文「画布选本机 H3 模型：选择器逆向」末段），看能否把模型管理页从「补丁恒 ready」升级为自洽状态；触发条件见 `LibTV-DESIGN.md` §11.4。
+- 把 shim 的产物回写改成流式（大文件时 `/view` 全量 read 会占内存），见 `LibTV-DESIGN.md` §11.5。
+
+已完成的实验不再在这里保留待办：多实例选路、实例亲和与并发回写见 `LibTV-DESIGN.md` §11.1–§11.2；
+i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ## 6. MiniMax Design 兼容调研（已分册）
 
@@ -695,7 +695,7 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 
 ## 7. 验收时间线（真实生成台账，#16–#23）
 
-原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 DESIGN，过程在这里**。
+原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
 - 台账跨度 = `deliveredAtMs - createdAtMs`（**含**交付落账，不等于模型推理耗时）；
 - 产物 = 命名空间目录内那唯一一个文件，`sha` 取前 8 位，与事件 `output.backfilled` 对得上。
@@ -711,12 +711,15 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 | 22 | 2m56s | 4 | `route.selected{reason:"ws"}` → `:8001` | 4,400,855 / `dc5b1d10` | `视频_13.mp4` |
 | 23 | 2m47s | 4 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001` | 4,168,601 / `d241bede` | `视频_14.mp4` |
 
-八次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空，`ctl smoke` 逐次复核过。
+八次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。八次均跑过 `ctl smoke`；
+#22/#23 因收尾单次 `h3-observation-failed` 被当前失败码规则判 ❌，其余逐次通过。该误报口径尚未拍板，
+见 `LibTV-DESIGN.md` §7 与 §12#3。
 
 **能从这张表读出来的**：
 - 显存不是可用性判据。#21 提交前 `:8001` 只剩 1.06 GB free，照样跑通；跑完再探变成 22.38 GB（那 22.9 GB 是上一次模型的驻留，会被换出）。
 - #22→#23 是**同流同卡**的直接证据：`vram_free` 排序本会把第二次挪去刚空出来的 `:8000`，实际按工作流签名留在了 `:8001`。
-- **速度收益判不了**。跨度在 2m36s–3m47s 之间晃，#23（热）比 #22（冷）只快 9 s，比 #21（跨实例冷）还慢 6 s。
+- **速度收益判不了**。跨度在 2m36s–3m47s 之间晃，#23 比 #22 只快 9 s，比 #21 还慢 6 s。
+  三次都落在 `:8001`，且没有独立的权重温度证据，因此不能把 #21/#22 直接标成「冷」、#23 标成「热」。
   远端排队、权重换入换出、成片大小（2.5 MB vs 8.5 MB）都在动，n=2 撑不起任何结论。
   要量化得固定提示词与档位、同一时段交替跑冷/热各若干次 —— 目前没做。
 - `gen` 列就是受管 shim 的 `generation`：1→2 是 N1 部署、2→3 是 sidecar 重载、3→4 是 sticky 部署。

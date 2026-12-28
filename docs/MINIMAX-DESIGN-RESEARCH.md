@@ -1,6 +1,6 @@
 # MiniMax Design 调研与现场记录
 
-> 日期：2026-12-28 · 状态：调研已收敛；画布 `/run` → `/prompt` 的断点仍未收口
+> 日期：2026-12-28 · 状态：调研已收敛；画布 `/run` → `/prompt` 的断点仍 REOPENED
 > 配套规格：`MINIMAX-DESIGN.md`（L1/L2 契约、运维入口、当前状态与判据）；本文只放调研、取证、逐次复验与调试过程。
 > 来源：`LibTV-RESEARCH.md` 原 §6（6.0–6.6 → 本文 §1.1–1.7）与原 `docs/debug-design-session-binding.md` 全文（→ 本文 §2）。
 > 后续新取证写本文；稳定结论回写 `MINIMAX-DESIGN.md`，别两处重复。
@@ -11,6 +11,8 @@
 
 > 起因：`本项目要兼容 MiniMax Design`。本节只记录**事实与边界**，不写实现规格；
 > 结论先行，其次取证，最后给可选路径与需拍板项。
+> **已落地的规格、运维入口与判据在 `MINIMAX-DESIGN.md`**（12-28 从 `LibTV-DESIGN.md` §8.7 拆出）；
+> 本节保留调研、请求号与逐次实测，别把规格再抄回来。
 >
 > **定位约束（2026-12-28 用户明确）**：本项目**不做协议转换代理**，不接管 Design 的云 API /
 > Vibe DAG / 计费估价，也不把它翻译成 ComfyUI 协议；目标只有一个——
@@ -167,10 +169,10 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 | 提交层 | LibTV 内部编译 graph 直连 `/prompt` | 云协议 `/api/v1/*`（面 A，**不做**）或插件内 ComfyUI 协议（面 B，**目标**） |
 | 产物回流 | `ic()` 三条不变量 + delivery 到 `resources/` | 面 A 落 `generated_files/`（不做）；面 B 的 iframe 预览走 `/view`，画布回流另见 L2 |
 | 远端池 | 10.203.3.52:8000-8002 | 同 |
-| 多实例选路 | 🔶 §11.1 未实现 | ✅ 已有（轮询 + 同实例上传/执行/下载 + 实例切换指标） |
+| 多实例选路 | 调研时 🔶 §11.1 未实现；现已 ✅ 落地（见 `LibTV-DESIGN.md` §11.1） | ✅ 已有（轮询 + 同实例上传/执行/下载 + 实例切换指标） |
 
-> 反向可借鉴项：Design 侧已经跑通的「同实例亲和（上传→执行→下载）」正是本项目 §11.1 的最大短板，
-> 且它的实现比本项目设想的「`/queue` + `vram_free` 选路」更简单——按任务轮询分配即可满足单机单人场景。
+> 调研时的反向借鉴项：Design 侧已经跑通的「同实例亲和（上传→执行→下载）」曾是本项目 §11.1 的最大短板。
+> 该短板随后已由 LibTV 侧的多实例选路与实例亲和补齐；本段保留当时的判断。
 
 ### 1.6 唯一路径：把 18188 变成「Design 托管的本地 ComfyUI」
 
@@ -281,8 +283,9 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   `hub-bootstrap.js` 只有在 iframe URL 带 `hubWorkflowRequestId` 时才加载/排队并 POST
   `/api/comfyui/commands/{requestId}/ack`。两个命令 UUID 在 gateway 日志中均无对应 ack；最后一次
   插件 iframe `index.html` 加载是 06:39:13Z，早于 07:57:45Z 和 08:03:50Z 两次尝试。
-  **结论：当前 `/run` 的断点是“focus 消息没有被翻译成 v3 插件编辑器打开/工作流加载请求”，
-  不是 `/prompt` 关联错误；补 `session_id` 只能改变投递目标，不能单独修复断链。**
+  **当时结论：`/run` 卡在“focus 消息没有被翻译成 v3 插件编辑器打开/工作流加载请求”，
+  不是 `/prompt` 关联错误。该“无消费点”判断已在 2026-12-28 复验后降级为 INCONCLUSIVE：
+  同一节点延迟加载并回 ack，需先排除挂载/视口/session 和画布 revision，不能直接按此结论改 app。**
   若改 app，最小修补点是在 v3（或 workspace 适配层）订阅该请求并调用 viewer fullscreen store
   的 `enter(nodeId, pluginOpenRequest, presentation)`；若只修我方自动化，可走
   `POST /api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 的
@@ -366,7 +369,25 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   H.264 + AAC，5.167 s），v3 document revision 22 出现对应视频节点。
   注意：`runtimeSessionId` 在该路径只作非空台账关联，不校验 opencode session；若从
   `HILO_COMFYUI_HOST_SESSION` 取值，必须解析其中 JSON 的 `id`，**不能把整个含 secret 的值放进
-  URL**。这次没有验证 I2V/R2V，也没有修复画布卡片箭头的 `pluginOpenRequest` 断链。
+  URL**。这次没有验证 I2V/R2V，当时也没有修复画布卡片箭头的打开/运行链。
+- 2026-12-28 复验画布入口：`/open(open_editor=true)` 90 s 等待 loaded 超时；随后一次获授权的
+  箭头点击在 `generation.start` 遇到 `CANVAS_V3_REVISION_CONFLICT`，没有进入 workflow `/run`
+  或 Design `POST /prompt`。但此前 `/open` 创建的同一节点后来完成资源加载并在 12:11:01Z 回 ack，
+  因此“v3 完全没有 `pluginOpenRequest` 消费者”的旧结论过强，已降级为待排除延迟挂载、视口和
+  renderer session 问题。
+- 重载项目后又获授权进行了一次干净箭头复验：`generation.start` 成功提交并使 canvas
+  rev 17→18，未再出现 409；任务 `tsk_66fdc1a10f88` 却在 `backend.begin` 失败，
+  报 `LOCAL_MODEL_PREPARATION_FAILED` / `端口 18188 被其他程序占用`，没有到达
+  workflow `/run`、插件 ack 或 Design `POST /prompt`。gateway 的 `/system_stats`
+  探测超时为 10 s；proxy 随后记录两次 broken pipe，而稍后同一接口 200 且 argv 正确。
+  只读采样又在 Mac 直连 8000 时测得 `/system_stats` 17–23 s，证实上游路径本身有抖动；
+  代理对该接口无缓存/换实例且 upstream 超时 300 s，而 gateway 只等 10 s。SSH 22 超时，
+  尚未区分远端 stats 采集与网络问题。已在工作区实现 5 s stats 缓存、stale 立即返回 +
+  单飞后台刷新、冷启动并发首成功及磁盘恢复；Design 14/14，其余 6 个测试文件与 doctor
+  通过，但最终 guardian 两次在真实 keep-alive stats 检查失败（此前完整一轮曾通过）。
+  已通过 `design-down/up` 部署到 PID 10346，stats 约 12 ms 返回；部署后未再点击。
+  继续验证旧的 `pluginOpenRequest → enter` 假设仍需新的一次性点击授权。详见
+  本文 §2。
 - 若 18188 未监听，Design 会从「无法访问」转到约 0.83 GB 的后端下载/更新提示；这不是下载授权，
   不要点「立即更新」，先恢复代理并确认 `design-status` 的 argv/base-directory 与状态文件。
 
@@ -374,11 +395,11 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 28 个官方 installs、派生图冻结与 26 个唯一依赖预检；真实 fal LoRA 已同时部署到远端共享目录和 Mac 桌面检查根，最终 28 项全部 installed/selectable/ready、桌面依赖缺失为 0。补入两个 Qwen int8 权重后仍有 6 个 BF16 变体缺远端权重，不能凭 ready 认定可生成。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。画布卡片两次 `/run` 未到 `/prompt`，断点是 `pluginOpenRequest` 在 `resource_v3` 无人消费；未定向广播是次要问题，补 `session_id` 不足以修复 | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若修 UI 链，在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 与新增图片/音频尚未做生成验证，不要把 readiness 当生成成功 |
+| 1 | 验收边界是 L1 还是必须到 L2 | L1/L2 已完成 28 个官方 installs、派生图冻结与 26 个唯一依赖预检；真实 fal LoRA 已同时部署到远端共享目录和 Mac 桌面检查根，最终 28 项全部 installed/selectable/ready、桌面依赖缺失为 0。补入两个 Qwen int8 权重后仍有 6 个 BF16 变体缺远端权重，不能凭 ready 认定可生成。一次 T2V internal direct run 已验证 `/prompt`、远端 success、`/view`、MP4 物化与 v3 视频节点回流。早期画布卡片两次 `/run` 未到 `/prompt`；复验出现过 409 revision conflict 和延迟 ack；干净点击已通过 generation.start，却又在 backend.begin 因就绪探测失败/18188 占用终止，尚未到 workflow `/run`，`pluginOpenRequest` 无消费点仍为 INCONCLUSIVE | 自动化可走 `runForRuntimeSession` 直达编译/排队，但仍是真实生成入口，必须逐次获授权；若干净复现仍断在该事件，再考虑在 v3 适配层接通 `pluginOpenRequest → enter`。I2V/R2V/LoRA 与新增图片/音频尚未做生成验证，不要把 readiness 当生成成功 |
 | 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |
-| 5 | 多实例策略 | 首版已采用轮询 + `prompt_id/client_id/filename` 内存亲和，不做 VRAM 选路 | 单 client 边界可用；多 client 队列聚合留到真出现需求时 |
+| 5 | 多实例策略 | 首版采用轮询 + `prompt_id/client_id/filename` 内存亲和；后续已增加 `router-routes.json` 持久化与重启恢复（见 `MINIMAX-DESIGN.md` §2），不做 VRAM 选路 | 单 client 边界可用；多 client 队列聚合留到真出现需求时 |
 
 ---
 
@@ -387,13 +408,103 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 > 原 `debug-design-session-binding.md` 全文并入（12-28），标题整体降一级；状态与证据路径保持原文。
 > 后续复验直接追加在本章，不再另开文件。
 
-- **Status**: [OPEN]
-- **progress_status**: root-cause-located
+- **Status**: [REOPENED]
+- **progress_status**: stats-cache-deployed-awaiting-arrow-retest
 - **Issue**: Design 4.0.24 workspace gateway 的 ComfyUI `/run` 两次均 `delivered=true` 并创建节点草稿，但 90 秒后等待队列超时；可见 resource_v3 画布未打开 ComfyUI 编辑器，18188 未收到新 `/prompt`。
 - **Evidence Source**: gateway 日志、asar 静态调用链、ComfyUI `hub-bootstrap.js`、canvas SQLite（只读）、既有 18188/远端观察。
 - **Evidence Dir**: `/tmp/libtv-design-debug/design-session-binding`
 - **NDJSON**: `/tmp/libtv-design-debug/design-session-binding/trae-debug-log-design-session-binding.ndjson`
 - **Env**: `/tmp/libtv-design-debug/design-session-binding/design-session-binding.env`
+
+### 2026-12-28 复验修正
+
+旧记录的 B/C/E 只代表当时两次 `/run`。新的复验不能继续把“v3 无消费点”当作已闭合根因：
+
+1. 12:01Z 对轻量 T2V 调用 `/open`（`open_editor=true`），request id
+   `b92d3f51-cc5c-4140-b325-c6608abd8d18`，node id
+   `plugin-6f1eea7c-4770-4548-b5ee-e8a3e2dcf5ae`；90.19 s 后仍返回
+   `Timed out waiting for ComfyUI to load workflow`。
+2. 12:09:59Z，经用户明确授权只点击一次当前白猫卡片箭头。网关先记录
+   `generation.start[727e177c-c512-4eac-804b-6cdac38a0fc5]`，但 canvas command
+   `0c42316c-1506-45d1-b5d0-d74fd9c911e1` 返回 409
+   `CANVAS_V3_REVISION_CONFLICT`；没有出现 workflow `/run`，18188 也没有新的
+   `POST /prompt`。这次点击受到此前 `/open` 新建草稿节点及画布版本变化的影响，
+   不是一次干净的箭头 `/run` 复现。
+3. 同一 `plugin-6f1eea7c…` 节点在 12:09:59Z 读取 plugin-state，12:10:01Z 开始加载
+   ComfyUI 资源，12:11:01Z 出现 plugin-state PUT 和 commands ack。即编辑器在网关
+   90 s 超时之后确实被挂载/加载过；不能再断言请求永远没有消费者，延迟挂载、视口
+   或 renderer session 仍需区分。
+4. 随后 8001 的 running 是 LibTV 橘猫任务
+   `93714042-e34a-4869-819b-e5a862b16308`，shim 路由表有记录，与本次 Design 白猫
+   点击无关，未对它做任何操作。
+
+**B 保持 INCONCLUSIVE**；下文根因与补丁建议保留为历史证据。
+
+#### 干净画布箭头复验（第二次明确授权）
+
+用户选择“重载并再点一次”后，12:22Z 用 `Cmd+R` 重载项目。重载后 SQLite document
+为 revision 17、仅一个 composition，其 `draft` 保留白猫提示词和
+`comfyui-workflow:template:bWluaW1heF9oM19pbnQ4X3Qydg`。双击视频只打开媒体查看器，
+关闭查看器后原生成卡片及箭头重新可见；没有删除节点或再次调用 `/open`。
+
+12:24:10Z 的唯一一次箭头点击得到以下结果：
+
+1. `POST /api/v3/canvas/commands` request `17b472ea-a6e1-47fd-af01-d23a5b8300d0`
+   成功，`generation.start[727e177c-c512-4eac-804b-6cdac38a0fc5]` 于
+   rev 17→18 committed；随后 canvas.patch rev 18→19。**409 已消失，箭头到画布命令
+   的入口是通的。**
+2. 新任务 `tsk_66fdc1a10f88` 进入 `LocalModelProviderService`，但在
+   `phase=backend.begin` 等待约 23 s 后失败：
+   `LOCAL_MODEL_PREPARATION_FAILED`，最终用户可见错误为
+   `端口 18188 被其他程序占用，请释放后重试`。
+3. 监控 110 s，未出现 workflow `/run`、插件 queued ack 或 Design proxy
+   `POST /prompt`。因此这次没有产生新的 Design GPU 任务，也没有验证到旧的
+   `pluginOpenRequest → enter` 断点；请求在更早的本地后端准备阶段已被拦下。
+4. gateway 的 `probe()` 对 `/system_stats` 使用 10 s 超时，失败后会调用
+   `hub/start-backend.py`；该脚本发现 18188 被我方 PID 16452 占用便报上述错误。
+   proxy 在 12:24:52Z、12:24:59Z 记录两次 `/system_stats` broken pipe，
+   12:26Z 又返回 200，且 `system.argv` 含正确的
+   `--base-directory /Users/szd/.hub/plugin-data/comfyui/userdata`。
+   **当前最窄判断是就绪探测超时/失败触发启动脚本；不是 argv fingerprint 错误。**
+
+随后只读采样进一步确认了上游抖动：
+
+- 当前路由有 `design-verify → 8000` 和 `87c554b4… → 8001` 两个 client；最后一次
+  WS 在 12:18:38Z 落到 8000，无 `clientId` 的 gateway 探测沿用 `last=8000`。
+  运行进程虽早于 cb97390，但新旧 `Router.choose` 相同。
+- 代理对 upstream 的超时是 300 s，`/system_stats` 不缓存、不换实例；gateway 只等
+  10 s，因此该路径没有抗抖动余量。
+- 12:33Z 默认代理请求超过 12 s，8001 同接口为 8.55 s；8000/8001 的 `/queue`
+  均为 0 running、0 pending。
+- 从 Mac 绕过代理直连 8000，两次 `/system_stats` 分别为 **23.41 s、17.37 s**；
+  同一轮代理请求先超过 12 s，下一次为 0.29 s。早些时候三台直连又都只需
+  0.49–0.67 s。故慢响应可在 Mac→8000 直连路径复现，不是 Design proxy 独有。
+- SSH 22 端口随后超时，未能取得 Windows 本机回环耗时；**尚未区分 ComfyUI stats
+  采集慢与网络传输/丢包**，也不能归因于 GPU 队列排队。
+
+下一步可选：在 Design proxy 为 `/system_stats` 增加短 TTL/最后成功缓存或探测快速
+实例，使 gateway 的 10 s 就绪检查不被单次上游抖动拖住；同时另查远端 stats/网络。
+修复后需重新获得一次点击授权，才能验证 retry/箭头之后的 `/run`、ack 与 `/prompt`。
+本次没有进行第二次点击。
+
+#### 代理抗抖动实现与部署
+
+`design_proxy.py` 新增 `SystemStatsCache`：TTL 5 s；stale 响应立即返回并只允许一个
+后台刷新；冷启动并发请求所有 upstream，8 s 内采用首个成功结果。缓存保存 argv 重写后的
+body，并原子持久化到 `~/.hub/plugin-data/comfyui/system-stats-cache.json`，重启后直接
+提供最后成功结果。普通请求与亲和逻辑不变。
+
+部署时还发现 `design-up` 的 `nohup … &` 会被 Shell 进程组回收，已改为复用
+`spawn_detached()`；启动后的 stats 等待改为最多 15 s 轮询。首次冷启动恰好三台 stats
+都超过 8 s，因此从 12:26 的真实成功响应恢复了一份缓存并校验 base-directory，随后重启。
+当前 PID 10346 以独立会话存活，`design-status.responding=true`，两次 stats 均约
+0.012 s 返回，事件为 `statsCache=stale`。
+
+验证：Design **14/14**；backfill 9、generate 11、history 9、multi 21、upload 9 均通过，
+`ctl doctor` exit 0（仅既有显存 WARN 与本轮之外的 `local-h3/proxy/shim.py` 漂移）。
+最终两轮 `test_guardian.py` 均在真实 keep-alive `/system_stats` 检查失败：首次 502、
+复测空响应；没有修改 shim，也未把它记为通过。此前 12:43Z 的完整一轮测试曾包含
+guardian 通过。**部署后没有再点击画布；继续验证 `/run` 需要新的一次性点击授权。**
 
 ### Reproduction Steps
 1. 保持 18188 Design proxy、8003 workspace gateway 和 `design-h3-i2v工作流` 打开。
@@ -405,7 +516,7 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 | ID | Hypothesis | Conclusion | Evidence |
 |----|------------|------------|----------|
 | A | 命令广播到隐藏/陈旧 renderer，当前可见会话未收到 | **INCONCLUSIVE；“未定向”已确认** | 两次均无 `session_id`；`runForWorkspace()` 固定 `dispatch(void 0, ...)`，广播给所有 OPEN client。`delivered=true` 不证明可见会话收到；未取得当前可见 `uiSessionId`，不能断言投错会话。 |
-| B | resource_v3 不处理 legacy `canvas_focus/pluginOpenRequest` | **CONFIRMED（主要断点）** | gateway 只发 `canvas_focus` 和 `pluginOpenRequest`；legacy focus 仅消费节点/镜头/选择字段，v3 无 `onCanvasFocus/pluginOpenRequest` 消费点。没有代码把该请求转成 viewer store 的 `enter(nodeId, request, presentation)`。 |
+| B | resource_v3 不处理 legacy `canvas_focus/pluginOpenRequest` | **INCONCLUSIVE（复验降级；以下为当时静态证据）** | gateway 只发 `canvas_focus` 和 `pluginOpenRequest`；legacy focus 仅消费节点/镜头/选择字段，v3 无 `onCanvasFocus/pluginOpenRequest` 消费点。没有代码把该请求转成 viewer store 的 `enter(nodeId, request, presentation)`。 |
 | C | 节点写入 `default` canvas，与另一个画布文档不一致 | **REJECTED（“写错文档”版本）** | 唯一 v3 `document` id=1、canvasId=`default`；两个插件节点均在其中，三个 composition 均 active，`hidden=false`。这不能排除视口/当前 composition 的可见性问题，但不是另一张 canvas 文档。 |
 | D | UI 收到命令但 ComfyUI 插件运行时加载失败 | **INCONCLUSIVE；无证据支持** | 两个命令 UUID 均无 ack，最后一次 iframe `index.html` 加载早于两次尝试。更早的手工加载产生过插件 ack，因此不能归因于全局插件运行时损坏；当前命令根本没有走到可确认的 bootstrap 阶段。 |
 | E | gateway 等待条件与实际 prompt/request 事件错配 | **REJECTED** | 没有对应 ack、没有新 `POST /prompt`，远端 queue/history 也没有新 prompt；不是“已排队但关联错 requestId”。 |
@@ -431,6 +542,6 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 ### Final Evidence Gate
 - **Evidence Sources**: gateway 运行日志 + 两次响应 + 只读 SQLite + asar/bundled-plugin 静态代码 + 既有 18188/远端观察。
 - **progress_status**: root-cause-located
-- **Hypothesis Conclusions**: A 部分确认但投错会话未证实；B CONFIRMED；C/E REJECTED；D INCONCLUSIVE。
+- **Hypothesis Conclusions**（原始门禁）: A 部分确认但投错会话未证实；B 当时记为 CONFIRMED；C/E REJECTED；D INCONCLUSIVE。**B 已在 §2026-12-28 复验修正中降级为 INCONCLUSIVE，当前以顶部 REOPENED 状态为准。**
 - **Post-fix Verification**: 未做。没有修改第三方 app 或业务代码，也没有再次生成。
 - **Cleanup**: 临时 Debug Server（pid 52414）已停止；证据文件保留，未删除节点、workflow 或其他用户文件。
