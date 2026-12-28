@@ -49,10 +49,12 @@ python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + 合流�
 python3 ctl.py smoke [--since 4h --attempt N --json]
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
                        #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
-python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]
+python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--allow-parallel] [--json]
                        # 可重放的「点画布」：AppleScript 走辅助功能 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」
                        #   几何配对；保存并还原剪贴板，粘贴后按 Return（AX 点发送不触发 React onClick）；
                        #   提示词必须含 GENERATE_TOKEN，否则可能落云端链路；attempt 只按台账 ordinal 认，不靠时间戳。
+                       #   画布上一个 attempt 在飞时「发送」会变「处理中」→ 没有并发入口（§11.2）；
+                       #   --allow-parallel 只松我方 assert_no_running，别指望真能并行。
                        #   它只触发 + 追终态，契约判定仍是 smoke —— 闭环就是 generate → smoke
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]

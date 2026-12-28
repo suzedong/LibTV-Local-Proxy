@@ -881,14 +881,17 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 python3 ctl.py design-up --prepare-only   # 只预置 current.json/.ready/userdata
 python3 ctl.py design-up                  # 预置并常驻 18188；默认上游 8000/8001/8002
 python3 ctl.py design-status [--json]
-python3 ctl.py design-h3-i2v status [--json]
-python3 ctl.py design-h3-i2v enable        # 可逆派生图 + featured installs；先可用 --dry-run
-python3 ctl.py design-h3-i2v preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
-python3 ctl.py design-h3-i2v preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
-python3 ctl.py design-h3-i2v disable       # 只移除自有 template 映射，保留工作流文件
+python3 ctl.py design-h3 status [--json]
+python3 ctl.py design-h3 enable        # 可逆派生图 + featured installs；先可用 --dry-run
+python3 ctl.py design-h3 preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
+python3 ctl.py design-h3 preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
+python3 ctl.py design-h3 disable       # 只移除自有 template 映射，保留工作流文件
 python3 ctl.py design-down                # 停我方反代，恢复/删除 backend-state.json
 python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-proxy 的 current/.ready
 ```
+
+2026-12-28 将命令组 `design-h3-i2v` 更名为 `design-h3`，旧名仍作为 argparse 别名可用。
+`status/enable/disable` 仍只操作原 I2V，`status-all/enable-all/disable-all` 覆盖全部 15 个视频变体。
 
 - 安装目录不是简单的 `backend-<version>`：按
   `base64url(sha256(version + NUL + buildId + NUL + target)[:4])` 计算；当前
@@ -984,7 +987,7 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
   `POST /__main/comfyui/model-availability` 检查，扫描的是 `model-paths.json` 注册的本地根，
   不是远端 `/models/loras`；只部署远端时三个 template 仍为 missing。把同一份真实文件复制到
   `~/.hub/plugin-data/comfyui/h3-preflight-models/loras/` 后，bridge 返回
-  `readiness=ready / missing=[]`。最终 `ctl.py design-h3-i2v status-all --json`：
+  `readiness=ready / missing=[]`。最终 `ctl.py design-h3 status-all --json`：
   15/15 mapped、mappingValid、graphMatches、installed、selectable、ready，
   所有 `dependencyAvailability` 均为 true。此次只验证下载、哈希、部署和依赖识别，
   未发起 LoRA 生成，不能据此声称三种 LoRA 图的采样/产物链已通过。
