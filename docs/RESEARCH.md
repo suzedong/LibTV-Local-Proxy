@@ -675,7 +675,7 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 ## 5. 下一步可做的验证实验
 
 - 让 shim 支持**并行多 attempt**（多命名空间同时回写）与队列选路（8000/8001/8002 按 `vram_free`）
-- 伪造 `state/runtime.json`（§4.6 末段 schema），看能否把模型管理页从「补丁恒 ready」升级为自洽状态
+- 伪造 `state/runtime.json`（schema 见本文「画布选本机 H3 模型：选择器逆向」末段），看能否把模型管理页从「补丁恒 ready」升级为自洽状态
 - ~~图生视频链路（`MiniMaxH3ReferenceToVideo` + `/upload/image`）跑通与否尚未验证~~
   → **已验证，i2v / r2v 双轮全绿**，见 §4.7「图生视频链路验证」
 - ~~补齐 `flf2v`（首尾帧，2 张输入图）~~ → **已验证全绿**，见 §4.7「flf2v（首尾帧）验证」
@@ -722,7 +722,7 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 两条关键推论：
 
 1. **改 asar 不会触发完整性校验**，但 `OnlyLoadAppFromAsar=Enabled` ⇒ 必须重打包成 asar，不能换成解包目录
-   （与 LibTV 不同：LibTV 那道坎是 `desktop-entry.json` 的 sha256 清单，见 §4.6 末尾）。
+   （与 LibTV 不同：LibTV 那道坎是 `desktop-entry.json` 的 sha256 清单，见本文「画布选本机 H3 模型：选择器逆向」末段）。
 2. **Design 没有 comfy-cli**：`comfy-cli` 命中 0、`127.0.0.1:8188` 命中 0（`app.asar` 全文扫描，
    唯一 8188 命中是 SVG 路径坐标）。⇒ 本项目通路 2 的「8188 硬编码」结论**对 Design 完全不适用**，
    `proxy.py` 也与 Design 无关。
@@ -1056,3 +1056,42 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
 | 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |
 | 5 | 多实例策略 | 首版已采用轮询 + `prompt_id/client_id/filename` 内存亲和，不做 VRAM 选路 | 单 client 边界可用；多 client 队列聚合留到真出现需求时 |
+
+---
+
+## 7. 验收时间线（真实生成台账，#16–#23）
+
+原文把每次真跑的证据散在 `DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 DESIGN，过程在这里**。
+数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
+- 台账跨度 = `deliveredAtMs - createdAtMs`（**含**交付落账，不等于模型推理耗时）；
+- 产物 = 命名空间目录内那唯一一个文件，`sha` 取前 8 位，与事件 `output.backfilled` 对得上。
+
+| # | 台账跨度 | gen | 选路 | 产物 size / sha256[:8] | 回流 |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 2m36s | 1 | 单实例 `:8000` | 2,504,569 / `af644755` | — |
+| 17 | 2m36s | 1 | 单实例 `:8000` | 4,654,127 / `bb0d6476` | `视频_8.mp4` |
+| 18 | 2m38s | 1 | 单实例 `:8000` | 3,399,532 / `77a2b582` | `视频_9.mp4` |
+| 19 | 2m41s | 2 | 三实例 `vram_free` → `:8000` | 3,517,569 / `8d8ac81b` | `视频_10.mp4` |
+| 20 | 3m47s | 2 | 同上 → `:8000`（同一 shim 进程连跑） | 8,487,929 / `50c5877a` | `视频_11.mp4` |
+| 21 | 2m41s | 3 | sidecar 钉死 `:8001` + `policy=fixed` | 4,011,519 / `ec2db13f` | `视频_12.mp4` |
+| 22 | 2m56s | 4 | `route.selected{reason:"ws"}` → `:8001` | 4,400,855 / `dc5b1d10` | `视频_13.mp4` |
+| 23 | 2m47s | 4 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001` | 4,168,601 / `d241bede` | `视频_14.mp4` |
+
+八次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空，`ctl smoke` 逐次复核过。
+
+**能从这张表读出来的**：
+- 显存不是可用性判据。#21 提交前 `:8001` 只剩 1.06 GB free，照样跑通；跑完再探变成 22.38 GB（那 22.9 GB 是上一次模型的驻留，会被换出）。
+- #22→#23 是**同流同卡**的直接证据：`vram_free` 排序本会把第二次挪去刚空出来的 `:8000`，实际按工作流签名留在了 `:8001`。
+- **速度收益判不了**。跨度在 2m36s–3m47s 之间晃，#23（热）比 #22（冷）只快 9 s，比 #21（跨实例冷）还慢 6 s。
+  远端排队、权重换入换出、成片大小（2.5 MB vs 8.5 MB）都在动，n=2 撑不起任何结论。
+  要量化得固定提示词与档位、同一时段交替跑冷/热各若干次 —— 目前没做。
+- `gen` 列就是受管 shim 的 `generation`：1→2 是 N1 部署、2→3 是 sidecar 重载、3→4 是 sticky 部署。
+  一个 `gen` 会服务多次生成，所以事件归属必须按 `host_spawned` 那次 `start` 认（DESIGN §3.1）。
+
+**本轮踩到的坑（结论已进代码，过程留在这里）**：
+1. `set_value` 会把画布输入框里的 @节点 mention 压成纯文本（整段替换 contenteditable）→ 改走剪贴板 + `cmd+V`。
+2. AX 点「发送」不触发 React 的 onClick（`AXPress` 与坐标点击都不产生 attempt）→ 真人等价路径是聚焦 + `key code 36`。
+3. 枚举时「发送」必然是灰的（输入框为空），若在枚举阶段就要求它 enabled，真机上选择集永远为空 → 启用闸挪到粘贴之后。
+4. AppleScript 里 `整数 & ","` 拼出的是 list 不是 text，坐标二次闸的字符串比较必假 —— 第一次真跑就是这么被自己拦下的。
+5. `succeeded` 之后 `deliveredAtMs` 还要几秒才写（#19 因此被 `ctl generate` 误判 `delivered=False`）；同源问题还有 smoke 的「心跳 `backfilled` 峰值」，刚回写就读会得 0。
+6. attempt 在飞时同一位置的按钮变成「处理中」，`pick_composers` 要求描述恰为「发送」→ 第二次提交在发现阶段就被拒。这不是工具失效，是产品没有并发入口。

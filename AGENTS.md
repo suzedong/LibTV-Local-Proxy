@@ -5,7 +5,9 @@
 
 先读文档，别从代码猜设计：
 
-- `docs/DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 待办（§11）
+- `docs/DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
+  **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 RESEARCH §7**，别两处都写。
+  §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 才是还能做的（当前只剩 §11.4/11.5/11.6/11.8/11.10）。
 - `docs/RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
 
 ## 两条通路（只有两条）
@@ -89,9 +91,8 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - 多实例（DESIGN §11.1）：`history`/产物/输入素材都是**实例本地**的 → 一台用过的 `prompt_id`/`client_id`/产物坐标
   必须回到那台（`shim-routes.json`），别按显存重新分配；`/upload` 必须 fan-out，ComfyUI 撞名会静默改名
   （`foo_0001.png`），改名即说明那台没有这张图 → 从候选里剔掉，否则 `/prompt` 被上游 400。
-- 同流同卡（DESIGN §11.1.8）：偏好签名 = `class_type` 集合 + 模型名输入（`ckpt_name`/`unet_name`/`lora_name`…），
-  **别拿全 graph 哈希** —— 画布每次提示词都不同，签名永不命中，sticky 就成了装饰；`/ws` 也必须按 `last_sig` 选
-  （它先于 `/prompt`，而 `/prompt` 把 `find_client` 当**硬** sticky，会把 graph 偏好吞掉）；
+- 同流同卡（DESIGN §11.1.8）：签名 = `class_type` 集合 + 模型名输入，**别拿全 graph 哈希**（提示词每次不同 → 永不命中）；
+  `/ws` 也必须按 `last_sig` 选（它先于 `/prompt`，而 `find_client` 是**硬** sticky，会吞掉 graph 偏好）；
   soft 只在「那台可达且 `queued <= STICKY_MAX_QUEUE`(=1)」时压过 `vram_free` 排序 —— 权重热不值一整条队列。
 - 探测只许只读（`/queue`、`/system_stats`）且必须带 TTL（`PROBE_TTL`）：主进程每 ~2 s 轮询 `/history`，
   没缓存就会把每次轮询放大成三路上游请求。
