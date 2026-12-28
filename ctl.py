@@ -254,7 +254,7 @@ def doctor() -> tuple[list[dict], dict]:
             name = labels.get(target, target)
             if bad:
                 add(f"补丁锚点 :: {name}", ERR, f"漂移 {bad}",
-                    "改 patch/patch_asar.py 的锚点（DESIGN.md §6）")
+                    "改 patch/patch_asar.py 的锚点（LibTV-DESIGN.md §6）")
             elif patched == 0:
                 add(f"补丁锚点 :: {name}", INFO, "全部为原版形态（这里本就不该有补丁）")
             else:
@@ -663,7 +663,7 @@ def do_explain(args) -> int:
          "跑 python3 tests/test_history_contract.py"),
         ("runtime-start-timeout", ERR, "补丁失效：主进程等不到 runtime", "python3 ctl.py doctor && python3 ctl.py build --deploy"),
         ("h3-task-runtime-crashed", ERR, "主进程观察到 runtime 崩溃（最常见原因是 running 时 shim 被 pkill 或重部署）",
-         "有 running 任务时绝不 pkill / 不重部署（DESIGN §7）"),
+         "有 running 任务时绝不 pkill / 不重部署（LibTV-DESIGN §7）"),
         ("generation-failed", WARN, "远端缺权重或缺节点", "对照 /tmp/h3_probe/prompt.json 与远端模型池"),
         ("h3-runtime-vram-headroom-skipped", WARN, "主进程因远端显存余量不足跳过 runtime（任务压根没起）",
          "ctl doctor 看各端口 free；两条通路同时提交会互相抢卡"),
@@ -727,7 +727,7 @@ def do_explain(args) -> int:
     return 1 if any(d["level"] == ERR for d in out) else 0
 
 
-# ────────────────────────────────────────────────── 冒烟判定（DESIGN §9「真 app 冒烟脚本」）
+# ────────────────────────────────────────────────── 冒烟判定（LibTV-DESIGN §9「真 app 冒烟脚本」）
 # 把「真跑一次之后该看到什么」写成断言：事件链齐全 + 失败码缺席 + 台账终态 + 产物不变量 + 成片回流。
 # 它不生成任务（生成仍靠人/agent 点 GUI），点完用这条命令判定，而不是靠回忆 —— 只读。
 SMOKE_CHAIN = ("start", "bootstrap", "nodes.fetched", "attestation.built",
@@ -1368,7 +1368,7 @@ def do_generate(args) -> int:
           f"shim={'在跑 pid ' + ','.join(map(str, mp)) if mp else '没起（提交时主进程会 spawn）'} · "
           f"基线 attempt=#{baseline} · 远端最大空闲显存={best:.1f} GB")
     if best and best < 4.0:
-        print("⚠️  三张 4090 空闲显存都 < 4 GB，这次大概会排队或 OOM（DESIGN §7）")
+        print("⚠️  三张 4090 空闲显存都 < 4 GB，这次大概会排队或 OOM（LibTV-DESIGN §7）")
 
     rc, out = run_osascript(AX_DUMP)
     if rc:

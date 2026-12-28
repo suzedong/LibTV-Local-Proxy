@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""契约回归：/history 响应的产物项键集（DESIGN.md §3.6，§9 缺口 1）。
+"""契约回归：/history 响应的产物项键集（LibTV-DESIGN.md §3.6，§9 缺口 1）。
 
 守的是最脆的一条契约：主进程用**恰好三键**（filename/subfolder/type）校验产物项，
 原生 ComfyUI 会多带 id/metadata → 归一化必须裁掉；远端一升级就可能再塞别的键。

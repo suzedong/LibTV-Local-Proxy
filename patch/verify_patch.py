@@ -7,7 +7,7 @@
   PATCHED     补丁已在目标里（new 恰好 1 次）
   PATCHABLE   未打补丁但锚点健在（old 恰好 1 次）→ 可重放 patch_asar.py
   AMBIGUOUS   锚点出现 >1 次 → patch_asar 的 count==1 断言会 abort
-  DRIFT       锚点和新形态都找不到 → 上游改了代码，补丁必须重写（DESIGN.md §6）
+  DRIFT       锚点和新形态都找不到 → 上游改了代码，补丁必须重写（LibTV-DESIGN.md §6）
   MISSING-FILE 补丁所在 chunk 文件不在（内容哈希改名 = 最常见的升级信号）
 
 跑法：
@@ -212,7 +212,7 @@ def main() -> int:
                 extra = f"  found={r['found']}" if r.get("found") else ""
                 print(f"{STATUS_MARK[r['status']]} {r['label']:48s} {r['status']:12s}"
                       f" old={r['old']} new={r['new']}{extra}")
-            print(("无漂移。" if not bad else f"❌ {len(bad)} 处漂移：补丁需重写（DESIGN.md §6）。")
+            print(("无漂移。" if not bad else f"❌ {len(bad)} 处漂移：补丁需重写（LibTV-DESIGN.md §6）。")
                   + ("  全部锚点未打补丁 → 可重放 patch_asar.py。"
                      if all(r["status"] == "PATCHABLE" for r in rows if r["scope"] != "runtime") else "")
                   + ("\n   ↳ 受管 shim ≠ 工作区 shim：待部署（ctl build 打包后会部署并 pkill 重载），"

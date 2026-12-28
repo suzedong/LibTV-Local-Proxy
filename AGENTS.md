@@ -5,10 +5,14 @@
 
 先读文档，别从代码猜设计：
 
-- `docs/DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
-  **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 RESEARCH §7**，别两处都写。
+- `docs/LibTV-DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
+  **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 LibTV-RESEARCH §7**，别两处都写。
   §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 才是还能做的（当前只剩 §11.4/11.5/11.6/11.8/11.10）。
-- `docs/RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
+- `docs/MINIMAX-DESIGN.md` — **MiniMax Design 是第三条线，不属于下面两条通路**：18188 反代、28 个 template
+  安装链、桌面依赖预检、自己的状态根 `~/.hub/plugin-data/comfyui/` 与清理闸门。改 `runtime/design_proxy.py`、
+  `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
+  `docs/MINIMAX-DESIGN-RESEARCH.md`（§1 调研 / §2 会话绑定）。
+- `docs/LibTV-RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
 
 ## 两条通路（只有两条）
 
@@ -18,6 +22,9 @@
 | 2 comfy-mcp 把远端当本机 | `runtime/proxy.py`（8188/8189/8190 → 10.203.3.52:8000/8001/8002）+ comfy-cli `background` 键 | 需要常驻，唯一我方长期持有的进程 | `python3 ctl.py up` |
 
 通路 2 的 `models` 族硬编码回落 `127.0.0.1:8188` → `proxy.py` 不是兜底，是必经件。
+
+MiniMax Design（`127.0.0.1:18188` → 同一批远端）是**独立第三条线**，没有 asar 补丁、没有 guardian、
+也不走 `local-h3/`；别把它的概念（`managedBy`、`.ready`、template installs）套到两条通路上，反之亦然。
 
 ## 关键路径（副本名会漂，必须动态发现）
 
@@ -79,7 +86,7 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
    要看内容就复制到 `/tmp` 后在临时目录里查。
 8. 绝不往 `build/` 提交大产物：`build/python.exe.prev-*`、`app.asar.patched.from-*` 是回退备份，`.gitignore` 已排除，别 `git add -f`。
 
-## 契约红线（改 `runtime/shim.py` 前必须过一遍，完整见 DESIGN §3）
+## 契约红线（改 `runtime/shim.py` 前必须过一遍，完整见 LibTV-DESIGN §3）
 
 - bootstrap = 56 B（`"H3B1"` + u32BE generation + 16B instance + 32B secret）；attestation 走 **fd 3**，且必须 `close(3)`。
 - attestation payload 键序 = `uf` 排序、紧凑 JSON、与主进程重序列化**逐字节相等**；`nodes` 按 UTF-8 字节严格升序且 ⊇ 29 个 requiredNodes。
@@ -88,10 +95,10 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - history：产物项键集**恰好** `{filename, subfolder, type}`（远端多带 `id`/`metadata` → 每次轮询被拒、任务永远 running）；`outputs` 键 ⊆ `{92} ∪ LoadVideo 节点`。
 - 产物落盘：**先落盘再返回 `/history`**；临时文件建在 `outputs/` 之外再 `os.replace`；0600、`nlink==1`、命名空间目录内恰好 1 个文件；文件名不可改写（完成凭证绑它）。
 - 不改 graph、不改产物名、不注册自定义节点。
-- 多实例（DESIGN §11.1）：`history`/产物/输入素材都是**实例本地**的 → 一台用过的 `prompt_id`/`client_id`/产物坐标
+- 多实例（LibTV-DESIGN §11.1）：`history`/产物/输入素材都是**实例本地**的 → 一台用过的 `prompt_id`/`client_id`/产物坐标
   必须回到那台（`shim-routes.json`），别按显存重新分配；`/upload` 必须 fan-out，ComfyUI 撞名会静默改名
   （`foo_0001.png`），改名即说明那台没有这张图 → 从候选里剔掉，否则 `/prompt` 被上游 400。
-- 同流同卡（DESIGN §11.1.8）：签名 = `class_type` 集合 + 模型名输入，**别拿全 graph 哈希**（提示词每次不同 → 永不命中）；
+- 同流同卡（LibTV-DESIGN §11.1.8）：签名 = `class_type` 集合 + 模型名输入，**别拿全 graph 哈希**（提示词每次不同 → 永不命中）；
   `/ws` 也必须按 `last_sig` 选（它先于 `/prompt`，而 `find_client` 是**硬** sticky，会吞掉 graph 偏好）；
   soft 只在「那台可达且 `queued <= STICKY_MAX_QUEUE`(=1)」时压过 `vram_free` 排序 —— 权重热不值一整条队列。
 - 探测只许只读（`/queue`、`/system_stats`）且必须带 TTL（`PROBE_TTL`）：主进程每 ~2 s 轮询 `/history`，
@@ -112,7 +119,7 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）；
   **只改 shim 不用 `--deploy`** —— `--deploy` 是覆盖 app 副本里的 asar，运行中的副本会被闸门拒。
   改完 `shim.py`/`proxy.py` 还要 `python3 ctl.py install-service --force`：通路 2 的 LaunchAgent 跑的是受管副本（TCC）。
-- 任何改动后：7 个测试 + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+- 任何改动后：7 个测试套件（含第三条线的 `test_design_proxy.py`，它自己用临时目录隔离 `HUB_PLUGIN_DATA_DIR`）+ `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
   成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 触发那一步用 `ctl generate`
@@ -153,7 +160,7 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   （症状：当场三端口在听、几分钟后 `doctor` 又报没在听；pid 4531 / 42093 两次都这样）。
   常驻启动一律走 `ctl.py spawn_detached()`（中间进程 `os.setsid()` 后 fork，自己立刻退出）。
   别把 proxy 与 shim 的 `/system_stats` 行为搞混：proxy **原样透传**远端形态（`vram_free`/`torch_vram_*`），
-  改那 4 个字段是通路 1 shim 的契约（DESIGN §3.4）。
+  改那 4 个字段是通路 1 shim 的契约（LibTV-DESIGN §3.4）。
 - LaunchAgent **不能直接跑仓库里的 `runtime/proxy.py`**：`~/Documents` 归 TCC 管，launchd 起的后台进程没有
   「文稿文件夹」授权 → 实测 `can't open file …: Operation not permitted`、`last exit code = 2`、
   `state = spawn scheduled`，KeepAlive 变成每 15 s 的失败重试。`ctl install-service` 因此先把
@@ -163,4 +170,4 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
 - 主进程那条 `h3-runtime-vram-headroom-skipped {reason:"missing"}` WARN **不是故障、也别想去修**：
   它读的是主进程对**本机**的 NVIDIA 显存探测（`hostProbe.vramTotalsMib()`），探测只在 `platform==="win32"` 跑，
   Mac 上永远 `void 0` → `reason:"missing"`，跳过的是传给 `prepareLaunch` 的 headroom GiB，启动照常。
-  跟 shim 改写 `/system_stats` 那 4 个字段无关（DESIGN §7）。
+  跟 shim 改写 `/system_stats` 那 4 个字段无关（LibTV-DESIGN §7）。

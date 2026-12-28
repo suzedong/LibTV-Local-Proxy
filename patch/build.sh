@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 补丁流水线（DESIGN.md §11.7 第 3 步）：extract → verify → patch → pack → verify → 测试
+# 补丁流水线（LibTV-DESIGN.md §11.7 第 3 步）：extract → verify → patch → pack → verify → 测试
 # 每次从零解包，保证不会出现「半套补丁」。产物唯一：build/app.asar.patched
 #
 #   ./patch/build.sh                 # 只出产物

@@ -1,7 +1,7 @@
 # LibTV Local Proxy 设计文档
 
 > 日期：2026-12-28 · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
-> 前置阅读：`RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
+> 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
 > 适用版本：LibTV 1.1.21（`com.liblib.libtvdesktop`）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 
 ---
@@ -17,9 +17,11 @@
 **§11 的标记另有一层含义：完成度**（不只是验证度）——✅ = 已收口，别再翻旧账；⚠️ = 已落地但受外部限制
 （LibTV 行为、产品无入口）；🔶 = 还能做。看 §11 时先看标记再看正文，别把已收口的条目当成待办。
 
-**通路模型（12-28 定稿，与 `RESEARCH.md` 一致）**：整个方案只有两条接入通路 ——
+**通路模型（12-28 定稿，与 `LibTV-RESEARCH.md` 一致）**：整个方案只有两条接入通路 ——
 ① 本机 H3 托管（asar 补丁 + `shim.py` 反代）；② comfy-mcp 插件把远端当本机（comfy-cli `background` 键 + `proxy.py`）。
-生成模式已实测 **t2v / i2v / r2v / flf2v 四路全绿**（`RESEARCH.md` §4.7），本文 §4、§11.3 已按此更新。
+生成模式已实测 **t2v / i2v / r2v / flf2v 四路全绿**（`LibTV-RESEARCH.md` §4.7），本文 §4、§11.3 已按此更新。
+**第三条线 MiniMax Design 不属于这两条通路**（不碰 asar、不做 guardian、另有状态根），规格见 `MINIMAX-DESIGN.md`；
+它与本文的唯一交点是共用那三张 4090（§11.1）。
 
 ---
 
@@ -44,7 +46,7 @@
 | 把远端集群的非 H3 链路（图像 11 / 音频 2 / 工具 1 条等）搬进画布选择器 | 需要向 LibTV 注册自定义节点与模型目录，成本远高于收益；这些能力已由**通路 2**（comfy-mcp `run_workflow` + 模板库 + 槽位）覆盖，产物落项目 `comfy_out/`，进画布时再 `place_local_asset` |
 | 顶替 LibTV 云端 API（tts、人声分离、云端擦除等积分类） | 完全不同的接入面（LibTV 自有云 API），与 H3 托管环境无关；另立线 |
 | 顶替素材理解 / 剪辑合成 / 画布编排 / 导演台 | 既定策略：只顶替【生成】类入口 |
-| 让「假 ComfyUI」通过 UI 的**本机模型开关**而不打补丁 | 已证伪：平台闸 + GPU 闸硬编码在 JS 里，无环境变量后门（`RESEARCH.md` §4.6 方案 A ❌） |
+| 让「假 ComfyUI」通过 UI 的**本机模型开关**而不打补丁 | 已证伪：平台闸 + GPU 闸硬编码在 JS 里，无环境变量后门（`LibTV-RESEARCH.md` §4.6 方案 A ❌） |
 | 双机高可用 / 多用户 | 单机单人场景 |
 
 ### 1.3 验收判据（可自动判定）
@@ -96,7 +98,7 @@ canda agent → mcp__public_comfyui_comfy_local__*（comfy-mcp v0.2.0，35 个�
 - **通路 2 是 agent 主线**：`run_workflow`(=`comfy run --workflow`，吃 API 或 UI-export) →
   `watch_job`/`job_status` → `fetch_outputs`，配 `list_workflow_slots`/`set_workflow_slot`/`vary_workflow`
   与 `search_templates`/`get_template`/`fetch_template`（内置 558 条官方模板）。
-  实测台账：3 条 job 记录 `where:"local"` `host:"10.203.3.52"` 全 `completed`（`RESEARCH.md` §2）。
+  实测台账：3 条 job 记录 `where:"local"` `host:"10.203.3.52"` 全 `completed`（`LibTV-RESEARCH.md` §2）。
   产物落点是**项目 `comfy_out/<jobId>_NNN.<ext>`**，与通路 1 的 `resources/` 不是同一处（两条线的产物目录不同）。
 - **`proxy.py` 不是兜底，是通路 2 的必经件**：`models` 族硬编码 8188；实测 `search_models`
   是最高频 comfy 工具（6 次调用）。`--multi` 映射 8188/8189/8190 → 8000/8001/8002，纯 TCP，HTTP+WS 通吃。
@@ -303,7 +305,7 @@ LibTV 编译出的 graph 直接写死权重文件名；权重清单在 `model-li
  → background-task-changed status:"succeeded" phase:"delivered"
 ```
 
-实测台账（四种 capability 全绿；细节见 `RESEARCH.md` §4.7）：
+实测台账（四种 capability 全绿；细节见 `LibTV-RESEARCH.md` §4.7）：
 
 | generation / attempt | capability | 主节点 | 结果 | 产物 |
 | --- | --- | --- | --- | --- |
@@ -327,7 +329,7 @@ flf2v 语义已用 PSNR 定量验证：输出末帧 vs 尾帧输入 **28.73 dB**
 
 ### D1 走「托管环境劫持」而不是「假 ComfyUI 骗过 UI」
 
-`RESEARCH.md`「本机 H3 门槛与 Guardian 协议逆向」已扫遍 `process.env.*`，**没有 h3/debug 后门**；
+`LibTV-RESEARCH.md`「本机 H3 门槛与 Guardian 协议逆向」已扫遍 `process.env.*`，**没有 h3/debug 后门**；
 G1 平台闸 `function ea(e){return e==="win32"}` 与 G3 GPU 闸在 JS 里硬编码，
 UI 文案「本机 H3 只在 Windows 桌面端提供，**启动 ComfyUI 也没用**」正是 Guardian 协议（G5）的产品化表述。
 ⇒ 纯网络层伪装（方案 A）不成立，必须 asar 补丁 + shim 两层配合。**否决 A。**
@@ -735,85 +737,12 @@ python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-kn
 通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
 服务跑 `local-h3/proxy/` 里的副本 —— 仓库在 `~/Documents` 下，launchd 起的进程读不到（§7）。
 
-### 8.7 MiniMax Design L1（独立产品线，不属于 LibTV 两条通路）
+### 8.7 MiniMax Design —— 已单独立档
 
-`runtime/design_proxy.py` 把 Design 插件固定访问的 `127.0.0.1:18188` 转到
-`10.203.3.52:8000-8002`。它不是 LibTV shim 的第三种运行形态，不做 guardian、history 归一化、
-产物回写或云 API 转换；除 `GET /system_stats` 的 `system.argv`（`--base-directory`/`--port`）外，
-HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只用于内部选路与响应改写，
-转发仍保留原始 `self.path`。远端会对 `Sec-Fetch-Site: cross-site` 返回 403 空响应，
-因此 HTTP 与 WS 上游请求都剥离该头，浏览器侧 CORS/PNA 响应头由代理补齐。
-
-```bash
-python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
-python3 ctl.py design-status [--json]
-python3 ctl.py design-models status-all [--json]
-python3 ctl.py design-models enable-all [--dry-run|--json]
-python3 ctl.py design-models disable-all [--dry-run|--json]
-python3 ctl.py design-models preflight-enable [--dry-run|--json]
-python3 ctl.py design-models preflight-disable [--dry-run|--json]
-python3 ctl.py design-down [--purge-state]
-```
-
-状态根默认 `~/.hub/plugin-data/comfyui/`，可用 `HUB_PLUGIN_DATA_DIR` 或 `--data-dir` 隔离；
-自定义安装根必须在 up/down 时传同一个 `--install-dir`。`current.json` 的 `directory` 由官方
-bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号。预置只在没有真实
-`current.json` 时创建；已有版本漂移或真实安装缺 `.ready` 会拒绝接管。`design-down` 只杀
-`design_proxy.py`，恢复/删除我方 `backend-state.json`；`--purge-state` 只删带
-`managedBy=libtv-local-proxy` 的 `current.json/.ready`，始终保留 `userdata/`。
-
-事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
-亲和映射只在内存，且不聚合 `/queue`、不复制上传；当前承诺边界是单 Design 编辑器/单 client。
-
-L2 入口使用独立的 `featured-workflow-installs.json` 映射，不覆盖用户已导入的 turbo 图。
-`DESIGN_VARIANTS` 是 **28 个官方 template** 的版本表：`H3_VARIANTS` 为 15 个视频图（满血、
-轻量、两种 IR 2K、fal LoRA，各含 T2V/I2V/R2V），`MEDIA_VARIANTS` 为 12 个图片图和
-1 个 Music 3 音频图。每行固定官方 canonical graph SHA、注册源 SHA、本地文件名、根 widget 数
-以及是否替换 loader。`enable-all` 先完整预检全部派生和冲突再落盘，任一未知图或冲突都不写入。
-CLI 统一为 `design-models`，只有 `status-all/enable-all/disable-all/preflight-*`，
-不保留单 I2V 特殊命令或旧命令别名。
-
-H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va 与 BF16 CLIP 改为远端
-实有的 int8/NVFP4 名称，已经是 int8/NVFP4 的图保持不变；普通图根 widgets 为 5 个，IR 2K 为
-4 个。图片/音频的官方 loader 名与远端一致，`swapLoaders=false`，图原样保留；没有 subgraph 的
-图片编辑图允许 `rootWidgets=null`。`graph_sha256` 记派生图哈希，installs 的
-`source_sha256` 记注册能力要求的官方 raw template SHA，二者不能混用。`disable-all` 只删除
-本实现拥有的 28 个 template 映射并保留工作流文件；已有同路径异内容文件、未知官方图哈希或
-映射到其他 local id 时拒绝覆盖。
-
-`enable-all` 只代表 **installed**；网关另查各 template 的 `modelDependencies`。
-`preflight-enable` 在 `<data-dir>/h3-preflight-models/` 为 `DESIGN_ALL_DEPENDENCIES` 中的
-26 个唯一依赖补齐带 marker 的最小合法 safetensors（1 个 F32 张量、4 字节数据），并把该目录加入
-`model-paths.json` 的 `directories`；原配置备份为 `model-paths.json.libtv-h3-preflight-backup`。
-它不是真实权重，只通过桌面存在/完整性检查；实际执行仍由远端提供模型。fal LoRA 不使用 marker；
-2026-12-28 已把真实 LoRA 放入 `<data-dir>/h3-preflight-models/loras/` 供桌面扫描。
-`preflight-disable` 只删除带本实现 marker 的文件，同名真实文件（含 LoRA）保留；
-不会改动 `activeDirectory`。
-
-2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
-但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
-`h3-realism-people-t2v-i2v-r2v.safetensors` 为 missing。同日补齐该文件后，
-随后复检为 **15/15 mapped、graphMatches、installed、selectable、ready，缺失依赖为空**。
-真实文件大小 131,229,656 B，
-sha256 `acc529601d2da117fb81179e76c56e488a3beab1171659d305f04fa3655b787e`；
-远端三台实例共享目录为 `C:\Users\Lenovo\ComfyUI-Shared\models\loras`，
-8000/8001/8002 的 `/models/loras` 均已识别。Design 桌面依赖检查扫描的是 Mac 本地注册根，
-因此同一份真实文件也必须存在于 `<data-dir>/h3-preflight-models/loras/`；仅部署远端不会让
-gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读取 catalog。
-**readiness 只证明安装与依赖齐全，不证明 LoRA 图已完成采样验证。**
-同日加入 12 个 Qwen/H3 Image 与 1 个 Music 3 后，`design-models status-all` 为
-**28/28 mapped、mappingValid、graphMatches、installed、selectable、ready**，桌面预检 missing=0。
-但三台远端 `/object_info` 只读核对显示，新增 13 项初次只有 Music 3、Qwen Image int8 edit、
-H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
-**7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体仍缺 5 个文件。
-不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `RESEARCH.md`。
-
-画布卡片的两次 `/run` 均未到达
-ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 调用
-`/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 直达成功：一次 `POST /prompt`
-到 `10.203.3.52:8001`，远端 `success`，`/view` 下载后在 v3 画布物化 MP4 并创建视频节点。
-这验证了 direct run 全链，不代表画布箭头的 ack 断链已修复，也未验证 I2V/R2V/LoRA。
-请求号与现场证据见 `RESEARCH.md` §6.5。
+Design 是**第三条线**，不属于本节的两条通路：自己的运行体 `runtime/design_proxy.py`、自己的状态根
+`~/.hub/plugin-data/comfyui/`、自己的门禁（安装态 `.ready`、`managedBy` marker、桌面依赖预检）。
+规格、运维入口、状态快照、判据与缺口全部在 **`MINIMAX-DESIGN.md`**；调研取证与现场调试在
+`MINIMAX-DESIGN-RESEARCH.md`（§1 调研 / §2 会话绑定）。与两条通路的唯一交点是**共用同一批 4090**（§11.1）。
 
 ---
 
@@ -824,10 +753,11 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
 | 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 / `test_multi_upstream_routing.py` ✅ 21 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 4）：`ctl smoke` 自己仍不驱动 GUI |
-| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#23**（20:11，`route.selected{reason:"graph"}` → `:8001`）判据全过 | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `RESEARCH.md` §7 |
+| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#23**（20:11，`route.selected{reason:"graph"}` → `:8001`）判据全过 | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| Design L1/L2 只读 | `test_design_proxy.py` ✅ 10 项 + 官方脚本实测 + 真 app/gateway 验证 | 安装态哈希/幂等/漂移拒绝/安全清理、argv 改写（含 `/api/system_stats`）、client/prompt/file 亲和、CORS/PNA、跨站头剥离、HTTP/WS 假上游往返；28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 safetensors marker、幂等与只删自有文件；Design 4.0.24 画布与已有素材预览正常；28 个模板经 `status-all` 复检均为 `mapped/graphMatches/installed/selectable=true`、`readiness=ready`，桌面依赖缺失为空 | 26 个依赖的本地 marker 只用于桌面预检，实际采样已由一次 T2V internal direct run 证明；fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑；画布卡片 `/run` 的 ack 断链仍在，但 direct run 的 `/prompt`、远端 success、`/view`、MP4 物化和 v3 视频节点回流均已验证；I2V/R2V/LoRA 与多 client `/queue` 聚合、混合素材仍未验证；新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样，且 6 个 BF16 变体仍缺远端权重 |
+> Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，
+> 判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
 1. ~~`test_multi_upstream_routing.py`~~ ✅ 21 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8）：三个假上游
@@ -865,13 +795,13 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
    顺序断言只在这组样本上做，否则上一次生成的 `output.backfilled` 会把本次的 `history.normalized` 判成乱序。
    负例：`--attempt 11 --since 30d`（产物已被 §12#2 的手工清理删掉）→ 5 项 FAIL、exit 1，证明它不是橡皮章。
    **它不驱动 GUI**：触发那一步是下面 3 的 `ctl generate`；smoke 只把判定从回忆里拿出来。
-   逐次实测结果与产物 sha 见 `RESEARCH.md` §7。
+   逐次实测结果与产物 sha 见 `LibTV-RESEARCH.md` §7。
 3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]`
    （`tests/test_generate.py` 11 项）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
    （class / 点分层路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
    只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
    `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。
-   四条实现约束（都已固化在代码里，成因见 `RESEARCH.md` §7）：提示词必须走**剪贴板粘贴**而非 `set_value`
+   四条实现约束（都已固化在代码里，成因见 `LibTV-RESEARCH.md` §7）：提示词必须走**剪贴板粘贴**而非 `set_value`
    （后者会把输入框里的 @节点 mention 压成纯文本）；提交必须用 `key code 36`，AX 点「发送」不触发 React `onClick`；
    「发送」的启用闸必须在**粘贴之后**判（枚举时输入框为空，它必然是灰的）；坐标二次闸要逐维 `as integer` 比。
    提交与否**不靠 UI 断言**：按台账 `ordinal` 严格大于基线认新 attempt（时间戳会并列），没出现就失败并截输入框区域
@@ -881,7 +811,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
    `timed_out`。同源口径还有 smoke 的「心跳 `backfilled` 峰值」——周期 30 s，刚回写就读会得 0。
    并发边界（§11.2）：attempt 在飞时该位置按钮变「处理中」，而 `pick_composers` 要求描述恰为「发送」→ 第二次
    提交在**发现阶段**就被拒；这不是工具失效，是产品没有并发入口。`--allow-parallel` 只松 `assert_no_running` 一道闸。
-   `--dry-run` 打印的三条命令就是真正执行的三条。逐次真跑记录（判据、产物 sha、跨度）见 `RESEARCH.md` §7。
+   `--dry-run` 打印的三条命令就是真正执行的三条。逐次真跑记录（判据、产物 sha、跨度）见 `LibTV-RESEARCH.md` §7。
 
 已补齐的三项（§3.6/§3.7/§3.8 三条最脆契约）用 `/tmp/h3_probe/` 的真 fixture 复检；fixture 不存在时自动跳过合成用例仍全跑。
 
@@ -958,7 +888,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 **实测**（attempt #19 首跑三实例、#23 首跑同流同卡，真点画布）：前者验证 `route.selected{reason:"ws"}` 与随后
 每次 `/history` 轮询、`shim-routes.json` 落表都同实例；后者验证 `reason:"graph"` 把同一个工作流留在了热卡上
 （`vram_free` 排序本会挪去刚空出来的 `:8000`）。两次 `ctl smoke` 均 0 项提醒。
-路由事件的完整字段与逐次台账见 `RESEARCH.md` §7。
+路由事件的完整字段与逐次台账见 `LibTV-RESEARCH.md` §7。
 单元侧由 `tests/test_multi_upstream_routing.py` 21 项固化（含 8 的三条：签名忽略文本/seed/命名空间、
 热卡优先、`queued` 超阀让位）。
 
@@ -1009,7 +939,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 
 ### 11.3 N3 四种输入 capability ✅已全部打通
 
-实测矩阵（细节与取证见 `RESEARCH.md` §4.7）：
+实测矩阵（细节与取证见 `LibTV-RESEARCH.md` §4.7）：
 
 | capability | 主节点 | 接线 | 权重组 |
 | --- | --- | --- | --- |
@@ -1031,7 +961,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 
 ### 11.4 N4 伪造 `state/runtime.json`（把「补丁恒 ready」升级为自洽状态）🔶 条件触发，暂不做
 
-按 `Kl()` schema 伪造（`RESEARCH.md`「画布选本机 H3 模型：选择器逆向」末段）：
+按 `Kl()` schema 伪造（`LibTV-RESEARCH.md`「画布选本机 H3 模型：选择器逆向」末段）：
 `{schemaVersion:2, releaseId:"h3-managed-v1-20260928", archiveSha256:<64hex>, expandedBytes>0,
   forkId:"comfy-v0.36.0-libtv-h3-v1", upstreamVersion:"0.36.0", installedAt:<ISO>, windowsNativeRuntime:<…>}`
 
@@ -1168,8 +1098,10 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 LibTV-Local-Proxy/
 ├── AGENTS.md  给 AI 的工作规则（硬规则 / 契约红线 / 门禁 / 已知坑，指向本文不重复推导）
 ├── ctl.py     统一入口：doctor/status/tail/explain（只读）+ build/up/launch/down/rollback（写操作，见 §8.6）
-├── docs/        DESIGN.md、RESEARCH.md
-├── runtime/     shim.py（→ 受管 python_embeded/python.exe）、proxy.py（通路 2 转发器）
+├── docs/        LibTV-DESIGN.md（本文）、LibTV-RESEARCH.md（H3 取证与 §7 台账）、MINIMAX-DESIGN.md（第三条线规格）、
+│                MINIMAX-DESIGN-RESEARCH.md（第三条线调研 + 会话绑定调试全文）
+├── runtime/     shim.py（→ 受管 python_embeded/python.exe）、proxy.py（通路 2 转发器）、
+│                design_proxy.py（第三条线：Design 的 18188 反代 + L2 安装链）
 ├── patch/       patch_asar.py（11 处锚点，单一事实源）、verify_patch.py、build.sh、patch-baseline.json
 ├── tests/       test_guardian.py + 三个契约回归（sys.path 引导到 ../runtime）
 ├── reference/   local-h3-startup-dependencies-CcR-3RAh.js（逆向参考）

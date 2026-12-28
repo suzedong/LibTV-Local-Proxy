@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""契约回归：/upload/image 响应键集（DESIGN.md §3.8，§9 缺口 3）。
+"""契约回归：/upload/image 响应键集（LibTV-DESIGN.md §3.8，§9 缺口 3）。
 
 主进程对上传响应用**恰好键集**校验：顶层只有 name/subfolder/type（可带 asset），
 asset 若有则恰好 6 键。原生 ComfyUI 0.49 多返回 asset.preview_url →

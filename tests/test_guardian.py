@@ -3,7 +3,7 @@
 test_guardian.py — 模拟 LibTV 主进程侧，完整走一遍 Guardian 协议验证 shim.py：
   bootstrap -> attestation(HMAC 验签) -> challenge/proof -> 签名 GET /system_stats -> qu() 校验
   -> 签名 GET /history (上游真实数据) -> WS 升级隧道冒烟
-所有校验逻辑复刻 app.asar 中的 hf/Qu/Qn/qu 函数（见 RESEARCH.md §4.6）。
+所有校验逻辑复刻 app.asar 中的 hf/Qu/Qn/qu 函数（见 LibTV-RESEARCH.md §4.6）。
 """
 import hashlib
 import hmac
