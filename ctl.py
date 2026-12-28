@@ -6,6 +6,8 @@
     doctor / status   体检与现场：补丁存活、产物 vs 正在跑的副本、proxy 是否在听、
                       comfy-cli background 键、远端 3 实例健康、是否有 running 任务
     tail / explain    事件流合流读取，以及「事件流 × 台账 × 失效表 → 根因候选」
+    snapshot / tui    上面这些之上的薄壳：三盏灯 + 远端 + 台账 + 合流时间线 + 钻取
+                      （snapshot 非 TTY 可管道 / --json；tui 是 curses 实时版。有 ERR 则 exit 1）
 
 写操作（都支持 --dry-run 先打印将执行的命令、--json 给 TUI/CI 消费）：
 
@@ -13,10 +15,17 @@
                只有再给 --deploy 才覆盖副本
     up         起 proxy.py --multi（通路 2 的必经件）；按端口确认，不信 pid 文件；
                绝不在这里起 shim（shim 只能由 LibTV 主进程 spawn）
+    install-service / uninstall-service
+               把 proxy 装成 LaunchAgent（RunAtLoad + KeepAlive，开机自启、崩了自动拉）；
+               装之前必须先停手工起的 proxy，否则服务绑不上端口会被 KeepAlive 反复重启
     launch     只 open 动态发现的补丁副本；/Applications/LibTV.app 一律拒绝（那是原版）
     down       只停 proxy；pkill shim 需要显式 --shim，且 0 running 才放行
     rollback   把 vendor/app.asar.orig 拷回补丁副本（副本内回原版）；
                清受管安装树 local-h3/ 需要 --purge + 非空 --i-know-what-im-doing
+    design-up / design-down / design-status
+               MiniMax Design L1：18188 反代与 ~/.hub 安装态；独立于 LibTV 两条通路
+    design-h3-i2v status / enable / disable / preflight-enable / preflight-disable
+               H3 官方 I2V 的可逆派生图、featured installs 与桌面模型预检；不提交生成
 
 安全边界（§8.6 末段，每条在代码里都有断言，不靠人记住）：
 绝不从 /Applications 启动；有 running 任务时拒绝 pkill shim / 拒绝重部署；
@@ -31,6 +40,7 @@ import glob
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -42,6 +52,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "runtime"))
+import design_proxy  # noqa: E402
 VP = os.path.join(ROOT, "patch", "verify_patch.py")
 
 APP_DIR = os.path.expanduser("~/Library/Application Support/LibTV")
@@ -292,6 +304,17 @@ def doctor() -> tuple[list[dict], dict]:
         add("通路 2 转发器", WARN, "8188/8189/8190 都没在听",
             "python3 ctl.py up（= proxy.py --multi，否则 comfy-cli 的 models 族全部失败）")
 
+    # 常驻形态单独一格：服务没装 ≠ 通路 2 坏了（手工 ctl up 也在听），但重启后一定会坏
+    _inst, svc_loaded, svc_note = service_state()
+    add("通路 2 常驻服务", OK if svc_loaded else WARN, svc_note,
+        "" if svc_loaded else "python3 ctl.py install-service（RunAtLoad + KeepAlive）；"
+                              "只想本次会话用就 ctl up")
+    if _inst:
+        drift = service_drift()
+        add("常驻 proxy 副本 == 工作区", WARN if drift else OK,
+            "一致" if not drift else f"过期/缺失 {drift}（服务跑 {SERVICE_DIR}）",
+            "python3 ctl.py install-service --force（重写副本并重新 bootstrap）" if drift else "")
+
     ok, detail = background_key()
     add("comfy-cli background 键", OK if ok else ERR, detail,
         "" if ok else f"应为 background = ({EXPECTED_BACKGROUND[0]}, {EXPECTED_BACKGROUND[1]}, 1)")
@@ -317,7 +340,7 @@ def doctor() -> tuple[list[dict], dict]:
     return checks, {"upstreams": ups, "recent": rows[:6], "running": running}
 
 
-def status() -> dict:
+def status(ups: list | None = None) -> dict:
     bs = bundles()
     procs = {
         "LibTV(补丁副本)": pgrep(r"/private/tmp/LibTV-[^/]+\.app/Contents/MacOS/LibTV"),
@@ -340,8 +363,9 @@ def status() -> dict:
             for n, f in [(os.path.basename(f), f) for f in
                          glob.glob(os.path.join(LOGS, "*.log"))]
             if os.path.isfile(f)}
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
+    if ups is None:            # 展示层会复用 doctor 已经抓过的那份，别为一屏打两次远端
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
     return {"procs": procs, "bundles": bs, "ports": ports, "attempts": rows,
             "comfy_jobs": jobs, "logs": logs, "upstreams": ups}
 
@@ -424,7 +448,8 @@ def read_tail(path: str, max_bytes: int = 3_000_000) -> list[str]:
 
 
 def _epoch(ts) -> float:
-    """ts 不统一：主进程写 +08:00，我方写 …Z。字符串比较会差 8 小时，必须先归一到 epoch。"""
+    """两套日志的 ts 实测都是 UTC 带 `Z`（`main*.log` 里 `+08:00` 出现 0 次），但本工具显示本地钟；
+    字符串比较会差 8 小时，必须先归一到 epoch（偏移写法也兼容，防上游改格式）。"""
     m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?",
                      str(ts or "").strip())
     if not m:
@@ -691,6 +716,228 @@ def do_explain(args) -> int:
     return 1 if any(d["level"] == ERR for d in out) else 0
 
 
+# ───────────────────────── 展示层（snapshot / tui）
+# 只是 doctor / status / tail 已有结构之上的薄壳：三盏灯 + 合流时间线 + 钻取。
+# 不新造数据源、不新造日志格式 —— TUI 和 AI 读同一份事件流（§7.1），
+# 所以「人在 tui 里看到的」和「AI 用 --json 读到的」必然一致。
+
+MARK = {OK: "✓", WARN: "⚠", ERR: "✗", INFO: "·"}
+# 判定严重度排序（check 用的是 OK/WARN/ERR/INFO，跟事件流的 debug/info/warn/error 不是一套词）
+LV_ORDER = {OK: 0, INFO: 1, WARN: 2, ERR: 3}
+# 两条通路 emitter 的心跳间隔（shim 30 s、proxy 60 s，实测值）；超过 3 个周期没心跳才算 ⚠
+HB_EVERY = {"shim": 30.0, "proxy": 60.0}
+
+
+def pick(checks: list[dict], prefix: str) -> dict:
+    for c in checks:
+        if c["name"].startswith(prefix):
+            return c
+    return {"name": prefix, "level": INFO, "detail": "无判定", "hint": ""}
+
+
+def vbar(free: float, total: float, width: int = 14) -> str:
+    n = 0 if total <= 0 else max(0, min(width, round(width * free / total)))
+    return "█" * n + "░" * (width - n)
+
+
+def ago(sec: float) -> str:
+    if sec < 90:
+        return f"{int(sec)}s"
+    if sec < 5400:
+        return f"{int(round(sec / 60))}m"
+    return f"{sec / 3600:.1f}h"
+
+
+def last_msg(evs: list[dict], src: str, msg: str = "heartbeat") -> dict | None:
+    for e in reversed(evs):
+        if e.get("src") == src and e.get("msg") == msg:
+            return e
+    return None
+
+
+def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
+           ev_max: int = 10, level: str = "") -> dict:
+    checks, extra = doctor()
+    st = status(ups=extra["upstreams"])          # 远端只读一次（rule 4）
+    # 灯必须常亮：shim/proxy 两条流始终解析给心跳用，不受 --src / --level 过滤影响，
+    # 否则「只看 main」会让 shim 灯变成「没证据」，看起来像挂了。
+    files = sources(sorted(set(("shim", "proxy")) | set(want)))
+    since_ts = since_iso(since)
+    hb_evs = parse_events([f for k in ("shim", "proxy") for f in files.get(k, [])], since_ts)
+    evs = parse_events([f for k in want for f in files.get(k, [])], since_ts)
+    if level:
+        evs = [e for e in evs if LVL_ORDER.get(str(e.get("lvl")), 1) >= LVL_ORDER[level]]
+    return {"ts": time.time(), "since": since, "ev_max": ev_max, "want": list(want),
+            "level": level, "checks": checks, "extra": extra, "status": st,
+            "events": evs, "hb": hb_evs}
+
+
+def render(s: dict, width: int = 100, drill: int = 0) -> list[str]:
+    """一屏。列宽按终端裁剪，drill=N 时把时间线第 N 条的完整 data 展开（不截断）。"""
+    checks, st, evs = s["checks"], s["status"], s["events"]
+    err = sum(1 for c in checks if c["level"] == ERR)
+    warn = sum(1 for c in checks if c["level"] == WARN)
+    out: list[str] = []
+    w = max(72, width)
+
+    out.append(f"LibTV ↔ 局域网 4090 · {time.strftime('%m-%d %H:%M:%S', time.localtime(s['ts']))}"
+               .ljust(w - 14) + f"{err} ERR {warn} WARN")
+    out.append("─" * w)
+
+    out.append("三盏灯")
+    hb_evs = s.get("hb") or evs                 # 心跳永远从 shim+proxy 两条流里取
+    hb = {"shim": last_msg(hb_evs, "shim"), "proxy": last_msg(hb_evs, "proxy")}
+
+    def hb_lvl(src: str) -> str:
+        e = hb[src]
+        if not e:
+            return INFO                    # 窗口内没心跳只是「没证据」，不等于进程死了
+        return OK if (s["ts"] - (e.get("_t") or 0.0)) <= 3 * HB_EVERY[src] else WARN
+
+    copy_c = [pick(checks, "当前承载补丁的副本"), pick(checks, "产物 == 运行副本"),
+              pick(checks, "受管 shim")]
+    copy_lvl = max((c["level"] for c in copy_c), key=lambda x: LV_ORDER[x])
+    out.append("  " + "   ".join(f"{n} {MARK[l]}" for n, l in (
+        ("补丁副本", copy_lvl), ("shim 心跳", hb_lvl("shim")),
+        ("proxy 心跳", hb_lvl("proxy"))))[:w])
+    for c in copy_c + [pick(checks, "通路 2 转发器"), pick(checks, "通路 2 常驻服务")]:
+        out.append(f" {MARK[c['level']]} {c['name']}  {c['detail']}"[:w])
+    pids = st["procs"]
+    for src, label in (("shim", "shim 心跳"), ("proxy", "proxy 心跳")):
+        e = hb[src]
+        who = " ".join(map(str, pids.get(f"{src}(主程序子进程)" if src == "shim" else "proxy.py", []))) or "—"
+        if not e:
+            out.append(f" · {label:<12s} pid {who} —— {s['since']} 窗口内没有 heartbeat 事件".ljust(w))
+            continue
+        d = e.get("data") or {}
+        cnt = (f"req={d.get('requests')} polls={d.get('history_polls')} backfilled={d.get('backfilled')}"
+               f" err={d.get('upstream_errors')}") if src == "shim" else \
+              (f"conn={d.get('connections')} ↓{d.get('bytes_to_client')}B"
+               f" err={d.get('upstream_errors')} up={d.get('uptime_s')}s")
+        out.append(f" {MARK[hb_lvl(src)]} {label:<12s} pid {who:<8s} "
+                   f"{ago(s['ts'] - (e.get('_t') or s['ts']))} 前   {cnt}"[:w])
+
+    out.append("远端（只读 /system_stats）")
+    for u in s["extra"]["upstreams"]:
+        if not u["up"]:
+            out.append(f" {u['port']}  ✗ DOWN {u['error']}"[:w])
+            continue
+        free = min((g["vram_free_gb"] for g in u["gpus"]), default=0.0)
+        total = max((g["vram_total_gb"] for g in u["gpus"]), default=0.0)
+        out.append((f" {u['port']}  {str(u['version']):<8s}{vbar(free, total)}"
+                    f" {free:>5.1f}/{total:.1f} GB" + ("  ⚠ 吃紧" if free < 10 else ""))[:w])
+
+    left = [f"通路 1 台账（{len(s['extra']['recent'])} attempt）"]
+    for r in s["extra"]["recent"][:5]:
+        mark = "✓" if r.get("delivered") else "—"
+        left.append(f" #{r.get('ordinal'):<3} {str(r.get('phase')):<10} {str(r.get('terminalReason')):<12}"
+                    f" {str(r.get('progress')) + '%':<5} {mark}")
+    left.append(f" running: {len(s['extra']['running'])}")
+    right = ["通路 2 comfy job"]
+    for j in st["comfy_jobs"][:5]:
+        right.append(f" {str(j['status']):<10} {j['host']}:{j['port']} out={j['outputs']}")
+    right.append(f" 端口: " + " ".join(f"{p}:{','.join(map(str, v)) or '—'}"
+                                      for p, v in st["ports"].items()))
+    out.append("─" * w)
+    col = max(46, w // 2)
+    for i in range(max(len(left), len(right))):
+        a = (left[i] if i < len(left) else "").ljust(col)
+        out.append((a + (right[i] if i < len(right) else ""))[:w])
+
+    tl = evs[-s["ev_max"]:][::-1]
+    out.append("─" * w)
+    out.append(f"时间线（{s['since']} · {'+'.join(s['want'])}"
+               f"{' · ≥' + s['level'] if s['level'] else ''}）"[:w])
+    for i, e in enumerate(tl, 1):
+        out.append(f" {i:>2} {fmt_event(e, width=max(24, w - 44))}"[:w])
+    if drill and 1 <= drill <= len(tl):
+        blob = json.dumps(tl[drill - 1], ensure_ascii=False)
+        for i in range(0, min(len(blob), w * 4), w):        # 按屏幕宽折行，curses 里不会被切掉
+            out.append(("  ↳ " if i == 0 else "     ") + blob[i:i + w - 4])
+    out.append("─" * w)
+    foot = ("可安全重部署" if not s["extra"]["running"]
+            else f"⚠ {len(s['extra']['running'])} 个 running —— 别 pkill shim / 别 --deploy")
+    out.append(f"{MARK[ERR if err else OK]} {err} ERR · {warn} WARN · {foot}"
+               f" · 事件 {len(evs)} 条"[:w])
+    return out
+
+
+def do_snapshot(args) -> int:
+    s = screen(args.since, tuple(re.split(r"[,\s]+", args.src)), args.events, args.level)
+    if args.json:
+        print(json.dumps({"ts": s["ts"], "since": s["since"], "want": s["want"],
+                          "err": sum(1 for c in s["checks"] if c["level"] == ERR),
+                          "warn": sum(1 for c in s["checks"] if c["level"] == WARN),
+                          "running": len(s["extra"]["running"]),
+                          "checks": s["checks"], "procs": s["status"]["procs"],
+                          "ports": s["status"]["ports"], "upstreams": s["extra"]["upstreams"],
+                          "attempts": s["extra"]["recent"], "comfy_jobs": s["status"]["comfy_jobs"],
+                          "events": s["events"][-args.events:][::-1]},
+                         ensure_ascii=False, indent=2))
+        return 1 if any(c["level"] == ERR for c in s["checks"]) else 0
+    for ln in render(s, args.width, args.inspect):
+        print(ln)
+    return 1 if any(c["level"] == ERR for c in s["checks"]) else 0
+
+
+def do_tui(args) -> int:
+    """curses 薄壳：数据全部来自 screen()，展示不额外判定。"""
+    import curses
+
+    want = re.split(r"[,\s]+", args.src)
+    ev_max, level, drill = args.events, args.level, 0
+
+    def loop(stdscr):
+        nonlocal want, ev_max, level, drill
+        stdscr.keypad(True)
+        try:
+            curses.curs_set(0)               # 有些 pty（`script`、TERM=dumb）不支持隐藏光标
+        except curses.error:
+            pass
+        while True:
+            h, wd = stdscr.getmaxyx()
+            s = screen(args.since, tuple(want), ev_max, level)
+            # 屏幕不够高就少画几条时间线 —— 时间线是这里最可牺牲的部分，底行判定必须留着
+            for _ in range(4):
+                lines = render(s, wd - 1, drill)
+                if len(lines) <= h - 1:
+                    break
+                s["ev_max"] = max(2, s["ev_max"] - (len(lines) - h + 1))
+            stdscr.erase()
+            for y, ln in enumerate(lines[:h - 1]):
+                try:
+                    stdscr.addstr(y, 0, ln[:wd - 1])
+                except curses.error:
+                    pass
+            hint = ("r 立即刷新 · f 切源 · w 只看 warn/error · +/- 条数 · 1-9 钻取 · q 退出"
+                    f"  [{'+'.join(want)}{' ≥' + level if level else ''} · {ev_max} 条]")
+            try:
+                stdscr.addstr(h - 1, 0, hint[:wd - 1], curses.A_REVERSE)
+            except curses.error:
+                pass
+            stdscr.refresh()
+            stdscr.timeout(max(2, args.refresh) * 1000)
+            k = stdscr.getch()
+            if k in (ord("q"), 27):
+                return 1 if any(c["level"] == ERR for c in s["checks"]) else 0
+            if k == ord("f"):
+                order = [["shim", "proxy", "main"], ["shim"], ["proxy"], ["main"]]
+                want = order[(order.index(want) + 1) % len(order)] if want in order else order[0]
+            elif k == ord("w"):
+                level = "" if level == "warn" else "warn"
+            elif k in (ord("+"), ord("=")):
+                ev_max = min(40, ev_max + 5)
+            elif k in (ord("-"), ord("_")):
+                ev_max = max(4, ev_max - 5)
+            elif ord("1") <= k <= ord("9"):
+                drill = 0 if drill == k - ord("0") else k - ord("0")
+
+    try:
+        return curses.wrapper(loop)
+    except KeyboardInterrupt:
+        return 0
+
+
 # ───────────────────────── 写操作层（build / up / launch / down / rollback）
 # 每条 §8.6 的安全规则都落成一个函数，调用点只有一句，规则不会因为换人调用而漏掉。
 
@@ -710,6 +957,78 @@ def managed_pids() -> list[int]:
 def proxy_pids() -> list[int]:
     """只匹配 proxy.py 自身：不能匹配 python_embeded/python.exe，那是主进程 spawn 的 shim。"""
     return pgrep(r"runtime/proxy\.py")
+
+
+# 通路 2 的常驻形态：LaunchAgent。ctl up 起的进程再「脱离」也仍是我方临时手笔，
+# 重启就没了；服务化之后开机自启、崩了 launchd 自动拉，且不再依赖任何 AI 会话的生命周期。
+LAUNCH_AGENTS = os.path.expanduser("~/Library/LaunchAgents")
+SERVICE_LABEL = "com.libtv.h3-proxy"
+SERVICE_PLIST = os.path.join(LAUNCH_AGENTS, SERVICE_LABEL + ".plist")
+# 服务必须跑在受管目录里，不能直接跑仓库路径：~/Documents 归 TCC 管，
+# launchd 起的后台进程没有「文稿文件夹」授权 → 实测 `can't open file …/runtime/proxy.py:
+# [Errno 1] Operation not permitted`，KeepAlive 于是变成每 15 s 一次的失败重试。
+SERVICE_DIR = os.path.join(MANAGED, "proxy")
+SERVICE_FILES = {"proxy.py": PROXY_SRC, "shim.py": SHIM_SRC}   # proxy.py 会 import shim，两个都得在
+
+
+def service_drift() -> list[str]:
+    return [n for n, src in SERVICE_FILES.items()
+            if not os.path.isfile(os.path.join(SERVICE_DIR, n))
+            or sha(os.path.join(SERVICE_DIR, n)) != sha(src)]
+
+
+def deploy_service_files() -> list[str]:
+    os.makedirs(SERVICE_DIR, exist_ok=True)
+    done = []
+    for name, src in SERVICE_FILES.items():
+        with open(src, "rb") as fh:
+            body = fh.read()
+        tmp = os.path.join(SERVICE_DIR, name + ".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp, os.path.join(SERVICE_DIR, name))       # 先落临时文件再换，别留半个文件
+        os.chmod(os.path.join(SERVICE_DIR, name), 0o600)
+        done.append(name)
+    return done
+
+
+def service_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def service_loaded() -> tuple[bool, str]:
+    """`launchctl print` 是权威判据；`launchctl list` 只给一行，看不到没加载的 job。"""
+    r = subprocess.run(["launchctl", "print", f"{service_domain()}/{SERVICE_LABEL}"],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        pid = next((ln.split("=")[-1].strip() for ln in r.stdout.splitlines()
+                    if ln.strip().startswith("pid =")), "-")
+        return True, f"pid {pid}"
+    return False, (r.stderr or r.stdout).strip().splitlines()[-1][:120]
+
+
+def service_plist() -> dict:
+    return {
+        "Label": SERVICE_LABEL,
+        "ProgramArguments": [sys.executable, os.path.join(SERVICE_DIR, "proxy.py"), "--multi"],
+        "RunAtLoad": True,
+        "KeepAlive": True,                    # 崩了/被杀都要拉回来（ThrottleInterval 防打转）
+        "ThrottleInterval": 15,
+        "WorkingDirectory": SERVICE_DIR,
+        "StandardOutPath": os.path.join(LOGS, "proxy.out.log"),
+        "StandardErrorPath": os.path.join(LOGS, "proxy.err.log"),
+        # 钉死日志目录：launchd 环境里没有我们的 shell 变量，不钉就会漂到别处
+        "EnvironmentVariables": {"H3_LOG_DIR": LOGS,
+                                 "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    }
+
+
+def service_state() -> tuple[bool, bool, str]:
+    inst = os.path.isfile(SERVICE_PLIST)
+    if not inst:
+        return False, False, "未安装（通路 2 靠手工 ctl up，重启后不会自启）"
+    loaded, note = service_loaded()
+    return inst, loaded, (f"已加载 {note}" if loaded else f"plist 在但没加载：{note}")
 
 
 def assert_no_running(what: str) -> list[dict]:
@@ -755,9 +1074,14 @@ def patched_bundles() -> list[dict]:
     return out
 
 
-def app_pid(bundle: str, timeout: float = 25.0) -> int | None:
-    """open 是异步的：等主进程真的按可执行路径出现，别把「命令返回 0」当成「app 起来了」。"""
-    pat = re.escape(bundle) + r"/Contents/MacOS/LibTV$"
+def app_pid(bundle: str, timeout: float = 180.0) -> int | None:
+    """open 是异步的：等主进程真的按可执行路径出现，别把「命令返回 0」当成「app 起来了」。
+
+    可执行文件名是 ``LibTV Desktop``（带空格），所以**不能**给模式加 ``$`` 锚：
+    ``…/Contents/MacOS/LibTV$`` 永远匹配不上 → 会把成功的启动误判成失败。
+    与 ``bundles()`` 用同一个前缀，取最小 pid（主进程先于 helper/utilityProcess 出现）。
+    """
+    pat = re.escape(bundle) + r"/Contents/MacOS/LibTV"
     until = time.time() + timeout
     while time.time() < until:
         pids = pgrep(pat)
@@ -829,6 +1153,22 @@ def _reload_shim(dry: bool) -> int:
 def note(cmd: str, why: str, dry: bool) -> None:
     print(("[dry-run] " if dry else "") + cmd)
     print(f"     ↳ {why}")
+
+
+def spawn_detached(argv: list, out: str, pidfile: str) -> str:
+    """生成「能活过本次 shell 调用」的常驻启动命令（proxy 必须常驻，是我方唯一长期持有的进程）。
+
+    ``nohup … &`` 不够：nohup 只挡 SIGHUP，进程仍在调用方的进程组里 ——
+    AI 的 Shell 工具一收尾就整组被杀，症状是「当场端口在听、几分钟后 8188/8189/8190 全空」。
+    先用极小的中间进程 ``os.setsid()`` 开新会话再 fork，中间进程随即退出，
+    proxy 被 launchd 收养、自成一个会话/进程组，杀不到。
+    """
+    body = ("import os,subprocess;"
+            "os.setsid();"
+            f"c=subprocess.Popen({argv!r},stdin=subprocess.DEVNULL,"
+            f"stdout=open({out!r},'ab'),stderr=subprocess.STDOUT);"
+            f"open({pidfile!r},'w').write(str(c.pid)+chr(10))")
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(body)}"
 
 
 def run_plan(plan: list[dict], dry: bool, as_json: bool = False) -> int:
@@ -905,6 +1245,217 @@ def do_build(args) -> int:
     return 0
 
 
+# ───────────────────────── MiniMax Design L1（18188 伪装后端）
+
+def design_paths(args) -> tuple[str, str]:
+    data_dir = os.path.abspath(os.path.expanduser(args.data_dir))
+    install_dir = design_proxy.resolve_install_root(data_dir, args.install_dir)
+    return data_dir, install_dir
+
+
+def design_proxy_pids() -> list[int]:
+    return pgrep(r"runtime/design_proxy\.py")
+
+
+def design_stats(port: int) -> dict | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/system_stats", timeout=2) as response:
+            return json.loads(response.read())
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def design_base(stats: dict | None) -> str | None:
+    argv = ((stats or {}).get("system") or {}).get("argv") or []
+    if "--base-directory" not in argv:
+        return None
+    try:
+        return os.path.abspath(argv[argv.index("--base-directory") + 1])
+    except (IndexError, ValueError):
+        return None
+
+
+def design_command(args, command: str, data_dir: str, install_dir: str) -> str:
+    argv = [sys.executable, design_proxy.__file__, command,
+            "--data-dir", data_dir, "--install-dir", install_dir,
+            "--plugin-dir", args.plugin_dir]
+    if args.bundle_target:
+        argv += ["--bundle-target", args.bundle_target]
+    if command == "serve":
+        argv += ["--port", str(args.port)]
+        for upstream in args.upstream or []:
+            argv += ["--upstream", upstream]
+    return shlex.join(argv)
+
+
+def do_design_up(args) -> int:
+    data_dir, install_dir = design_paths(args)
+    userdata = os.path.join(install_dir, "userdata")
+    if not args.prepare_only and port_open(args.port):
+        stats = design_stats(args.port)
+        base = design_base(stats)
+        if base == userdata and design_proxy_pids():
+            print(f"Design 伪装后端已在 127.0.0.1:{args.port}，userdata={userdata}")
+            return 0
+        raise Refused(f"127.0.0.1:{args.port} 已被其他后端占用（base-directory={base}）；"
+                      "先退出或停止它，拒绝接管真实 ComfyUI")
+    if design_proxy_pids() and not port_open(args.port):
+        raise Refused("已有 design_proxy.py 进程但端口未就绪；先查 "
+                      f"{os.path.join(data_dir, 'design-proxy.out.log')}，不要重复启动")
+
+    if args.prepare_only:
+        plan = [{"cmd": design_command(args, "prepare-state", data_dir, install_dir),
+                 "why": "只预置 current.json/.ready/userdata，不启动 18188；不覆盖真实安装"}]
+    else:
+        out = os.path.join(data_dir, "design-proxy.out.log")
+        pidfile = os.path.join(PIDS_DIR, "design-proxy.pid")
+        command = design_command(args, "serve", data_dir, install_dir)
+        plan = [{"cmd": f"mkdir -p {shlex.quote(data_dir)} {shlex.quote(PIDS_DIR)}; "
+                        f"nohup {command} >> {shlex.quote(out)} 2>&1 & echo $! > {shlex.quote(pidfile)}",
+                 "why": "先预置安装态，再常驻 18188 HTTP/WS 反代；pid 文件只用于记账"}]
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json or args.prepare_only:
+        return rc
+    if wait_ports([args.port], True, timeout=15) != [args.port]:
+        print(f"❌ 18188 未就绪，详见 {os.path.join(data_dir, 'design-proxy.out.log')}", file=sys.stderr)
+        return 1
+    stats = design_stats(args.port)
+    if design_base(stats) != os.path.abspath(userdata):
+        print(f"❌ 端口已开但 /system_stats 不可用或 argv 未改写，详见 "
+              f"{os.path.join(data_dir, 'design-proxy.out.log')} / design-proxy.jsonl",
+              file=sys.stderr)
+        return 1
+    print(f"✅ Design 伪装后端已监听 127.0.0.1:{args.port}；事件流 "
+          f"{os.path.join(data_dir, 'design-proxy.jsonl')}")
+    print(f"   base-directory = {design_base(stats)}")
+    return 0
+
+
+def do_design_down(args) -> int:
+    data_dir, install_dir = design_paths(args)
+    pids = design_proxy_pids()
+    plan: list[dict] = []
+    if pids:
+        step(plan, ["kill", *map(str, pids)], "只停 runtime/design_proxy.py，不碰真实 ComfyUI")
+        step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "design-proxy.pid")], "清理记账 pid 文件")
+    else:
+        print("没有在跑的 design_proxy.py；18188 上的其他进程不会被停止")
+    command = "purge-state" if args.purge_state else "restore-state"
+    why = ("恢复/删除 backend-state.json，并只删除本实现创建的 current.json/.ready"
+           if args.purge_state else "恢复启动前的 backend-state.json；保留伪装安装态以便下次启动")
+    step(plan, [design_command(args, command, data_dir, install_dir)], why)
+    return run_plan(plan, args.dry_run or args.json, args.json)
+
+
+def do_design_status(args) -> int:
+    data_dir, install_dir = design_paths(args)
+    state_path = os.path.join(data_dir, "backend-state.json")
+    current_path = os.path.join(install_dir, "backend", "current.json")
+    try:
+        state = design_proxy.read_json(state_path)
+    except (OSError, ValueError):
+        state = {}
+    try:
+        current = design_proxy.read_json(current_path)
+    except (OSError, ValueError):
+        current = {}
+    stats = design_stats(args.port)
+    argv = ((stats or {}).get("system") or {}).get("argv") or []
+    result = {
+        "pids": design_proxy_pids(), "port": args.port, "responding": stats is not None,
+        "argv": argv, "dataDir": data_dir, "installDir": install_dir,
+        "current": current, "backendState": state,
+        "managedByProxy": state.get("managedBy") == design_proxy.MARKER,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(f"design_proxy pids: {result['pids'] or '无'}")
+    print(f"18188 responding: {result['responding']}")
+    print(f"installDir: {install_dir}")
+    print(f"current: {current.get('version') or '缺失'} / {current.get('buildId') or '-'}"
+          f" / managedBy={current.get('managedBy') or 'real-or-unknown'}")
+    print(f"backend-state: pid={state.get('pid')} port={state.get('port')}"
+          f" managedBy={state.get('managedBy') or 'real-or-unknown'}")
+    if argv:
+        print(f"system.argv: {argv}")
+    return 0
+
+
+def do_design_h3(args) -> int:
+    data_dir = os.path.abspath(os.path.expanduser(args.data_dir))
+    if args.action == "status":
+        result = design_proxy.h3_i2v_status(data_dir)
+        try:
+            catalog = design_proxy.fetch_json(
+                args.gateway.rstrip("/") + "/api/comfyui/featured-workflows?locale=zh")
+            item = design_proxy.featured_item(catalog)
+            result["catalog"] = {key: item.get(key) for key in (
+                "installed", "selectable", "readiness", "reason", "dependencyAvailability")}
+        except design_proxy.DesignError as exc:
+            result["catalogError"] = str(exc)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else
+              f"mapped={result['mapped']} graphMatches={result['graphMatches']} "
+              f"workflow={result['workflowPath']}")
+        if result.get("catalog"):
+            catalog = result["catalog"]
+            print(f"Design: installed={catalog.get('installed')} "
+                  f"selectable={catalog.get('selectable')} readiness={catalog.get('readiness')}")
+            if catalog.get("reason"):
+                print(f"reason: {catalog['reason']}")
+        if result.get("installsError") or result.get("workflowError"):
+            print(result.get("installsError") or result.get("workflowError"), file=sys.stderr)
+            return 1
+        preflight = result.get("preflight") or {}
+        if not args.json and preflight.get("files"):
+            print(f"Preflight root configured={preflight.get('configured')}: {preflight.get('root')}")
+            for item in preflight["files"]:
+                print(f"  {item['state']:11} {item['directory']}/{item['name']}")
+        return 0
+
+    if args.action in ("preflight-enable", "preflight-disable"):
+        apply = not (args.dry_run or args.json)
+        if args.action == "preflight-enable":
+            result = design_proxy.enable_h3_preflight(data_dir, apply=apply)
+        else:
+            result = design_proxy.disable_h3_preflight(data_dir, apply=apply)
+        result["dryRun"] = not apply
+        if not apply or args.json or args.dry_run:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        print(("✅ 已创建/更新预检占位并加入模型搜索路径"
+                if args.action == "preflight-enable" else "✅ 已移除自有预检占位和模型路径"))
+        print(f"   root={result['root']}")
+        if args.action == "preflight-enable":
+            print("   这些文件不是真实权重；官方 BF16 图若被执行会加载失败。")
+        else:
+            print(f"   同名真实文件保留：{len(result['preexistingKept'])} 个")
+        return 0
+
+    if args.action == "disable":
+        result = design_proxy.disable_h3_i2v(
+            data_dir, apply=not (args.dry_run or args.json))
+    else:
+        official, zh, en = design_proxy.h3_fetch_inputs(
+            args.gateway, args.official_detail, args.featured_zh, args.featured_en)
+        result = design_proxy.enable_h3_i2v(
+            data_dir, official, zh, en, apply=not (args.dry_run or args.json))
+    result["dryRun"] = bool(args.dry_run or args.json)
+    if args.json or args.dry_run:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "disable":
+        print(("✅ 已移除 H3 template 映射" if result["removed"] else "无需变更")
+              + f"；工作流文件保留：{result.get('workflowKept', '')}")
+        return 0
+    print(f"✅ H3 派生工作流已写入：{result['workflowPath']}")
+    print(f"   graph_sha256={result['graphSha256']}")
+    print(f"   source_sha256={result['sourceSha256']}")
+    print(f"   installs={result['installsPath']}")
+    print("   下一步：design-h3-i2v preflight-enable（如已获占位授权）或 status 查看依赖。")
+    return 0
+
+
 def do_up(args) -> int:
     if not os.path.isfile(PROXY_SRC):
         raise Refused(f"缺 {PROXY_SRC}")
@@ -919,13 +1470,12 @@ def do_up(args) -> int:
     if not args.multi and args.port not in LISTEN_PORTS:
         print(f"ℹ️  只转发 127.0.0.1:{args.port}：comfy-cli 的 models 族硬编码 8188，"
               "换端口只为调试（常规用 --multi）")
-    conf = "--multi" if args.multi else f"--listen 127.0.0.1:{args.port} --target {args.target}"
+    conf = ["--multi"] if args.multi else ["--listen", f"127.0.0.1:{args.port}", "--target", args.target]
     out = os.path.join(LOGS, "proxy.out.log")
     pidfile = os.path.join(PIDS_DIR, "proxy.pid")
     plan = [{"cmd": f"mkdir -p {shlex.quote(PIDS_DIR)} {shlex.quote(os.path.dirname(out))}; "
-                    f"nohup {sys.executable} {PROXY_SRC} {conf} "
-                    f">> {shlex.quote(out)} 2>&1 & echo $! > {shlex.quote(pidfile)}",
-             "why": "proxy 是通路 2 的必经件（models 族硬编码回落 8188），detached 常驻；"
+                    + spawn_detached([sys.executable, PROXY_SRC] + conf, out, pidfile),
+             "why": "proxy 是通路 2 的必经件（models 族硬编码回落 8188），开新会话常驻；"
                     "pid 文件只为 status 显示，成败一律按端口判"}]
     plan.append({"cmd": f"python3 {os.path.join(ROOT, 'ctl.py')} tail --src proxy --since 60s --max 5",
                  "why": "确认 listen / heartbeat 事件（人能看到它在起作用）"})
@@ -984,8 +1534,11 @@ def do_launch(args) -> int:
         return rc
     pid = app_pid(b["path"])
     if pid is None:
-        print(f"❌ {os.path.basename(b['path'])} 没按可执行路径出现：启动失败"
-              "（查 main*.log 与 python3 ctl.py explain）", file=sys.stderr)
+        print(f"❌ {os.path.basename(b['path'])} 没按可执行路径出现：启动失败\n"
+              f"   等满 180 s 仍无进程。首次启动一份新拷贝的 bundle 要先过 syspolicyd 评估 + "
+              "local-h3 重建，可能更久；先自己确认：\n"
+              f"     pgrep -fl {shlex.quote(os.path.join(b['path'], 'Contents/MacOS'))}\n"
+              "   确实没起来就查 main*.log 与 python3 ctl.py explain", file=sys.stderr)
         return 1
     print(f"✅ {os.path.basename(b['path'])} pid={pid}")
     if args.wait:
@@ -1026,6 +1579,98 @@ def do_down(args) -> int:
     still = [p for p in LISTEN_PORTS if port_open(p)]
     print("✅ 8188/8189/8190 已释放" if not still
           else f"⚠️ 仍在听 {still}：不是 ctl 起的进程（ctl status 看端口占用者）")
+    return 0
+
+
+def do_install_service(args) -> int:
+    if not os.path.isfile(PROXY_SRC):
+        raise Refused(f"缺 {PROXY_SRC}")
+    inst, loaded, note = service_state()
+    if loaded and not args.force:
+        print(f"✅ 服务已在跑：{SERVICE_LABEL}（{note}）—— 要换 plist 先 uninstall-service 再装")
+        return 0
+    pids = proxy_pids()
+    plan: list[dict] = []
+    if pids:
+        assert_no_running("把手工起的 proxy 换成 LaunchAgent")
+        step(plan, ["kill", *map(str, pids)],
+             "先让位：手工起的 proxy 占着 8188/8189/8190，服务 bind 不上会被 KeepAlive 反复重启")
+        step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "proxy.pid")],
+             "清掉手工记账的 pid 文件，此后端口归属由 launchd 说")
+    if loaded:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{SERVICE_LABEL}"],
+             "已加载先摘掉 —— plist 改了必须重新 bootstrap 才生效")
+    body = plistlib.dumps(service_plist(), fmt=plistlib.FMT_XML).decode()
+    launch = ["launchctl", "bootstrap", service_domain(), SERVICE_PLIST]
+    extras = [(f"sync {', '.join(sorted(SERVICE_FILES))} → {SERVICE_DIR}",
+               "launchd 起的进程没有 ~/Documents 的 TCC 授权（实测 Operation not permitted），"
+               "所以服务跑受管副本；proxy.py 会 import shim，两个一起放"),
+              (f"write {SERVICE_PLIST}",
+               f"0644，{len(body)} B：RunAtLoad + KeepAlive(15s) + H3_LOG_DIR 钉死"),
+              (" ".join(launch), "装载并立刻起跑")]
+    if args.dry_run or args.json:
+        if args.json:
+            print(json.dumps({"label": SERVICE_LABEL, "plist": SERVICE_PLIST,
+                              "job": service_plist(), "run_from": SERVICE_DIR,
+                              "drift": service_drift(), "would_stop_proxy": pids,
+                              "service": note}, ensure_ascii=False, indent=2))
+        for cmd, why in extras:
+            plan.append({"cmd": cmd, "why": why})
+        return run_plan(plan, True, args.json)
+    run_plan(plan, False)
+    for cmd, why in extras[:2]:
+        print(f"[→] {cmd}")
+        print(f"     ↳ {why}")
+    deploy_service_files()
+    os.makedirs(LAUNCH_AGENTS, exist_ok=True)
+    os.makedirs(LOGS, exist_ok=True)
+    with open(SERVICE_PLIST, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(SERVICE_PLIST, 0o644)
+    print(f"[→] {extras[2][0]}")
+    r = subprocess.run(launch, capture_output=True, text=True)
+    if r.returncode and "already" not in (r.stderr or "").lower():
+        r2 = subprocess.run(["launchctl", "load", "-w", SERVICE_PLIST],
+                            capture_output=True, text=True)
+        if r2.returncode:
+            print(f"❌ 装载失败：bootstrap={r.stderr.strip()[:120]} load={r2.stderr.strip()[:120]}\n"
+                  f"   plist 留在 {SERVICE_PLIST}，可 uninstall-service 清掉或手工 ctl up 先用着", file=sys.stderr)
+            return 1
+    got = wait_ports(LISTEN_PORTS, True, timeout=30.0)      # KeepAlive 首次起跑可能慢
+    inst, loaded, note = service_state()
+    if loaded and len(got) == len(LISTEN_PORTS):
+        print(f"✅ {SERVICE_LABEL} {note}；{got} 在听 → 10.203.3.52:8000/8001/8002")
+        print(f"   plist: {SERVICE_PLIST}")
+        print("   想验常驻：kill 掉那个 pid，15 s 内 launchd 会重新拉起（ctl snapshot 的 proxy 灯会先 ⚠ 后 ✓）")
+        return 0
+    print(f"⚠️ 服务态：{note}；端口只起了 {got}（缺 {sorted(set(LISTEN_PORTS) - set(got))}）。\n"
+          f"   看 {os.path.join(LOGS, 'proxy.err.log')} 与 `launchctl print {service_domain()}/{SERVICE_LABEL}`；"
+          f"急着用可以 uninstall-service 后 ctl up", file=sys.stderr)
+    return 1
+
+
+def do_uninstall_service(args) -> int:
+    inst, loaded, note = service_state()
+    if not inst:
+        print("没装过服务（plist 不在），无需卸载")
+        return 0
+    plan: list[dict] = []
+    if loaded:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{SERVICE_LABEL}"],
+             "停 job 并从 launchd 摘掉 —— 会顺带杀掉 proxy，8188/8189/8190 随之释放")
+    step(plan, ["rm", "-f", SERVICE_PLIST],
+         "只删 plist；logs/h3-proxy.log 与 proxy.out.log 是历史事件流，不删")
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    inst2, loaded2, note2 = service_state()
+    still = [p for p in LISTEN_PORTS if port_open(p)]
+    if inst2 or loaded2:
+        print(f"❌ 仍在：{'plist 还在' if inst2 else ''} {note2}", file=sys.stderr)
+        return 1
+    print(f"✅ 已卸载（{note}）"
+          + (f"；⚠️ 端口仍被 {still} 占着（不是我方的？ctl status 看占用者）" if still
+             else "；通路 2 要再用得手工 python3 ctl.py up"))
     return 0
 
 
@@ -1096,6 +1741,23 @@ def main() -> int:
     x.add_argument("--since", default="60m")
     x.add_argument("--json", action="store_true")
 
+    sn = sub.add_parser("snapshot", help="一屏只读快照：三盏灯 + 远端 + 台账 + 合流时间线")
+    sn.add_argument("--src", default="shim,proxy,main")
+    sn.add_argument("--since", default="30m")
+    sn.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
+    sn.add_argument("--events", type=int, default=10, help="时间线只留最新的 N 条")
+    sn.add_argument("--inspect", type=int, default=0, help="钻取时间线第 N 条，打印完整事件 JSON")
+    sn.add_argument("--width", type=int, default=100)
+    sn.add_argument("--json", action="store_true")
+
+    tu = sub.add_parser("tui", help="curses 实时版 snapshot（同一份取数，不另造展示协议）")
+    tu.add_argument("--src", default="shim,proxy,main")
+    tu.add_argument("--since", default="30m")
+    tu.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
+    tu.add_argument("--events", type=int, default=10)
+    tu.add_argument("--refresh", type=int, default=10,
+                    help="刷新间隔秒：一屏要跑 verify_patch + 远端只读，约 2 s，别设太小")
+
     # 写操作：一律 --dry-run 先看命令、--json 给 TUI/CI；前置断言在函数里，不在人身上
     b = sub.add_parser("build", help="跑补丁流水线（build.sh），跑完强制锚点复检 + 部署 shim")
     b.add_argument("--deploy", action="store_true", help="产物装进运行副本（需 0 running 且副本已退出）")
@@ -1112,6 +1774,55 @@ def main() -> int:
     u.add_argument("--target", default="10.203.3.52:8000", help="单条转发时的远端 host:port")
     u.add_argument("--dry-run", dest="dry_run", action="store_true")
     u.add_argument("--json", action="store_true")
+
+    sv = sub.add_parser("install-service",
+                        help="把 proxy 装成 LaunchAgent（RunAtLoad + KeepAlive，开机自启、崩了自动拉）")
+    sv.add_argument("--force", action="store_true",
+                    help="服务已在跑也要重写 plist 并重新 bootstrap")
+    sv.add_argument("--dry-run", dest="dry_run", action="store_true")
+    sv.add_argument("--json", action="store_true")
+
+    us = sub.add_parser("uninstall-service", help="bootout 并删 plist（端口随之释放，日志不动）")
+    us.add_argument("--dry-run", dest="dry_run", action="store_true")
+    us.add_argument("--json", action="store_true")
+
+    du = sub.add_parser("design-up", help="起 MiniMax Design 的 18188 伪装后端并预置安装态")
+    du.add_argument("--prepare-only", action="store_true", help="只写 current.json/.ready，不启动反代")
+    du.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
+    du.add_argument("--install-dir", default="", help="自定义托管安装根（默认=data-dir）")
+    du.add_argument("--plugin-dir", default=design_proxy.DEFAULT_PLUGIN_DIR)
+    du.add_argument("--bundle-target", default="", help="默认按当前平台选择，如 darwin-arm64")
+    du.add_argument("--port", type=int, default=18188)
+    du.add_argument("--upstream", action="append", help="host:port，可重复；默认 8000/8001/8002")
+    du.add_argument("--dry-run", dest="dry_run", action="store_true")
+    du.add_argument("--json", action="store_true")
+
+    dd = sub.add_parser("design-down", help="停 Design 伪装后端；可选清除我方伪造的安装态")
+    dd.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
+    dd.add_argument("--install-dir", default="")
+    dd.add_argument("--plugin-dir", default=design_proxy.DEFAULT_PLUGIN_DIR)
+    dd.add_argument("--bundle-target", default="")
+    dd.add_argument("--purge-state", action="store_true",
+                    help="只删 managedBy=libtv-local-proxy 的 current.json/.ready，保留 userdata")
+    dd.add_argument("--dry-run", dest="dry_run", action="store_true")
+    dd.add_argument("--json", action="store_true")
+
+    ds = sub.add_parser("design-status", help="查看 Design 18188 反代与状态文件")
+    ds.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
+    ds.add_argument("--install-dir", default="")
+    ds.add_argument("--port", type=int, default=18188)
+    ds.add_argument("--json", action="store_true")
+
+    dh = sub.add_parser("design-h3-i2v", help="管理 H3 官方 I2V 的可逆派生图与 featured installs 映射")
+    dh.add_argument("action", choices=(
+        "status", "enable", "disable", "preflight-enable", "preflight-disable"))
+    dh.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
+    dh.add_argument("--gateway", default=design_proxy.DEFAULT_GATEWAY)
+    dh.add_argument("--official-detail", default="", help="离线使用 include_graph 的官方详情 JSON")
+    dh.add_argument("--featured-zh", default="", help="离线中文 featured catalog/item JSON")
+    dh.add_argument("--featured-en", default="", help="离线英文 featured catalog/item JSON")
+    dh.add_argument("--dry-run", dest="dry_run", action="store_true")
+    dh.add_argument("--json", action="store_true", help="enable/disable 时只出计划，不执行")
 
     la = sub.add_parser("launch", help="从补丁副本启动 LibTV（/Applications 一律拒绝）")
     la.add_argument("--bundle", help="指定副本（默认 = 正在跑的 / 最新的补丁副本）")
@@ -1143,8 +1854,23 @@ def main() -> int:
         return do_tail(args)
     if args.cmd == "explain":
         return do_explain(args)
-    if args.cmd in ("build", "up", "launch", "down", "rollback"):
-        fn = {"build": do_build, "up": do_up, "launch": do_launch,
+    if args.cmd == "design-status":
+        return do_design_status(args)
+    if args.cmd == "design-h3-i2v":
+        try:
+            return do_design_h3(args)
+        except (Refused, design_proxy.DesignError) as exc:
+            print(f"❌ 拒绝 {args.cmd}：{exc}", file=sys.stderr)
+            return 1
+    if args.cmd == "snapshot":
+        return do_snapshot(args)
+    if args.cmd == "tui":
+        return do_tui(args)
+    if args.cmd in ("build", "up", "install-service", "uninstall-service",
+                    "design-up", "design-down", "launch", "down", "rollback"):
+        fn = {"build": do_build, "up": do_up, "install-service": do_install_service,
+              "uninstall-service": do_uninstall_service, "design-up": do_design_up,
+              "design-down": do_design_down, "launch": do_launch,
               "down": do_down, "rollback": do_rollback}[args.cmd]
         try:
             return fn(args)

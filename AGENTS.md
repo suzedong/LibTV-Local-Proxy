@@ -26,6 +26,7 @@
 运行副本        /tmp/LibTV-<字母>.app 或 /private/tmp/…  ← 名字会变、可能多个并存、/tmp 会被清理
 受管安装树      ~/Library/Application Support/LibTV/local-h3/
 受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
+受管 proxy 副本  local-h3/proxy/{proxy,shim}.py                ← LaunchAgent 跑这份，不是仓库那份（TCC）
 任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
 事件流 / 主进程日志  ~/Library/Application Support/LibTV/logs/
                     （h3-shim.log、h3-proxy.log、h3-shim.err.log 与主进程 main*.log **同一目录**；
@@ -41,8 +42,11 @@ python3 ctl.py doctor [--json]      # 体检，有 ERR 则 exit 1；末尾直接
 python3 ctl.py status  [--json]     # 进程 / 端口 / 副本 / attempt 台账 / 日志体积
 python3 ctl.py tail    [--src shim,proxy,main --since 30m --level warn --attempt N --follow]
 python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
+python3 ctl.py snapshot [--src shim,proxy,main --since 30m --level warn --events N --inspect N --json]
+python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + 合流时间线 + 1-9 钻取（有 ERR 则 exit 1）
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | rollback [--purge …]
+python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
 ```
 
 写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）。
@@ -76,7 +80,8 @@ python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait 90] | ro
 - `shim.py` 是**单文件**：部署形态 = 整份文件贴进 `python.exe`，拆模块会全 `ModuleNotFoundError`。事件格式（`_emit`/`ev`/`make_emitter`）由 `proxy.py` `import shim` 复用，别各写一套。
 - shim 侧**禁止再往 stderr 打印**：主进程把 stderr 逐行转进 `main*.log`，而那里只认白名单
   （scope `host.local-h3` + 8 类 msg，见 `ctl.py MAIN_MSGS`）——非白名单文本 = 污染唯一可读日志。诊断走 JSONL 事件流。
-- 时间戳：主进程 `main-*.log` 的 ts 是**本地 +08:00 无时区标记**，我方是 UTC `Z`；跨源比较/`--since` 一律先归一到 epoch（`ctl.py _epoch()` 已处理，别退回字符串比较，差 8 小时）。
+- 时间戳：两套日志的 `ts` **都是 UTC 带 `Z`**（实测 `main*.log` 里 `+08:00` 出现 0 次），但 `ctl.py` 显示本地钟；
+  跨源比较/`--since` 一律先经 `ctl.py _epoch()` 归一，**别拿显示的本地时间当原始 `ts` 去比**（差 8 小时）。
 - 事件只说明「发生过的通信」，不证明产物内容一致；shim 事件必须归属 `host_spawned` 为真的那次 `start`，孤儿事件剔除并报 INFO。
 
 ## 改动的门禁
@@ -97,7 +102,26 @@ python3 ctl.py doctor
 ## 已知坑（别在这里重复踩）
 
 - 补丁副本名会漂，可能多副本并存且共用同一个 `local-h3` → 多实例并行会互相踩任务台账。
+- 副本主程序的可执行文件名是 **`Contents/MacOS/LibTV Desktop`（带空格）**：pgrep 模式若写成 `…/MacOS/LibTV$`
+  会永远匹配不上 → 把成功的启动误判成失败（`ctl.py app_pid()` 曾踩）。用不带 `$` 锚的前缀。
+- `open <副本>` 对一份**新拷贝**的 bundle 要先过 syspolicyd 评估 + `local-h3` 重建，进程可能 2 分钟后才出现；
+  `ctl launch` 的等待窗口已放到 180 s，别在脚本里自己 `sleep 5` 就判失败。
 - LibTV 自动更新会覆盖 `Contents/Resources/app.asar`：`doctor` 比对 `vendor` 与 `/Applications` 的 sha，不同就先刷新 vendor 备份。
 - 远端 8002 显存常吃紧（曾 1.0/24.0 GB free）；两条通路共用同一批 4090。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
 - `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配，且被补丁 #4 放行的 `GetVideoComponents` 会额外产生输出项。
+- `ctl up` **不能**用 `nohup … &`：那只挡 SIGHUP，proxy 仍在调用方进程组里，AI 的 Shell 一收尾就被整组杀掉
+  （症状：当场三端口在听、几分钟后 `doctor` 又报没在听；pid 4531 / 42093 两次都这样）。
+  常驻启动一律走 `ctl.py spawn_detached()`（中间进程 `os.setsid()` 后 fork，自己立刻退出）。
+  别把 proxy 与 shim 的 `/system_stats` 行为搞混：proxy **原样透传**远端形态（`vram_free`/`torch_vram_*`），
+  改那 4 个字段是通路 1 shim 的契约（DESIGN §3.4）。
+- LaunchAgent **不能直接跑仓库里的 `runtime/proxy.py`**：`~/Documents` 归 TCC 管，launchd 起的后台进程没有
+  「文稿文件夹」授权 → 实测 `can't open file …: Operation not permitted`、`last exit code = 2`、
+  `state = spawn scheduled`，KeepAlive 变成每 15 s 的失败重试。`ctl install-service` 因此先把
+  `proxy.py`+`shim.py` 同步到 `local-h3/proxy/`（proxy 会 `import shim`）再指过去；改了这两个文件要
+  `install-service --force` 刷新副本（`doctor` 的「常驻 proxy 副本 == 工作区」会报漂移）。
+  `launchctl bootstrap` 在受限上下文里回 `Bootstrap failed: 5`，代码退回 `load -w`；改 plist 前要先 `bootout`。
+- 主进程那条 `h3-runtime-vram-headroom-skipped {reason:"missing"}` WARN **不是故障、也别想去修**：
+  它读的是主进程对**本机**的 NVIDIA 显存探测（`hostProbe.vramTotalsMib()`），探测只在 `platform==="win32"` 跑，
+  Mac 上永远 `void 0` → `reason:"missing"`，跳过的是传给 `prepareLaunch` 的 headroom GiB，启动照常。
+  跟 shim 改写 `/system_stats` 那 4 个字段无关（DESIGN §7）。

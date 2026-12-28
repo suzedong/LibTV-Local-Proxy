@@ -855,13 +855,15 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 
 | 层 | 范围 | 需要的东西 | 状态 |
 | --- | --- | --- | --- |
-| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🔶 静态结论，未真 app 实测 |
-| **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 尚未调研 |
+| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟡 真 app 编辑器已打开且连接/预览正常；两次画布 `/run` 未到 `/prompt`，排队/进度/新产物回流尚未端到端验收 |
+| **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 featured installs 与桌面预检已通过：`installed/selectable=true`、`readiness=ready`；`/run` 只创建节点并等待队列超时，未验证编译提交与任务回流 |
 
-实施要点（候选设计，不是已实现）：
+实施要点（L1 已按此落地，代码为 `runtime/design_proxy.py`）：
 
-- **协议零改写**：不碰 `/prompt`、graph、`/history`、`/view` 的业务内容；只改写
+- **业务协议零改写**：不碰 `/prompt`、graph、`/history`、`/view` 的业务内容；只改写
   `GET /system_stats` 的 `system.argv`（其余字段透传），并正确处理 CORS 与 WebSocket Upgrade。
+  `/api` 前缀只在代理内部规范化用于选路，转发仍用原始路径；发往远端前额外剥离
+  `Sec-Fetch-Site`（真实 Design 的 `cross-site` 会被远端以 403 空响应拒绝）。
   这与 LibTV shim 的「图不改写」原则一致，但比它少掉全部 guardian/history 归一化逻辑。
 - **实例亲和是硬要求**：ComfyUI 的 `history`/`view`/`ws` 是实例本地的，必须把 `prompt_id`
   （以及 WS 的 `clientId`）绑定到同一上游；上传、提交、轮询、下载不能跨实例。
@@ -873,12 +875,82 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 - **版本漂移**：`current.json` 与 `backend-state.json` 的 `target/version/buildId` 必须跟
   `backend-bundle.json` 走；Design 或插件升级后先重新核对这三个值，再谈链路回归。
 
-### 6.6 需拍板
+已落地的最小操作面：
+
+```bash
+python3 ctl.py design-up --prepare-only   # 只预置 current.json/.ready/userdata
+python3 ctl.py design-up                  # 预置并常驻 18188；默认上游 8000/8001/8002
+python3 ctl.py design-status [--json]
+python3 ctl.py design-h3-i2v status [--json]
+python3 ctl.py design-h3-i2v enable        # 可逆派生图 + featured installs；先可用 --dry-run
+python3 ctl.py design-h3-i2v preflight-enable   # 经授权的最小合法占位 + model-paths；可撤销
+python3 ctl.py design-h3-i2v preflight-disable  # 只移除自有路径和带 marker 的占位，保留真实文件
+python3 ctl.py design-h3-i2v disable       # 只移除自有 template 映射，保留工作流文件
+python3 ctl.py design-down                # 停我方反代，恢复/删除 backend-state.json
+python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-proxy 的 current/.ready
+```
+
+- 安装目录不是简单的 `backend-<version>`：按
+  `base64url(sha256(version + NUL + buildId + NUL + target)[:4])` 计算；当前
+  `0.1.15 / build-20261113085225 / darwin-arm64` 对应 `bgfUJoQ`。
+- `prepare_state()` 不覆盖版本不同的真实 `current.json`；真实安装缺 `.ready` 也拒绝伪造。
+  只有 `current.json` 不存在（或 `.ready` 由本实现管理）时才补状态。
+- `backend-state.json` 若已有非本实现内容，首次覆盖前备份为
+  `backend-state.json.libtv-proxy-backup`；`design-down` 会恢复它，没有备份则删除我方状态。
+- 亲和映射保存在内存：`client_id/clientId`、`prompt_id`、上传/历史中见到的
+  `filename/subfolder/type`。新 client/prompt 轮询分配；WS 固定在该 client 的实例。
+  **不做 `/queue` 聚合，也不复制跨实例上传**，因此 L1 的可靠使用边界是单编辑器/单 client；
+  多 client 的全局队列视图与混合素材图仍可能需要 L2 或显式会话路由。
+- 验证：`tests/test_design_proxy.py` 覆盖状态幂等/漂移/清理、argv 改写、亲和、CORS/PNA、
+  跨站头剥离、HTTP 与 WS 往返；官方 `install-backend.py --info` 实测 `alreadyInstalled=true`，
+  `start-backend.py` 实测输出 `already-running`，未进入 venv/spawn 分支。
+- 2026-12-28 真 app：Design 4.0.24（bundle id `com.minimax.hub`）导入远端 H3 图生视频工作流并
+  新建画布打开。首次报「18188 被占用但插件无法访问」，代理日志显示 iframe origin
+  `http://wi-…hilo.localhost:8003` 的 `system_stats`/`api` 请求被远端 403；逐头复现确认触发条件是
+  `Sec-Fetch-Site: cross-site`，不是 Origin 本身。剥离后重开，画布、9 个节点、连线和已有输入预览
+  正常显示；`/api/object_info`、`/api/jobs`、`/api/view` 均 200，真实 WS 返回 101 并收到
+  `queue_remaining=0`，只读 `/api/queue` 为 running=0/pending=0。**没有点击运行、没有提交生成**，
+  所以执行中的进度与新生成产物尚未验证。
+- 2026-12-28 L2 只读核查与状态层实测：目标 capability 为
+  `generate_video:local:h3-full-i2v`，template 为
+  `template:bWluaW1heF9oM19iZjE2X2kydg`，注册源哈希 `bd893e8e…`；官方图重算哈希为
+  `e8d248bf…`，二者语义不同。`featured-workflow-installs.json` 顶层是 template→entry 的 map，
+  entry 恰好使用 `local_workflow_id/metadata/graph_sha256/source_sha256`；任一条目无效会使
+  gateway 把**整个 map** 当空。metadata 经 camel→snake 转换后由官方 parser 严格校验，且 parser
+  自行注入空 inline source，因此快照不能带 API 的 `source:"official"` 或 installed/readiness
+  等响应态。另一个坑是 attribution 的 `url` 在列表 API 中已本地化为字符串，写回快照时必须还原成
+  `{zh,en}`，否则整条 attribution（进而整个 entry）无效。
+- 执行编译器以 `installedOfficialGraph` 冻结 installs 指向的本地图；`graph_sha256` 必须对应这份
+  派生图，而 `source_sha256` 仍须等于注册的 `bd893e8e…`。依赖预检却使用 Apollo 官方
+  `featured.modelDependencies`，不是派生 loader 名称：仍检查 BF16 UNET、BF16 Qwen3VL、视频 VAE、
+  音频 VAE 四项。官方兼容布局的根 subgraph 是 7 inputs/5 widgets；旧 turbo 导入图是
+  15 inputs/13 widgets，不能按官方 5 槽位直接改写。因此派生图保留官方布局，仅替换 node 6/13
+  为远端已有的 int8/NVFP4 文件。实际写入后 gateway 先返回 `installed=true`、四依赖 missing；
+  经用户明确授权，在独立 `h3-preflight-models/` 目录创建四个带 marker 的最小合法 safetensors，
+  并把目录加入 `model-paths.json`。数秒后重查，四项均 `available=true`，整体变为
+  `selectable=true/readiness=ready`。这些占位没有扩散模型权重，不能用于真实采样。
+- 2026-12-28 两次获授权的最小 text-only `/run`：临时断开根 subgraph 的 `first_frame`/`last_frame`
+  连接 `229/230`，其余官方参数与派生 loader 不变，图哈希
+  `0dc7f758b2d7085c9a3a36c9426b1aad8ec6eaa46ea9b9f4e9a6e15b2e30f4b4`；请求结束后已恢复并核验
+  `8d79c5fb…`。正确入口是 workspace gateway（本次 `127.0.0.1:8003`，需进程环境中的 workspace
+  claim/instance/generation 头）；app gateway `8001` 对该写路由返回 404。两次 workspace 调用均为
+  HTTP 200 + `delivered=true`，但 90 秒后返回 `Timed out waiting for ComfyUI to queue workflow`：
+  `4c8295a7-24a2-44d9-9fb6-b57702ee0fe3` / `plugin-0c252d85-16b7-4ac4-8fec-80e19c18e973`，
+  `c984b16e-e96c-4b92-ab6c-adcc88d617f6` / `plugin-eed47ff4-c38f-43b8-aea0-4f783d67270f`。
+  canvas journal/receipts 显示默认画布节点已创建，但当前 `resource_v3` 前台没有打开对应编辑器；
+  18188 没有新的 `POST /prompt`，三台远端的 queue/history 也没有新 prompt。故失败点在
+  「gateway 收单 → 编辑器打开/编译/排队」之间，尚不能断言是编译器或远端模型问题；
+  `canvas_focus/pluginOpenRequest` 与 v3 画布未响应是当前主要疑点，仍需 renderer 证据。
+  原始响应保存在 `/tmp/h3-text-only-submission-workspace*.json`（临时目录可能被清理）。
+- 若 18188 未监听，Design 会从「无法访问」转到约 0.83 GB 的后端下载/更新提示；这不是下载授权，
+  不要点「立即更新」，先恢复代理并确认 `design-status` 的 argv/base-directory 与状态文件。
+
+### 6.6 决策现状
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 验收边界是 L1 还是必须到 L2 | 用户表述是「把局域网 ComfyUI 伪装成本地来用」；L1 已能让插件编辑器使用远端卡，L2 才涉及画布模型与产物回流 | 先做 L1 并真 app 验证，再按实际使用需要决定是否攻 L2 |
-| 2 | 反代代码放哪 | 本项目已有 `runtime/proxy.py`（纯 TCP，服务 8188）与 `runtime/shim.py`（HTTP/WS + 归一化） | 放本项目 `runtime/`，作为独立的 18188 伪装层；不复用 8787 的 FastAPI/任务台账 |
+| 1 | 验收边界是 L1 还是必须到 L2 | L1 已验证到画布/连接/已有预览；L2 已完成官方 installs、派生图冻结与四模型预检，能力 ready；两次 `/run` 未到 `/prompt`，提交与产物回流仍未验证 | 先定位 workspace 命令与 `resource_v3` 节点打开/会话绑定，再在明确授权下提交一个最小任务；不要把 readiness 当生成成功 |
+| 2 | 反代代码放哪 | **已定并落地** `runtime/design_proxy.py`，独立于 8188 TCP 转发与 LibTV shim；复用 shim 的 JSONL 事件格式 | 不引入 FastAPI/任务台账，不复用 8787 云协议转换 |
 | 3 | 插件 `ensureEnv("comfyui")` 是否允许自动建空 venv | 该插件无 `requirements.txt`，通常只建 venv；未实测 | 允许 Design 自建；若它联网装依赖失败，再单独预置，不修改 gateway |
-| 4 | 18188 常驻方式与端口冲突 | 目前无任何后端监听；真装托管后端后会占用该端口 | 反代启动前探测 `/system_stats` 的 argv，确认不是自己的伪装就退出并提示 |
-| 5 | 多实例策略 | 本项目 §11.1 未实现；8787 侧已有轮询 + 亲和 | 首版直接采用轮询 + `prompt_id/client_id` 亲和，不做 VRAM 选路 |
+| 4 | 18188 常驻方式与端口冲突 | `ctl design-up` 已实现；端口被非本方后端占用时拒绝启动，`design-status` 可只读核查 | 长期常驻仍需人在终端执行；未新增 LaunchAgent |
+| 5 | 多实例策略 | 首版已采用轮询 + `prompt_id/client_id/filename` 内存亲和，不做 VRAM 选路 | 单 client 边界可用；多 client 队列聚合留到真出现需求时 |
