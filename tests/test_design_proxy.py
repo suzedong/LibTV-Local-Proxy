@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -698,6 +699,77 @@ def test_h3_preflight_placeholders_are_marked_and_only_own_files_removed():
         with open(preexisting, "rb") as fh:
             assert fh.read() == b"not ours"
         assert d.read_json(config_path)["directories"] == [models]
+
+
+def test_design_service_plist_runs_managed_copy_not_repo():
+    """常驻服务的 TCC 边界：launchd 起的进程读不了 ~/Documents，所以必须跑状态根下的副本。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    import plistlib
+    job = C.design_service_plist()
+    script = job["ProgramArguments"][1]
+    assert script == os.path.join(C.DESIGN_SERVICE_DIR, "design_proxy.py")
+    assert not script.startswith(C.ROOT + os.sep), "plist 绝不能指仓库路径（launchd 没有文稿授权）"
+    assert job["ProgramArguments"][-1] == "serve"      # 路径在运行时解析，不钉 --data-dir
+    assert job["RunAtLoad"] is True and job["KeepAlive"] is True
+    assert job["ThrottleInterval"] == 15
+    assert job["EnvironmentVariables"] == {"HUB_PLUGIN_DATA_DIR": C.DESIGN_DATA_DIR}
+    assert job["StandardOutPath"].startswith(C.DESIGN_DATA_DIR)
+    assert job["StandardErrorPath"].startswith(C.DESIGN_DATA_DIR)
+    # design_proxy.py 会 import shim，副本目录里两份都得在
+    assert set(C.DESIGN_SERVICE_FILES) == {"design_proxy.py", "shim.py"}
+    assert (plistlib.loads(plistlib.dumps(job, fmt=plistlib.FMT_XML))["Label"]
+            == C.DESIGN_SERVICE_LABEL)
+
+
+def test_design_service_files_are_content_bound_and_syncable():
+    """launchd 只会闷头跑旧副本，所以漂移必须能判出来、也必须能一键刷新。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    assert C.design_service_drift() == sorted(C.DESIGN_SERVICE_FILES)   # 还没装 → 全缺
+    assert sorted(C.deploy_design_service_files()) == sorted(C.DESIGN_SERVICE_FILES)
+    assert C.design_service_drift() == []
+    for name in C.DESIGN_SERVICE_FILES:
+        assert os.stat(os.path.join(C.DESIGN_SERVICE_DIR, name)).st_mode & 0o777 == 0o600
+    with open(os.path.join(C.DESIGN_SERVICE_DIR, "shim.py"), "a", encoding="utf-8") as fh:
+        fh.write("\n# 旧副本\n")
+    assert C.design_service_drift() == ["shim.py"]
+    os.remove(os.path.join(C.DESIGN_SERVICE_DIR, "design_proxy.py"))
+    assert set(C.design_service_drift()) == {"design_proxy.py", "shim.py"}
+    C.deploy_design_service_files()
+    assert C.design_service_drift() == []
+
+
+def test_design_proxy_pids_sees_managed_copy_too():
+    """进程判据：仓库副本与状态根副本都要认。别改回 pgrep —— 它用 POSIX ERE，
+    `(?:a|b)` 编译失败，判据会恒空（design-down 就不让位，两边抢 18188）。"""
+    import time
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    probe = tempfile.mkdtemp(prefix="h3_design_pid_probe_")
+    script = os.path.join(probe, "design_proxy.py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write("import time\nwhile True: time.sleep(0.05)\n")
+    proc = subprocess.Popen([sys.executable, script])
+    try:
+        bad = subprocess.run(["pgrep", "-f", r"(?:probe)/design_proxy\.py"],
+                             capture_output=True, text=True)
+        assert bad.returncode != 0 and "Cannot compile" in (bad.stderr or "")
+        found = []
+        for _ in range(60):
+            found = C.script_pids([script])
+            if found:
+                break
+            time.sleep(0.05)
+        assert found == [proc.pid]
+        targets = {os.path.realpath(p) for p in
+                   C.design_proxy_pid_targets()}
+        assert os.path.realpath(C.DESIGN_PROXY_SRC) in targets
+        assert (len(targets) == 2 and
+                os.path.realpath(os.path.join(C.DESIGN_SERVICE_DIR, "design_proxy.py")) in targets)
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 if __name__ == "__main__":

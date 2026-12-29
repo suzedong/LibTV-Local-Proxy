@@ -77,6 +77,7 @@ BUILD_ASAR = os.path.join(ROOT, "build", "app.asar.patched")
 VENDOR_ASAR2 = "/Applications/LibTV.app/Contents/Resources/app.asar"
 SHIM_SRC = os.path.join(ROOT, "runtime", "shim.py")
 PROXY_SRC = os.path.join(ROOT, "runtime", "proxy.py")
+DESIGN_PROXY_SRC = os.path.join(ROOT, "runtime", "design_proxy.py")
 BUILD_SH = os.path.join(ROOT, "patch", "build.sh")
 INSTALLER = os.path.join(MANAGED, "installer", "installer.exe")
 # 受管 runtime 目录名带 releaseId（h3-managed-v1-20260928）→ 升级会改名，必须 glob
@@ -328,6 +329,19 @@ def doctor() -> tuple[list[dict], dict]:
         add("常驻 proxy 副本 == 工作区", WARN if drift else OK,
             "一致" if not drift else f"过期/缺失 {drift}（服务跑 {SERVICE_DIR}）",
             "python3 ctl.py install-service --force（重写副本并重新 bootstrap）" if drift else "")
+
+    # Design 是独立第三条线：没装服务就一句都不说（别把 LibTV 体检变成三通路巡检），
+    # 但装了就必须报漂移 —— launchd 只会闷头跑旧副本，没人会发现。
+    dsvc = design_service_info()
+    if dsvc["installed"]:
+        add(f"Design {DESIGN_SERVICE_LABEL} 常驻", OK if dsvc["loaded"] else WARN, dsvc["note"],
+            "" if dsvc["loaded"] else
+            "python3 ctl.py design-install-service --force（重新 bootstrap）；"
+            "只想本次会话用就 design-uninstall-service 后 design-up")
+        add("常驻 design 副本 == 工作区", WARN if dsvc["drift"] else OK,
+            f"跑 {dsvc['dir']}" + ("" if not dsvc["drift"] else f"；过期/缺失 {dsvc['drift']}"),
+            "python3 ctl.py design-install-service --force（重写副本并重新 bootstrap）"
+            if dsvc["drift"] else "")
 
     ok, detail = background_key()
     add("comfy-cli background 键", OK if ok else ERR, detail,
@@ -2148,11 +2162,15 @@ def managed_pids() -> list[int]:
     return pgrep(r"python_embeded/python\.exe")
 
 
-def proxy_pids(include_service: bool = True) -> list[int]:
-    """只认 Python 解释器 argv[1] 里的本仓库/受管 proxy，不匹配编辑器或其他项目。"""
-    targets = {os.path.realpath(PROXY_SRC)}
-    if include_service:
-        targets.add(os.path.realpath(os.path.join(SERVICE_DIR, "proxy.py")))
+def script_pids(targets: list) -> list:
+    """只认 Python 解释器 argv[1] 是这些脚本的进程，不匹配编辑器或其他项目。
+    别改回 pgrep 正则：pgrep 用 POSIX ERE，`(?:a|b)` 会 `repetition-operator operand invalid`
+    直接编译失败 → 判据恒空（曾把「代理在跑」判成没在跑）。"""
+    want = []
+    for t in targets:                       # ps 打的是原始 argv，仓库/临时目录可能带符号链接
+        for form in (t, os.path.realpath(t)):   # （/var → /private/var），两种形态都要认
+            if form not in want:
+                want.append(form)
     try:
         out = subprocess.run(["ps", "-axo", "pid=,command="],
                              capture_output=True, text=True, timeout=10)
@@ -2170,9 +2188,16 @@ def proxy_pids(include_service: bool = True) -> list[int]:
             continue
         # ps 不会给带空格的 argv 加引号（SERVICE_DIR 就有 "Application Support"），
         # 因此不能 shlex.split 后取 argv[1]；脚本路径在解释器之后，按完整路径前缀匹配。
-        if any(rest == target or rest.startswith(target + " ") for target in targets):
+        if any(rest == t or rest.startswith(t + " ") for t in want):
             pids.append(pid)
     return sorted(set(pids))
+
+
+def proxy_pids(include_service: bool = True) -> list[int]:
+    targets = [PROXY_SRC]
+    if include_service:
+        targets.append(os.path.join(SERVICE_DIR, "proxy.py"))
+    return script_pids(targets)
 
 
 # 通路 2 的常驻形态：LaunchAgent。ctl up 起的进程再「脱离」也仍是我方临时手笔，
@@ -2187,40 +2212,74 @@ SERVICE_DIR = os.path.join(MANAGED, "proxy")
 SERVICE_FILES = {"proxy.py": PROXY_SRC, "shim.py": SHIM_SRC}   # proxy.py 会 import shim，两个都得在
 
 
-def service_drift() -> list[str]:
-    return [n for n, src in SERVICE_FILES.items()
-            if not os.path.isfile(os.path.join(SERVICE_DIR, n))
-            or sha(os.path.join(SERVICE_DIR, n)) != sha(src)]
+def files_drift(dst_dir: str, files: dict) -> list:
+    """受管副本与工作区的 sha 差异；`launchctl` 只看进程，副本过期只能按文件判。"""
+    return [n for n, src in files.items()
+            if not os.path.isfile(os.path.join(dst_dir, n))
+            or sha(os.path.join(dst_dir, n)) != sha(src)]
 
 
-def deploy_service_files() -> list[str]:
-    os.makedirs(SERVICE_DIR, exist_ok=True)
+def deploy_files(dst_dir: str, files: dict) -> list:
+    os.makedirs(dst_dir, exist_ok=True)
     done = []
-    for name, src in SERVICE_FILES.items():
+    for name, src in files.items():
         with open(src, "rb") as fh:
             body = fh.read()
-        tmp = os.path.join(SERVICE_DIR, name + ".tmp")
+        tmp = os.path.join(dst_dir, name + ".tmp")
         with open(tmp, "wb") as fh:
             fh.write(body)
-        os.replace(tmp, os.path.join(SERVICE_DIR, name))       # 先落临时文件再换，别留半个文件
-        os.chmod(os.path.join(SERVICE_DIR, name), 0o600)
+        os.replace(tmp, os.path.join(dst_dir, name))       # 先落临时文件再换，别留半个文件
+        os.chmod(os.path.join(dst_dir, name), 0o600)
         done.append(name)
     return done
+
+
+def service_drift() -> list:
+    return files_drift(SERVICE_DIR, SERVICE_FILES)
+
+
+def deploy_service_files() -> list:
+    return deploy_files(SERVICE_DIR, SERVICE_FILES)
 
 
 def service_domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def service_loaded() -> tuple[bool, str]:
+def launchd_loaded(label: str) -> tuple:
     """`launchctl print` 是权威判据；`launchctl list` 只给一行，看不到没加载的 job。"""
-    r = subprocess.run(["launchctl", "print", f"{service_domain()}/{SERVICE_LABEL}"],
+    r = subprocess.run(["launchctl", "print", f"{service_domain()}/{label}"],
                        capture_output=True, text=True)
     if r.returncode == 0:
         pid = next((ln.split("=")[-1].strip() for ln in r.stdout.splitlines()
                     if ln.strip().startswith("pid =")), "-")
         return True, f"pid {pid}"
     return False, (r.stderr or r.stdout).strip().splitlines()[-1][:120]
+
+
+def launchd_kickstart(label: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", "kickstart", "-k", f"{service_domain()}/{label}"],
+                          capture_output=True, text=True)
+
+
+def launchd_bootstrap(plist: str) -> tuple[int, str]:
+    """bootstrap 在受限上下文里会回 `Bootstrap failed: 5` → 退回 `load -w`。"""
+    r = subprocess.run(["launchctl", "bootstrap", service_domain(), plist],
+                       capture_output=True, text=True)
+    if r.returncode and "already" not in (r.stderr or "").lower():
+        r2 = subprocess.run(["launchctl", "load", "-w", plist], capture_output=True, text=True)
+        if r2.returncode:
+            return 1, f"bootstrap={r.stderr.strip()[:120]} load={r2.stderr.strip()[:120]}"
+    return 0, ""
+
+
+def launchd_bootout(label: str) -> None:
+    subprocess.run(["launchctl", "bootout", f"{service_domain()}/{label}"],
+                   capture_output=True, text=True)
+
+
+def service_loaded() -> tuple:
+    return launchd_loaded(SERVICE_LABEL)
 
 
 def service_plist() -> dict:
@@ -2484,8 +2543,14 @@ def design_paths(args) -> tuple[str, str]:
     return data_dir, install_dir
 
 
-def design_proxy_pids() -> list[int]:
-    return pgrep(r"runtime/design_proxy\.py")
+def design_proxy_pid_targets() -> list:
+    """进程判据只认这两份：仓库副本（手工 design-up）与状态根下的 service/ 副本（LaunchAgent）。"""
+    return [DESIGN_PROXY_SRC, os.path.join(DESIGN_SERVICE_DIR, "design_proxy.py")]
+
+
+def design_proxy_pids() -> list:
+    # 只认一份的话 design-down 就不知道该让位，18188 会被两边抢
+    return script_pids(design_proxy_pid_targets())
 
 
 def design_stats(port: int) -> dict | None:
@@ -2537,7 +2602,146 @@ def design_summary() -> dict:
                        "prompts": len(routes.get("prompts") or {}),
                        "files": len(files) if isinstance(files, list) else 0,
                        "names": len(routes.get("names") or {}),
-                       "last": last_upstream, "savedAt": routes.get("savedAt")}}
+                       "last": last_upstream, "savedAt": routes.get("savedAt")},
+            "service": design_service_info()}
+
+
+# Design 线要常驻就同样撞 TCC：launchd 起的后台进程没有「文稿文件夹」授权，直接指仓库里的
+# runtime/design_proxy.py 会 `can't open file …: Operation not permitted`，KeepAlive 于是
+# 变成每 15 s 一次的失败重试 → 服务跑状态根下的 service/ 副本（design_proxy 会 import shim）。
+DESIGN_SERVICE_LABEL = "com.libtv.design-proxy"
+DESIGN_SERVICE_PLIST = os.path.join(LAUNCH_AGENTS, DESIGN_SERVICE_LABEL + ".plist")
+DESIGN_DATA_DIR = os.path.abspath(os.path.expanduser(design_proxy.DEFAULT_DATA_DIR))
+DESIGN_SERVICE_DIR = os.path.join(DESIGN_DATA_DIR, "service")
+DESIGN_SERVICE_FILES = {"design_proxy.py": DESIGN_PROXY_SRC, "shim.py": SHIM_SRC}
+
+
+def design_service_drift() -> list:
+    return files_drift(DESIGN_SERVICE_DIR, DESIGN_SERVICE_FILES)
+
+
+def deploy_design_service_files() -> list:
+    return deploy_files(DESIGN_SERVICE_DIR, DESIGN_SERVICE_FILES)
+
+
+def design_service_plist() -> dict:
+    return {
+        "Label": DESIGN_SERVICE_LABEL,
+        # 不钉 --data-dir/--install-dir：安装根由 HUB_PLUGIN_DATA_DIR + 官方 bundle 发现在运行时
+        # 解析，钉死等于把「Design 换版本」变成改 plist
+        "ProgramArguments": [sys.executable,
+                             os.path.join(DESIGN_SERVICE_DIR, "design_proxy.py"), "serve"],
+        "RunAtLoad": True,
+        "KeepAlive": True,                    # 崩了/被杀都要拉回来（ThrottleInterval 防打转）
+        "ThrottleInterval": 15,
+        "WorkingDirectory": DESIGN_SERVICE_DIR,
+        "StandardOutPath": os.path.join(DESIGN_DATA_DIR, "design-proxy.out.log"),
+        "StandardErrorPath": os.path.join(DESIGN_DATA_DIR, "design-proxy.err.log"),
+        # launchd 环境里没有我们的 shell 变量：状态根不钉死就会漂到别的 data-dir
+        "EnvironmentVariables": {"HUB_PLUGIN_DATA_DIR": DESIGN_DATA_DIR},
+    }
+
+
+def design_service_info() -> dict:
+    inst = os.path.isfile(DESIGN_SERVICE_PLIST)
+    if not inst:
+        return {"installed": False, "loaded": False, "dir": DESIGN_SERVICE_DIR, "drift": [],
+                "note": "未安装（第三条线靠手工 ctl design-up，重启机器后不会自启）"}
+    loaded, note = launchd_loaded(DESIGN_SERVICE_LABEL)
+    return {"installed": True, "loaded": loaded, "dir": DESIGN_SERVICE_DIR,
+            "drift": design_service_drift() if loaded or inst else [],
+            "note": f"已加载 {note}" if loaded else f"plist 在但没加载：{note}"}
+
+
+def do_design_install_service(args) -> int:
+    for name, src in DESIGN_SERVICE_FILES.items():
+        if not os.path.isfile(src):
+            raise Refused(f"缺 {src}")
+    info = design_service_info()
+    if info["loaded"] and not args.force:
+        print(f"✅ 服务已在跑：{DESIGN_SERVICE_LABEL}（{info['note']}）—— 要换 plist 先 uninstall-service 再装")
+        return 0
+    # 手工起的 design_proxy 占着 18188：不让位，服务 bind 不上会被 KeepAlive 反复重启
+    pids = design_proxy_pids()
+    plan: list = []
+    if pids:
+        assert_no_running("把手工起的 design_proxy 换成 LaunchAgent")
+        step(plan, ["kill", *map(str, pids)],
+             "先让位：手工进程占着 127.0.0.1:18188，服务绑不上端口会被 KeepAlive 每 15 s 重试")
+        step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "design-proxy.pid")],
+             "清掉手工记账的 pid 文件，此后 18188 的归属由 launchd 说")
+    if info["loaded"]:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{DESIGN_SERVICE_LABEL}"],
+             "已加载先摘掉 —— plist 改了必须重新 bootstrap 才生效")
+    body = plistlib.dumps(design_service_plist(), fmt=plistlib.FMT_XML).decode()
+    launch = ["launchctl", "bootstrap", service_domain(), DESIGN_SERVICE_PLIST]
+    extras = [(f"sync {', '.join(sorted(DESIGN_SERVICE_FILES))} → {DESIGN_SERVICE_DIR}",
+               "launchd 起的进程没有 ~/Documents 的 TCC 授权，所以服务跑状态根下的副本；"
+               "design_proxy.py 会 import shim，两个一起放"),
+              (f"write {DESIGN_SERVICE_PLIST}",
+               f"0644，{len(body)} B：RunAtLoad + KeepAlive(15s) + HUB_PLUGIN_DATA_DIR 钉死"),
+              (" ".join(launch), "装载并立刻起跑")]
+    if args.dry_run or args.json:
+        for cmd, why in extras:
+            plan.append({"cmd": cmd, "why": why})
+        return run_plan(plan, True, args.json)
+    run_plan(plan, False)
+    for cmd, why in extras[:2]:
+        print(f"[→] {cmd}")
+        print(f"     ↳ {why}")
+    deploy_design_service_files()
+    os.makedirs(LAUNCH_AGENTS, exist_ok=True)
+    os.makedirs(DESIGN_DATA_DIR, exist_ok=True)
+    with open(DESIGN_SERVICE_PLIST, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.chmod(DESIGN_SERVICE_PLIST, 0o644)
+    print(f"[→] {extras[2][0]}")
+    bad = launchd_bootstrap(DESIGN_SERVICE_PLIST)
+    if bad[0]:
+        print(f"❌ 装载失败：{bad[1]}\n"
+              f"   plist 留在 {DESIGN_SERVICE_PLIST}，可 design-uninstall-service 清掉"
+              f"或手工 python3 ctl.py design-up 先用着", file=sys.stderr)
+        return 1
+    data_dir, install_dir = design_paths(args)
+    rc = design_ready_check(args.port, data_dir, os.path.join(install_dir, "userdata"))
+    info2 = design_service_info()
+    if rc == 0:
+        print(f"✅ {DESIGN_SERVICE_LABEL} {info2['note']}；跑 {DESIGN_SERVICE_DIR}")
+        print(f"   plist: {DESIGN_SERVICE_PLIST}")
+        print(f"   改 runtime/design_proxy.py 后要 design-install-service --force 刷新副本"
+              f"（不一致时 doctor 会 WARN）")
+        print("   想验常驻：kill 掉那个 pid，15 s 内 launchd 会重新拉起")
+    else:
+        print(f"⚠️ 服务态：{info2['note']}；18188 未就绪 —— 看 "
+              f"{os.path.join(DESIGN_DATA_DIR, 'design-proxy.err.log')} 与 "
+              f"`launchctl print {service_domain()}/{DESIGN_SERVICE_LABEL}`；"
+              f"急着用可以 design-uninstall-service 后 design-up", file=sys.stderr)
+    return rc
+
+
+def do_design_uninstall_service(args) -> int:
+    info = design_service_info()
+    if not info["installed"]:
+        print("没装过 Design 服务（plist 不在），无需卸载")
+        return 0
+    plan: list = []
+    if info["loaded"]:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{DESIGN_SERVICE_LABEL}"],
+             "停 job 并从 launchd 摘掉 —— 会顺带杀掉 design_proxy，18188 随之释放")
+    step(plan, ["rm", "-f", DESIGN_SERVICE_PLIST],
+         "只删 plist；service/ 副本与 design-proxy.jsonl 是历史与在跑形态，不删")
+    rc = run_plan(plan, args.dry_run or args.json, args.json)
+    if rc or args.dry_run or args.json:
+        return rc
+    info2 = design_service_info()
+    if info2["installed"] or info2["loaded"]:
+        print(f"❌ 仍在：{info2['note']}", file=sys.stderr)
+        return 1
+    still = port_open(args.port)
+    print(f"✅ 已卸载（{info['note']}）"
+          + (f"；⚠️ 18188 仍在听（pid {design_proxy_pids()} 不是我方的 LaunchAgent job？）" if still
+             else "；第三条线要再用得手工 python3 ctl.py design-up"))
+    return 0
 
 
 def design_command(args, command: str, data_dir: str, install_dir: str) -> str:
@@ -2553,9 +2757,51 @@ def design_command(args, command: str, data_dir: str, install_dir: str) -> str:
     return shlex.join(argv)
 
 
+def design_ready_check(port: int, data_dir: str, userdata: str) -> int:
+    """端口 + argv 改写双判；手工起的和 LaunchAgent 起的都走这一段，判据别写两份。"""
+    if wait_ports([port], True, timeout=15) != [port]:
+        print(f"❌ {port} 未就绪，详见 {os.path.join(data_dir, 'design-proxy.out.log')}", file=sys.stderr)
+        return 1
+    deadline = time.monotonic() + 15
+    stats = None
+    while True:
+        stats = design_stats(port)
+        if design_base(stats) == os.path.abspath(userdata):
+            break
+        if time.monotonic() >= deadline:
+            print(f"❌ 端口已开但 /system_stats 不可用或 argv 未改写，详见 "
+                  f"{os.path.join(data_dir, 'design-proxy.out.log')} / design-proxy.jsonl",
+                  file=sys.stderr)
+            return 1
+        time.sleep(0.5)
+    print(f"✅ Design 伪装后端已监听 127.0.0.1:{port}；事件流 "
+          f"{os.path.join(data_dir, 'design-proxy.jsonl')}")
+    print(f"   base-directory = {design_base(stats)}")
+    return 0
+
+
 def do_design_up(args) -> int:
     data_dir, install_dir = design_paths(args)
     userdata = os.path.join(install_dir, "userdata")
+    if not args.prepare_only:
+        # 常驻形态优先：LaunchAgent 已加载时绝不再起一个手工进程去抢 18188
+        info = design_service_info()
+        if info["loaded"]:
+            if port_open(args.port) and design_base(design_stats(args.port)) == os.path.abspath(userdata):
+                print(f"✅ 127.0.0.1:{args.port} 由 LaunchAgent 常驻"
+                      f"（{DESIGN_SERVICE_LABEL} · {info['note']} · 跑 {info['dir']}）")
+                if info["drift"]:
+                    print(f"⚠️ 常驻 design 副本过期/缺失 {info['drift']}"
+                          " → python3 ctl.py design-install-service --force")
+                return 0
+            plan = [{"cmd": f"launchctl kickstart -k {service_domain()}/{DESIGN_SERVICE_LABEL}",
+                     "why": "服务已加载但 18188 不在听：重拉这一个 job"
+                            "（KeepAlive 在退避窗口里不会自己动），别再起一个手工进程抢端口"}]
+            rc = run_plan(plan, args.dry_run or args.json, args.json)
+            if rc or args.dry_run or args.json:
+                return rc
+            launchd_kickstart(DESIGN_SERVICE_LABEL)
+            return design_ready_check(args.port, data_dir, userdata)
     if not args.prepare_only and port_open(args.port):
         stats = design_stats(args.port)
         base = design_base(stats)
@@ -2581,32 +2827,19 @@ def do_design_up(args) -> int:
     rc = run_plan(plan, args.dry_run or args.json, args.json)
     if rc or args.dry_run or args.json or args.prepare_only:
         return rc
-    if wait_ports([args.port], True, timeout=15) != [args.port]:
-        print(f"❌ 18188 未就绪，详见 {os.path.join(data_dir, 'design-proxy.out.log')}", file=sys.stderr)
-        return 1
-    deadline = time.monotonic() + 15
-    while True:
-        stats = design_stats(args.port)
-        if design_base(stats) == os.path.abspath(userdata):
-            break
-        if time.monotonic() >= deadline:
-            print(f"❌ 端口已开但 /system_stats 不可用或 argv 未改写，详见 "
-                  f"{os.path.join(data_dir, 'design-proxy.out.log')} / design-proxy.jsonl",
-                  file=sys.stderr)
-            return 1
-        time.sleep(0.5)
-    print(f"✅ Design 伪装后端已监听 127.0.0.1:{args.port}；事件流 "
-          f"{os.path.join(data_dir, 'design-proxy.jsonl')}")
-    print(f"   base-directory = {design_base(stats)}")
-    return 0
+    return design_ready_check(args.port, data_dir, userdata)
 
 
 def do_design_down(args) -> int:
     data_dir, install_dir = design_paths(args)
+    info = design_service_info()
     pids = design_proxy_pids()
     plan: list[dict] = []
-    if pids:
-        step(plan, ["kill", *map(str, pids)], "只停 runtime/design_proxy.py，不碰真实 ComfyUI")
+    if info["loaded"]:
+        step(plan, ["launchctl", "bootout", f"{service_domain()}/{DESIGN_SERVICE_LABEL}"],
+             "服务在跑就先摘 job —— 只 kill 会被 KeepAlive 15 s 内拉回，18188 又亮起来")
+    elif pids:
+        step(plan, ["kill", *map(str, pids)], "只停 design_proxy.py，不碰真实 ComfyUI")
         step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "design-proxy.pid")], "清理记账 pid 文件")
     else:
         print("没有在跑的 design_proxy.py；18188 上的其他进程不会被停止")
@@ -2636,12 +2869,17 @@ def do_design_status(args) -> int:
         "argv": argv, "dataDir": data_dir, "installDir": install_dir,
         "current": current, "backendState": state,
         "managedByProxy": state.get("managedBy") == design_proxy.MARKER,
+        "service": design_service_info(),
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     print(f"design_proxy pids: {result['pids'] or '无'}")
     print(f"18188 responding: {result['responding']}")
+    svc = result["service"]
+    print(f"LaunchAgent({DESIGN_SERVICE_LABEL}): {svc['note']}"
+          + (f"；⚠️ 副本漂移 {svc['drift']} → python3 ctl.py design-install-service --force"
+             if svc["drift"] else ""))
     print(f"installDir: {install_dir}")
     print(f"current: {current.get('version') or '缺失'} / {current.get('buildId') or '-'}"
           f" / managedBy={current.get('managedBy') or 'real-or-unknown'}")
@@ -3044,14 +3282,11 @@ def do_install_service(args) -> int:
         fh.write(body)
     os.chmod(SERVICE_PLIST, 0o644)
     print(f"[→] {extras[2][0]}")
-    r = subprocess.run(launch, capture_output=True, text=True)
-    if r.returncode and "already" not in (r.stderr or "").lower():
-        r2 = subprocess.run(["launchctl", "load", "-w", SERVICE_PLIST],
-                            capture_output=True, text=True)
-        if r2.returncode:
-            print(f"❌ 装载失败：bootstrap={r.stderr.strip()[:120]} load={r2.stderr.strip()[:120]}\n"
-                  f"   plist 留在 {SERVICE_PLIST}，可 uninstall-service 清掉或手工 ctl up 先用着", file=sys.stderr)
-            return 1
+    bad = launchd_bootstrap(SERVICE_PLIST)
+    if bad[0]:
+        print(f"❌ 装载失败：{bad[1]}\n"
+              f"   plist 留在 {SERVICE_PLIST}，可 uninstall-service 清掉或手工 ctl up 先用着", file=sys.stderr)
+        return 1
     got = wait_ports(LISTEN_PORTS, True, timeout=30.0)      # KeepAlive 首次起跑可能慢
     inst, loaded, note = service_state()
     if loaded and len(got) == len(LISTEN_PORTS):
@@ -3269,6 +3504,24 @@ def main() -> int:
     dh.add_argument("--dry-run", dest="dry_run", action="store_true")
     dh.add_argument("--json", action="store_true", help="enable-all/disable-all 时只出计划，不执行")
 
+    dsv = sub.add_parser("design-install-service",
+                         help="把 Design 18188 反代装成 LaunchAgent（RunAtLoad + KeepAlive；"
+                              "跑状态根下的副本，避开 launchd 没有 ~/Documents 的 TCC 授权）")
+    dsv.add_argument("--force", action="store_true",
+                     help="服务已在跑也要重写副本/plist 并重新 bootstrap"
+                          "（改了 runtime/design_proxy.py 或 shim.py 后必须）")
+    dsv.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
+    dsv.add_argument("--install-dir", default="")
+    dsv.add_argument("--port", type=int, default=18188)
+    dsv.add_argument("--dry-run", dest="dry_run", action="store_true")
+    dsv.add_argument("--json", action="store_true")
+
+    dusv = sub.add_parser("design-uninstall-service",
+                          help="bootout Design 服务并删 plist（18188 随之释放；副本与事件流不动）")
+    dusv.add_argument("--port", type=int, default=18188)
+    dusv.add_argument("--dry-run", dest="dry_run", action="store_true")
+    dusv.add_argument("--json", action="store_true")
+
     la = sub.add_parser("launch", help="从补丁副本启动 LibTV（/Applications 一律拒绝）")
     la.add_argument("--bundle", help="指定副本（默认 = 正在跑的 / 最新的补丁副本）")
     la.add_argument("--force", action="store_true", help="已有补丁副本在跑时仍要再起一个")
@@ -3330,10 +3583,14 @@ def main() -> int:
     if args.cmd == "tui":
         return do_tui(args)
     if args.cmd in ("build", "up", "install-service", "uninstall-service",
-                    "design-up", "design-down", "launch", "start", "down", "rollback", "generate"):
+                    "design-up", "design-down", "design-install-service",
+                    "design-uninstall-service", "launch", "start", "down", "rollback", "generate"):
         fn = {"build": do_build, "up": do_up, "install-service": do_install_service,
               "uninstall-service": do_uninstall_service, "design-up": do_design_up,
-              "design-down": do_design_down, "launch": do_launch, "start": do_start,
+              "design-down": do_design_down,
+              "design-install-service": do_design_install_service,
+              "design-uninstall-service": do_design_uninstall_service,
+              "launch": do_launch, "start": do_start,
               "down": do_down, "rollback": do_rollback, "generate": do_generate}[args.cmd]
         try:
             return fn(args)

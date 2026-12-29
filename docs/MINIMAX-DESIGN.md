@@ -45,6 +45,8 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 
 ```bash
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
+python3 ctl.py design-install-service [--force] [--dry-run|--json]
+python3 ctl.py design-uninstall-service [--dry-run|--json]
 python3 ctl.py design-status [--json]
 python3 ctl.py design-models status-all [--json]
 python3 ctl.py design-models enable-all [--dry-run|--json]
@@ -57,9 +59,26 @@ python3 ctl.py design-down [--purge-state]
 状态根默认 `~/.hub/plugin-data/comfyui/`，可用 `HUB_PLUGIN_DATA_DIR` 或 `--data-dir` 隔离；
 自定义安装根必须在 up/down 时传同一个 `--install-dir`。`current.json` 的 `directory` 由官方
 bundle 的 `version/buildId/target` 哈希计算，不能硬编码为版本号。预置只在没有真实
-`current.json` 时创建；已有版本漂移或真实安装缺 `.ready` 会拒绝接管。`design-down` 只杀
-`design_proxy.py`，恢复/删除我方 `backend-state.json`；`--purge-state` 只删带
-`managedBy=libtv-local-proxy` 的 `current.json/.ready`，始终保留 `userdata/`。
+`current.json` 时创建；已有版本漂移或真实安装缺 `.ready` 会拒绝接管。`design-down` 只停
+我方的 `design_proxy`（服务形态下先 `bootout`，见下），恢复/删除我方 `backend-state.json`；
+`--purge-state` 只删带 `managedBy=libtv-local-proxy` 的 `current.json/.ready`，始终保留 `userdata/`。
+
+**常驻形态（`design-install-service` / `design-uninstall-service`）**：与通路 2 同一个 TCC 约束 ——
+launchd 起的后台进程没有「文稿文件夹」授权，直接指仓库里的 `runtime/design_proxy.py` 会
+`can't open file …: Operation not permitted`，KeepAlive 于是变成每 15 s 的失败重试。所以服务跑
+`<data-dir>/service/{design_proxy,shim}.py` 副本（`design_proxy.py` 会 `import shim`，两份都得在），
+plist = `com.libtv.design-proxy`：RunAtLoad + KeepAlive + ThrottleInterval 15 +
+`HUB_PLUGIN_DATA_DIR` 钉死；**不钉** `--data-dir/--install-dir`，安装根由 bundle 发现在运行时解析。
+LaunchAgent 已加载时 `design-up` 不另起进程：18188 正常就报「由 LaunchAgent 常驻」，不在听就
+`launchctl kickstart -k` 重拉那一个 job（KeepAlive 在 15 s 退避窗口里不会自己动）。
+`design-install-service` 装之前先让手工起的 `design_proxy` 让位并清掉记账 pid 文件，否则 18188
+绑不上端口、服务被反复重启；`design-down` 在服务已加载时先 `bootout` 再谈停进程（只 kill 会被
+KeepAlive 拉回）。改了 `runtime/design_proxy.py` 或 `runtime/shim.py` 必须
+`design-install-service --force`，`doctor` 的「常驻 design 副本 == 工作区」就是这条漂移判据
+（**没装服务时 `doctor` 一句都不说**，第三条线不会被塞进 LibTV 体检）；
+`design-uninstall-service` 只删 plist，`service/` 副本与 `design-proxy.jsonl` 保留。
+进程判据是 `script_pids()`（`ps -axo` + argv[1] 完整路径前缀匹配），**不能用 `pgrep -f`**：
+pgrep 用 POSIX ERE，`(?:a|b)` 会 `repetition-operator operand invalid` 编译失败 → 判据恒空。
 
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
 client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
@@ -115,6 +134,12 @@ graphMatches、installed、selectable、ready，桌面预检 `configured=True mi
 未从 gateway/ack 侧确证**，逐次证据与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
 远端权重缺口沿用 12-28 的核对结论（未复核）：见下段与 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
 
+**16:32 起第三条线也常驻**：`design-install-service` 装好 `com.libtv.design-proxy`，跑
+`~/.hub/plugin-data/comfyui/service/{design_proxy,shim}.py` 副本，18188 的 `base-directory`
+校验通过。实测：`kill` 掉服务 pid 后 20 s 内 launchd 拉起新 pid、18188 恢复应答且只有一个进程；
+往副本里追加一行 → `doctor` 的「常驻 design 副本 == 工作区」转 WARN → `design-install-service
+--force` 消除；`design-up` 在服务已加载时只报「由 LaunchAgent 常驻」，不再另起第二个进程。
+
 2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
 但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
 `h3-realism-people-t2v-i2v-r2v.safetensors` 为 missing。同日补齐该文件后，
@@ -161,7 +186,7 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 
 **自动化与实测**
 
-- `test_design_proxy.py` ✅ **19 项**（2026-12-29 复跑全绿）：安装态预置匹配清单且幂等、
+- `test_design_proxy.py` ✅ **22 项**（2026-12-29 服务化后复跑全绿）：安装态预置匹配清单且幂等、
   版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）；
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
@@ -169,7 +194,9 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
   运行中任务的重启恢复；CORS/PNA 与跨站头剥离在 HTTP/WS 假上游往返中覆盖；
   流式 `/view` 提前 EOF 时关闭连接且代理存活；28 变体 installs 的双哈希/幂等/可逆、
   未知官方图与用户改过的文件拒绝覆盖、`ref2va` 派生与 int8 保持不变、
-  预检 marker 只删自有文件。
+  预检 marker 只删自有文件；服务化 3 项（plist 指状态根副本而非仓库路径、RunAtLoad/KeepAlive/
+  ThrottleInterval 与 `HUB_PLUGIN_DATA_DIR` 形状、副本内容漂移可判可刷、
+  进程判据同时认仓库与 `service/` 副本并钉死 `pgrep` ERE 那个坑）。
 - 安装链：28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、
   双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 marker、幂等与只删自有文件。
 - 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、

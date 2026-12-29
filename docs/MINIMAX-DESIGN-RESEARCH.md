@@ -541,6 +541,23 @@ app。以下只依据代理侧证据：`~/.hub/plugin-data/comfyui/design-proxy.
 8001=1.1/24.0 GB free（8002=22.5），即 Design 跑过之后残留权重把两条 LibTV 通路的
 `vram_free` 排序压低了 —— 与 `LibTV-RESEARCH.md` 既有结论一致（驻留会随新任务换出，别加显存地板）。
 
+#### 16:32 服务化：顺带修掉一个既有 bug
+
+`pgrep -f` 用 POSIX ERE，`(?:a|b)` 不是非捕获组而是**编译失败**
+（`pgrep: Cannot compile regular expression … (repetition-operator operand invalid)`），
+而 `ctl.py` 的 `pgrep()` 只读 stdout、把 stderr 吞掉 → 判据恒空。Design 线的
+`design_proxy_pids()` 因此一直回 `[]`（当时 18188 上明明有 pid 7832）：`design-down` 不知道该让位、
+`design-up` 的「已有进程但端口未就绪」闸也失效。通路 2 的 `proxy_pids()` 早已改成
+`ps -axo pid=,command=` + argv[1] 完整路径前缀匹配，所以躲过这一发；现在两条线共用 `script_pids()`，
+targets = 仓库副本 + `<data-dir>/service/` 副本，且 raw 与 realpath 两种形态都要认
+（临时目录在 `ps` 里是 `/var/…`，realpath 会成 `/private/var/…`，只认一种就匹配不上）。
+
+服务化实测：`design-install-service` 先让 7832 让位、同步副本、bootstrap → 18188 就绪校验通过；
+`kill` 服务 pid 后 20 s 内 launchd 拉起新 pid、端口恢复应答、进程仍只有一个；往副本里追加一行
+→ `doctor` 的「常驻 design 副本 == 工作区」转 WARN → `design-install-service --force` 消除；
+`design-up` 在服务已加载时只报「由 LaunchAgent 常驻」，不起第二个进程。`test_design_proxy.py`
+由 19 项增至 22 项（plist 指副本不指仓库、副本漂移可判可刷、进程判据覆盖两份副本 + 钉死 pgrep 坑）。
+
 ### Reproduction Steps
 1. 保持 18188 Design proxy、8003 workspace gateway 和 `design-h3-i2v工作流` 打开。
 2. 对 H3 local workflow `user:ZGVzaWduLWgzLWkydi1yZW1vdGUuanNvbg` 调用 `POST /api/comfyui/workflows/{id}/run`，body `{"target":"new"}`，带 workspace claim/instance/generation 头。
