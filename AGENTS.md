@@ -38,6 +38,7 @@ MiniMax Design（`127.0.0.1:18188` → 同一批远端）是**独立第三条线
 受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
 受管 proxy 副本  local-h3/proxy/{proxy,shim}.py                ← LaunchAgent 跑这份，不是仓库那份（TCC）
 上游集群 sidecar  local-h3/shim-upstream.json                   ← 缺省即用内置三实例（8000/8001/8002, vram_free）
+节点缓存        local-h3/shim-nodes.json                       ← /object_info 节点名 + 集群指纹 + 24h TTL（0600，H3_NODES_FILE 可隔离）
 亲和表          local-h3/shim-routes.json                      ← prompts/clients/artifacts/assets/graphs + 已回写命名空间（0600）
 任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
 事件流 / 主进程日志  ~/Library/Application Support/LibTV/logs/
@@ -138,8 +139,10 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
   `HUB_PLUGIN_DATA_DIR`）+ `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
-  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 当前 smoke 仍把单次
-  `h3-observation-failed{failures:1}` 计为失败（已知收尾超时误报，见 LibTV-DESIGN §7/§12#3）；
+  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 单次
+  `h3-observation-failed{failures:1}` 只有在 attemptId 精确匹配、无 `h3-observation-abandoned`、
+  且 attempt 最终 succeeded/delivered 时才降为 WARN；重复失败、failures>1、未交付或其他失败码仍判 ERR
+  （见 LibTV-DESIGN §7/§9）；
   触发那一步用 `ctl generate`
   （要辅助功能授权、项目画布已打开；它会在 Return 前逐闸校验，闸没过就不会提交）。
 

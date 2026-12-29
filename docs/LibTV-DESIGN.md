@@ -55,8 +55,9 @@
 - 模型管理页托管环境开关 → 日志依次出现 `startRequested → spawned → ready`。
 - 画布「本地 H3」生成 → `phase:"succeeded"` + `delivery:"delivered"` +
   `h3-runtime-memory-released {phase:"succeeded"}`；无导致 `h3-observation-abandoned` 的持续观测失败。
-  已知例外：收尾单次 `h3-observation-failed{failures:1}` 可能只是 `/history` 回写超过主进程观测超时，
-  但当前 `ctl smoke` 仍把它列为失败码（见 §7、§12#3）。
+  已知例外：收尾单次 `h3-observation-failed{failures:1}` 可能只是 `/history` 回写超过主进程观测超时。
+  `ctl smoke` 仅在 attemptId 精确匹配、无 `h3-observation-abandoned` 且最终 succeeded/delivered 时降为 WARN；
+  重复失败、`failures>1`、未交付或其他失败码仍判 ERR（见 §7、§9）。
 - 受管目录内出现 `outputs/<outputNamespace>/video_00001_.mp4`（0600、nlink=1、目录内唯一文件）。
 - 项目资源目录出现成片副本，画布节点显示该资产。
 
@@ -135,6 +136,7 @@ canda agent → mcp__public_comfyui_comfy_local__*（comfy-mcp v0.2.0，35 个�
 ├── work/{input,user}/  outputs/<outputNamespace>/video_00001_.mp4
 ├── downloads/  staging/  recovery/  pending-delete/
 ├── shim-upstream.json                # 可选 sidecar：存在时覆盖内置三实例默认（形态见 §8.3）
+├── shim-nodes.json                   # ✅ /object_info 节点名缓存（集群指纹 + fetched_at，0600）
 └── shim-routes.json                  # ✅ 亲和表（prompts / clients / artifacts / assets / graphs / backfilled），0600
 ```
 
@@ -180,7 +182,7 @@ HMAC = sha256(secret, "libtv:h3:report-v1\0" || payload)
   （含 `MiniMaxH3ImageToVideo` / `MiniMaxH3ReferenceToVideo` / `ComfySwitchNode` / `ResolutionSelector` / `VAEDecodeAudio`）。
   实测做法：直接取远端 `/object_info` 的 1403 个节点名排序。
 - `model_paths_sha256` 填 `"0"×64`，靠补丁 #8 取消比对；`fork_id="comfy-v0.36.0-libtv-h3-v1"`、`upstream_version="0.36.0"`。
-- 代价：拉 `/object_info` 是 spawn→ready 的主要耗时（实测 25.7 s）→ 见 §11.6 缓存化。
+- 代价：首次拉 `/object_info` 是 spawn→ready 的主要耗时（实测 25.7 s）；已有同集群新鲜缓存时跳过，见 §11.6。
 
 ### 3.3 challenge 与连接绑定 ✅
 
@@ -449,7 +451,7 @@ sha256 是否等于工作区 `shim.py`。`--record` 写 `patch-baseline.json`（
 | 现象（日志/状态） | 根因 | 第一手证据 |
 | --- | --- | --- |
 | `h3-observation-failed {failures:N}` 每 ~32 s 递增，任务永 running | history 产物项键集不合法（`id`/`metadata`） | `/tmp/h3_probe/history.json` |
-| `h3-observation-failed {failures:1}` **只在收尾时一条**，几秒后 attempt 仍 `succeeded` | **不是契约违规**：观测 = `GET /history/<promptId>`（asar offset 14772420：`withGenerationClient(... request("GET", "/history/"+promptId))` → `is(nt(d,xs), c)`），而「完成的那次轮询」要在响应前把产物从远端拉回落盘（§3.7 / D9）——4 MB 局域网传输超过了主进程给单次观测的超时。主进程按 `failures` 计数、下次成功即归零，只有连续到阈值才 `h3-observation-abandoned` → `generation-failed`。`ctl smoke` 把它算进「主进程侧失败码」→ 判 ❌，**判定要看 `failures` 是否为 1 且无 `h3-observation-abandoned`** | attempt #22：观测超时 11:57:13.809Z → shim `output.backfilled` 4,400,855 B + `/history` 200 在 11:57:15.002Z（+1.19 s）；#23：12:14:34.746Z → 12:14:35.370Z（+0.62 s）；异常 `LocalH3RuntimeUnavailableError: H3 受管 Runtime 暂时没有响应`，栈顶在 Timeout 回调 |
+| `h3-observation-failed {failures:1}` **只在收尾时一条**，几秒后 attempt 仍 `succeeded` | **不是契约违规**：观测 = `GET /history/<promptId>`（asar offset 14772420：`withGenerationClient(... request("GET", "/history/"+promptId))` → `is(nt(d,xs), c)`），而「完成的那次轮询」要在响应前把产物从远端拉回落盘（§3.7 / D9）——4 MB 局域网传输超过了主进程给单次观测的超时。主进程按 `failures` 计数、下次成功即归零，只有连续到阈值才 `h3-observation-abandoned` → `generation-failed`。`ctl smoke` 仅在本 attempt 只有这一条、`failures=1`、无 `h3-observation-abandoned` 且最终 succeeded/delivered 时降为 WARN；重复失败、`failures>1`、attemptId 不匹配或未交付仍判 ❌ | attempt #22：观测超时 11:57:13.809Z → shim `output.backfilled` 4,400,855 B + `/history` 200 在 11:57:15.002Z（+1.19 s）；#23：12:14:34.746Z → 12:14:35.370Z（+0.62 s）；异常 `LocalH3RuntimeUnavailableError: H3 受管 Runtime 暂时没有响应`，栈顶在 Timeout 回调 |
 | `h3-task-runtime-crashed reason:"runtime-crashed"` | 任务 running 时 `pkill` 掉 shim（部署时机错） | `main.log` |
 | `H3_INTERRUPTED` | 上游或本机被打断 | 同上 |
 | `H3_TARGET_NOT_LOCAL_NODE` | 重试指向了非本地 H3 节点（agent 选错节点） | 同上 |
@@ -626,8 +628,9 @@ JSON
 没有 sidecar 时用内置三实例默认（`10.203.3.52:8000/8001/8002`，`policy=vram_free`）——
 即「本机 H3」不再固定落在 `:8000`。要退回单实例行为就写上面那份「钉死一台」。
 亲和表 `shim-routes.json` 删掉即可强制重新选路（下次生成前删；正在跑的那次会走探测恢复）。
+节点缓存 `shim-nodes.json` 可删除以强制下次启动重新拉取；改上游集群后指纹不匹配也会自动回源。
 环境变量 `H3_SHIM_UPSTREAM[_PORT]` 只在手工/测试 spawn 里有意义（主进程会清洗环境），
-且它 = 钉死单实例；测试还必须设 `H3_ROUTE_FILE` 隔离亲和表，否则会把假路由写进受管目录。
+且它 = 钉死单实例；测试还必须设 `H3_ROUTE_FILE` 与 `H3_NODES_FILE`，否则会把假路由/节点缓存写进受管目录。
 prompt/history/upload 调试体**默认不落盘**。重抓契约 fixture 时，在同一份 sidecar 顶层加
 `"debug_dir": "/tmp/h3_probe"`（删除该键或设为 `null` 即关闭）；它只在 shim 启动时读取，
 改后需在 0 running 时重启 shim。开启后 `prompt.json`、`upload[_raw].json` 沿用原名，
@@ -770,15 +773,15 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 23 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
+| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 28 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
-| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#23**（20:11，`route.selected{reason:"graph"}` → `:8001`）实质契约判据均满足，但当前 smoke 仍把收尾单次 `h3-observation-failed` 计为 ❌（§7、§12#3） | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
+| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#26**（N6a 缓存首跑，`route.selected{reason:"graph"}` → `:8001`，2m38s）smoke 0 提醒；**#25** 为 1.1.22 首跑；#22/#23 的收尾单次观测超时已按 §9 的严格豁免复跑为 exit 0、1 项 WARN | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
-1. ~~`test_multi_upstream_routing.py`~~ ✅ 23 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8；另含 §11.8 的两项调试落盘配置测试）：三个假上游
+1. ~~`test_multi_upstream_routing.py`~~ ✅ 28 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8；另含 §11.8 的两项调试落盘配置测试与 §11.6 的五项节点缓存测试）：三个假上游
    （`/queue`、`/system_stats.devices[0].vram_free`、各自独立的 `history`/`view`/`uploads` 集合），
    在进程内起真 `shim.Handler`。断言：集群形态不把主选挪位；`/prompt` 先比空闲再比显存
    （最松但正在排队的 A 必输）；`client_id` 绑定赢过策略（显存变了也不换实例）；`/ws?clientId=` 绑实例后
@@ -803,7 +806,9 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    prompt.submitted → history.normalized → output.backfilled`）、链与 attempt 同窗、`prompt_id` 存在、
    shim 侧失败码缺席（`prompt.rejected`/`attestation.fd3_failed`/`output.backfill_error`/`output.fetch_failed`/
    `object_info.failed`/`upstream.*` + 任何 `lvl=error`）、主进程侧失败码缺席（`h3-observation-failed`/
-   `h3-task-runtime-crashed`/`runtime-start-timeout`/`generation-failed`/`runtime-crashed`；当前未对 §7 的单次超时误报做豁免）、台账终态
+   `h3-observation-abandoned`/`h3-task-runtime-crashed`/`runtime-start-timeout`/`generation-failed`/`runtime-crashed`；
+   唯一一条 `observation-failed{failures:1}` 仅在 attemptId 匹配、无 abandoned 且最终 succeeded/delivered 时降 WARN，
+   其他失败码不豁免）、台账终态
    （phase / terminalReason / deliveredAtMs / runtimeGeneration / namespace）、产物不变量（0600、nlink==1、
    命名空间目录内恰好 1 个文件、size 与 sha256 前 8 位 == `output.backfilled` 事件、目录名 == 台账 namespace）、
    心跳 `backfilled>=1`、成片以**同 sha256** 回流到 `LibTV Data/cache/LibTVCache/accounts/*/projects/*/resources`。
@@ -816,7 +821,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    **它不驱动 GUI**：触发那一步是下面 3 的 `ctl generate`；smoke 只把判定从回忆里拿出来。
    逐次实测结果与产物 sha 见 `LibTV-RESEARCH.md` §7。
 3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]`
-   （`tests/test_generate.py` 15 项）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
+   （`tests/test_generate.py` 19 项，含 smoke 豁免边界）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
    （class / 路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
    只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
    `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。快速 walk 找不到提交对时，
@@ -1008,9 +1013,15 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
 
 ### 11.6 N6 spawn 加速与上游韧性 🔶
 
-- 25.7 s 的 spawn→ready 几乎全在 `/object_info`（1403 节点）。
-  设计：把节点名列表缓存到 `local-h3/shim-nodes.json`（带 TTL 与上游指纹），冷启动直接读缓存；
-  兜底序列（28 个 requiredNodes）保留为最后防线——已在 `fetch_nodes()` 里。
+- ✅ **节点名缓存（N6a）**：25.7 s 的 spawn→ready 几乎全在 `/object_info`（1403 节点）。
+  `fetch_nodes()` 现在把排序后的节点名原子写入 `local-h3/shim-nodes.json`（0600），
+  元数据含 `version`、`fingerprint`（排序后的集群 `host:port` 集合）与 `fetched_at`，TTL 24 h。
+  新鲜且指纹一致时不发 `/object_info`；过期、损坏或换集群后回源，回源成功即修复缓存。
+  同集群回源全失败时允许沿用过期缓存（`nodes.cache_stale`），指纹不符则绝不借用其他集群的旧列表；
+  无可用缓存才退回 28 个 requiredNodes。`nodes.fetched.source` 区分
+  `cache/upstream/stale-cache/required-fallback`。5 项假上游回归在 `test_multi_upstream_routing.py`。
+  #26 仅验证真 app 冷建缓存（`source=upstream`），尚未验证缓存命中，也未做 spawn 计时对比，
+  **不能提前宣称 spawn→ready 已降低多少。**
 - 上游不可达：`/prompt` 会 502 → LibTV 侧 `generation-failed`。设计：在 shim 内对**未提交成功**的
   `/prompt` 做跨实例重试（配合 N1 亲和表）；一旦远端接受（拿到 prompt_id）就绝不重试，避免重复出片。
 - shim 韧性：每个请求 handler 内 `try/except`，禁止全局退出（`os._exit(0)` 只允许在 stdin EOF 时）；
@@ -1086,15 +1097,17 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 
 ## 12. 未决问题（需要拍板）
 
-目前有三条需要拍板。已经拍过板的不再留在这张表里（**结论在哪**见下）：
+目前有两条需要拍板。已经拍过板的不再留在这张表里（**结论在哪**见下）：
 
 | # | 问题 | 现状 | 建议 |
 | --- | --- | --- | --- |
 | 1 | LibTV 云 API（tts/人声分离/云端擦除）是否代理 | 未调研 | 另立一条线，不并入本架构 |
 | 2 | 受管 `outputs/` 的历史产物清理策略 | 做过一次手工清理：14 个命名空间 → 5 个，37 MB → 11 MB。判据 = 台账 `phase=succeeded` 且 `terminalReason=published` 且**不属于最新 3 个**；`interrupted` 留着当中断证据；删前核对项目侧副本同 md5；台账一律不删 | 要么做成 `ctl prune-outputs`（同判据 + `--keep N`），要么继续手动（磁盘不紧张时不值得做） |
-| 3 | 收尾单次 `h3-observation-failed{failures:1}` 的 smoke 口径 | 已确认可能是 `/history` 内联回写超过主进程观测超时：#22/#23 均在随后 0.6–1.2 s 内返回 200，attempt 仍 `succeeded/delivered`；当前 `SMOKE_MAIN_BAD` 未豁免，smoke 仍判 ❌ | 仅当 `failures:1`、无 `h3-observation-abandoned` 且 attempt 最终 `succeeded/delivered` 时降为 WARN；拍板前保留现状，别把单次失败直接当契约破坏 |
 
 **已收口、别再当未决问题反复讨论**：
+- 收尾单次 `h3-observation-failed{failures:1}` 的 smoke 口径 → 已按严格条件降为 WARN：
+  attemptId 精确匹配、本 attempt 仅一条、无 `h3-observation-abandoned`、最终 `succeeded/delivered`；
+  `abandoned` 本身也纳入主进程失败码。#22/#23 复跑均 exit 0、仅 1 项 WARN。
 - 通路 2 是否纳入同一启动器 → `ctl.py` 统一入口 + LaunchAgent 常驻（§8.6、§11.11）。
 - `launch_comfyui`/`stop_comfyui` 会不会误起本机 ComfyUI → `stop` 打到 pid=1 无害，agent 侧不用 `launch`（硬规则 4）。
 - 通路 2 的载荷是否本地固化 → 两源现取现用，不维护本地 workflow 库（§2.4）。

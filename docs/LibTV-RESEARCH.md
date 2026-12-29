@@ -692,7 +692,7 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ---
 
-## 7. 验收时间线（真实生成台账，#16–#25）
+## 7. 验收时间线（真实生成台账，#16–#26）
 
 原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
@@ -711,10 +711,14 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 | 23 | 2m47s | 4 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001` | 4,168,601 / `d241bede` | `视频_14.mp4` |
 | 24 | 3m35s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N5 流式回写首跑 | 3,678,246 / `9cb8c7ef` | `视频_15.mp4` |
 | 25 | 2m35s | 1 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；1.1.22 首跑 | 3,357,126 / `a7c4d419` | `视频_16.mp4` |
+| 26 | 2m38s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N6a 节点缓存首跑 | 4,404,068 / `58ac74f9` | `视频_17.mp4` |
 
-十次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十次均跑过 `ctl smoke`；
-#22/#23 因收尾单次 `h3-observation-failed` 被当前失败码规则判 ❌，其余逐次通过，#24/#25 为 0 提醒。该误报口径尚未拍板，
-见 `LibTV-DESIGN.md` §7 与 §12#3。
+十一次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十一次均跑过 `ctl smoke`；
+#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，#24–#26 为 0 提醒。
+#26 启动时没有旧缓存，`nodes.fetched{source:"upstream",count:1403}`，bootstrap→nodes.fetched 约 2.29 s，
+随后写入 0600 的 `shim-nodes.json`；本次没有缓存命中，不能据此计算 spawn 提速。
+严格豁免落地后，#22/#23 以 `smoke --attempt N --since 30d` 复跑均为 exit 0，仅主进程检查保留 1 项 WARN；
+口径见 `LibTV-DESIGN.md` §7、§9 与 §12 的已收口结论。
 
 **能从这张表读出来的**：
 - 显存不是可用性判据。#21 提交前 `:8001` 只剩 1.06 GB free，照样跑通；跑完再探变成 22.38 GB（那 22.9 GB 是上一次模型的驻留，会被换出）。
