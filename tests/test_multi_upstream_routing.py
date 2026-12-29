@@ -46,6 +46,7 @@ class _Upstream:
 
     def __init__(self, name: str, vram_free: int, pending: int = 0, rename_upload: bool = False):
         self.name, self.vram_free, self.pending, self.rename_upload = name, vram_free, pending, rename_upload
+        self.object_info_unavailable = False
         self.hits = collections.Counter()
         self.graphs = []
         self.uploads, self.history, self.artifacts = set(), {}, {}
@@ -67,6 +68,11 @@ class _Upstream:
             def do_GET(self):
                 p = urllib.parse.urlsplit(self.path)
                 outer.hits[p.path] += 1
+                if p.path == "/object_info":
+                    if outer.object_info_unavailable:
+                        return self._json({"error": "unavailable"}, 503)
+                    return self._json({name: {} for name in
+                                       list(shim.REQUIRED_NODES) + [f"{outer.name}ExtraNode"]})
                 if p.path == "/queue":
                     return self._json({"queue_running": [], "queue_pending": ["t"] * outer.pending})
                 if p.path == "/system_stats":
@@ -166,12 +172,13 @@ class _Case:
         self.outputs = os.path.join(self.root, "outputs")
         os.makedirs(self.outputs, mode=0o700)
         self.saved = (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, tuple(shim.EXTRA_UPSTREAMS),
-                      shim.UPSTREAM_POLICY, shim.ROUTE_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED,
-                      shim.H3_DEBUG_DIR, dict(shim.STATE), dict(shim._PROBE))
+                      shim.UPSTREAM_POLICY, shim.ROUTE_FILE, shim.NODES_FILE, shim.OUTPUTS_DIR,
+                      shim.BACKFILLED, shim.H3_DEBUG_DIR, dict(shim.STATE), dict(shim._PROBE))
         shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = ups[0].host, ups[0].port
         shim.EXTRA_UPSTREAMS = [(u.host, u.port) for u in ups[1:]] + list(extra)
         shim.UPSTREAM_POLICY = policy
         shim.ROUTE_FILE = os.path.join(self.root, "shim-routes.json")
+        shim.NODES_FILE = os.path.join(self.root, "shim-nodes.json")
         shim.OUTPUTS_DIR = self.outputs
         shim.BACKFILLED = set()
         # 绝不覆盖 /tmp/h3_probe 里的契约 fixture（那批远端真响应不可伪造）
@@ -232,8 +239,8 @@ class _Case:
         self.srv.shutdown()
         self.srv.server_close()
         (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, extra, shim.UPSTREAM_POLICY,
-         shim.ROUTE_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED, shim.H3_DEBUG_DIR,
-         state, probe) = self.saved
+         shim.ROUTE_FILE, shim.NODES_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED,
+         shim.H3_DEBUG_DIR, state, probe) = self.saved
         shim.EXTRA_UPSTREAMS = list(extra)
         shim.STATE.update(state)
         shim._PROBE.update(probe)
@@ -608,6 +615,85 @@ def test_workflow_signature_ignores_everything_but_the_weights():
     g4["prompt"]["90"] = {"class_type": "CreateVideo", "inputs": {"unet_name": "wan22.safetensors"}}
     assert shim.workflow_signature(g4) != shim.workflow_signature(g1)
     assert shim.workflow_signature({"client_id": "x"}) == ""
+
+
+def test_node_cache_hit_skips_object_info():
+    def check(c, ups):
+        nodes = shim.fetch_nodes()
+        assert shim.NODES_SOURCE == "upstream"
+        assert nodes == sorted(set(nodes)) and "AExtraNode" in nodes
+        assert all(n in nodes for n in shim.REQUIRED_NODES)
+        assert [u.hits["/object_info"] for u in ups] == [1, 0, 0]
+        assert stat.S_IMODE(os.stat(shim.NODES_FILE).st_mode) == 0o600
+        with open(shim.NODES_FILE, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        assert raw["fingerprint"] == shim._nodes_fingerprint()
+        assert raw["nodes"] == nodes
+
+        assert shim.fetch_nodes() == nodes
+        assert shim.NODES_SOURCE == "cache"
+        assert [u.hits["/object_info"] for u in ups] == [1, 0, 0], "新鲜缓存不该再拉 1403 节点"
+    with_case(check)
+
+
+def test_expired_and_corrupt_node_cache_are_refreshed():
+    def check(c, ups):
+        first = shim.fetch_nodes()
+        with open(shim.NODES_FILE, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        raw["fetched_at"] = 1
+        with open(shim.NODES_FILE, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+        assert shim.fetch_nodes() == first
+        assert shim.NODES_SOURCE == "upstream"
+        assert ups[0].hits["/object_info"] == 2, "过期但可刷新时不能继续用旧列表"
+
+        with open(shim.NODES_FILE, "w", encoding="utf-8") as fh:
+            fh.write("{not-json")
+        assert shim.fetch_nodes() == first
+        assert shim.NODES_SOURCE == "upstream"
+        assert ups[0].hits["/object_info"] == 3, "损坏缓存必须回源并修复"
+    with_case(check)
+
+
+def test_node_cache_fingerprint_mismatch_forces_refresh():
+    def check(c, ups):
+        first = shim.fetch_nodes()
+        shim.EXTRA_UPSTREAMS = []                  # 模拟 sidecar 换了上游集群
+        assert shim.fetch_nodes() == first
+        assert ups[0].hits["/object_info"] == 2
+        with open(shim.NODES_FILE, encoding="utf-8") as fh:
+            assert json.load(fh)["fingerprint"] == shim._nodes_fingerprint()
+    with_case(check)
+
+
+def test_expired_node_cache_is_stale_fallback_when_cluster_is_down():
+    def check(c, ups):
+        first = shim.fetch_nodes()
+        with open(shim.NODES_FILE, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        raw["fetched_at"] = 1
+        with open(shim.NODES_FILE, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+        for u in ups:
+            u.object_info_unavailable = True
+        assert shim.fetch_nodes() == first
+        assert shim.NODES_SOURCE == "stale-cache"
+        assert [u.hits["/object_info"] for u in ups] == [2, 1, 1], \
+            "首轮只问 A；过期刷新时三台都失败后才允许用旧缓存"
+    with_case(check)
+
+
+def test_fingerprint_mismatch_never_uses_stale_nodes_from_another_cluster():
+    def check(c, ups):
+        shim.fetch_nodes()
+        shim.EXTRA_UPSTREAMS = []
+        ups[0].object_info_unavailable = True
+        nodes = shim.fetch_nodes()
+        assert shim.NODES_SOURCE == "required-fallback"
+        assert nodes == sorted(shim.REQUIRED_NODES)
+        assert "AExtraNode" not in nodes
+    with_case(check)
 
 
 if __name__ == "__main__":

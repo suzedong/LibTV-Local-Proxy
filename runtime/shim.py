@@ -14,6 +14,8 @@ LibTV local-H3 Guardian shim.
 
 协议细节全部来自 app.asar 逆向（见 RESEARCH.md §4.6）。
 """
+from __future__ import annotations
+
 import hashlib
 import hmac
 import http.client
@@ -43,6 +45,11 @@ DEFAULT_CLUSTER = [("10.203.3.52", p) for p in (8000, 8001, 8002)]
 # 测试用 H3_ROUTE_FILE 指到临时目录，别把回归状态写进受管目录。
 ROUTE_FILE = os.environ.get("H3_ROUTE_FILE") or os.path.join(
     os.path.dirname(UPSTREAM_CONFIG), "shim-routes.json")
+# /object_info 实测可拖慢 spawn 二十多秒；节点名按集群指纹缓存，测试用 H3_NODES_FILE 隔离。
+NODES_FILE = os.environ.get("H3_NODES_FILE") or os.path.join(
+    os.path.dirname(UPSTREAM_CONFIG), "shim-nodes.json")
+NODES_TTL = 24 * 3600
+NODES_CACHE_VERSION = 1
 PROBE_TTL = 2.0                 # 没有它，LibTV 每次 history 轮询都会变成三路 /queue + /system_stats
 STICKY_MAX_QUEUE = 1            # 同流同卡的逃生阀：那台已排到这个数就不再粘（权重热 ≠ 值得排队）
 
@@ -189,32 +196,133 @@ def read_bootstrap() -> dict:
     return {"generation": generation, "instance": instance, "secret": secret}
 
 
-def fetch_nodes() -> list:
-    # 三张卡的节点集相同（同一份 ComfyUI），逐个试到第一个能答的
+REQUIRED_NODES = (
+    "BasicGuider", "BasicScheduler", "CLIPLoader", "ComfyMathExpression",
+    "ComfySwitchNode", "CreateVideo", "GetImageSize", "GetVideoComponents",
+    "ImageScaleToTotalPixels", "KSamplerSelect", "LoadAudio", "LoadImage",
+    "LoadVideo", "LoraLoaderModelOnly", "MiniMaxH3ImageToVideo",
+    "MiniMaxH3ReferenceToVideo", "PrimitiveBoolean", "PrimitiveFloat",
+    "PrimitiveInt", "PrimitiveStringMultiline", "RandomNoise",
+    "ResolutionSelector", "SamplerCustomAdvanced", "SaveVideo", "UNETLoader",
+    "VAEDecode", "VAEDecodeAudio", "VAELoader",
+)
+NODES_SOURCE = "unknown"
+
+
+def _normalize_nodes(raw) -> list | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    if any(not isinstance(n, str) or not n or len(n.encode("utf-8")) > 256 for n in raw):
+        return None
+    # 即使旧缓存或远端漏了新必需节点，attestation 也不能缺 requiredNodes。
+    return sorted(set(raw) | set(REQUIRED_NODES))
+
+
+def _nodes_fingerprint() -> str:
+    # 节点集属于整个集群；成员顺序变化不应让缓存失效，换集群/端口则必须失效。
+    upstreams = sorted(_key(u) for u in cluster())
+    return hashlib.sha256(canonical_json({"upstreams": upstreams})).hexdigest()
+
+
+def _read_nodes_cache(fingerprint: str):
+    try:
+        with open(NODES_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        ev("nodes.cache_invalid", {"path": NODES_FILE, "err": str(exc)}, "warn")
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != NODES_CACHE_VERSION:
+        ev("nodes.cache_invalid", {"path": NODES_FILE, "reason": "schema"}, "warn")
+        return None
+    if raw.get("fingerprint") != fingerprint:
+        ev("nodes.cache_invalid", {"path": NODES_FILE, "reason": "fingerprint"}, "info")
+        return None
+    fetched_at = raw.get("fetched_at")
+    if (not isinstance(fetched_at, (int, float)) or isinstance(fetched_at, bool)
+            or fetched_at < 0):
+        ev("nodes.cache_invalid", {"path": NODES_FILE, "reason": "fetched_at"}, "warn")
+        return None
+    nodes = _normalize_nodes(raw.get("nodes"))
+    if nodes is None:
+        ev("nodes.cache_invalid", {"path": NODES_FILE, "reason": "nodes"}, "warn")
+        return None
+    return nodes, time.time() - float(fetched_at)
+
+
+def _save_nodes_cache(nodes: list, fingerprint: str) -> None:
+    raw = {"version": NODES_CACHE_VERSION, "fingerprint": fingerprint,
+           "fetched_at": time.time(), "nodes": nodes}
+    try:
+        d = os.path.dirname(NODES_FILE)
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".shim-nodes-", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, ensure_ascii=True, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, NODES_FILE)
+    except OSError as exc:
+        ev("nodes.cache_write_error", {"path": NODES_FILE, "err": str(exc)}, "warn")
+
+
+def _fetch_remote_nodes():
+    # 三张卡的节点集相同（同一份 ComfyUI），逐个试到第一个能答的。
     last_err = None
     for u in cluster():
+        conn = None
         try:
             conn = http.client.HTTPConnection(u[0], u[1], timeout=15)
             conn.request("GET", "/object_info")
             resp = conn.getresponse()
             body = resp.read()
-            conn.close()
-            return list(json.loads(body).keys())
-        except Exception as e:
-            last_err = f"{_key(u)}: {e}"
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            raw = json.loads(body)
+            if not isinstance(raw, dict):
+                raise ValueError("object_info is not an object")
+            nodes = _normalize_nodes(list(raw.keys()))
+            if nodes is None:
+                raise ValueError("object_info contains invalid node names")
+            return nodes, None
+        except Exception as exc:
+            last_err = f"{_key(u)}: {exc}"
+        finally:
+            if conn is not None:
+                conn.close()
+    return None, last_err
+
+
+def fetch_nodes() -> list:
+    global NODES_SOURCE
+    fingerprint = _nodes_fingerprint()
+    cached = _read_nodes_cache(fingerprint)
+    if cached is not None and 0 <= cached[1] <= NODES_TTL:
+        nodes, age = cached
+        NODES_SOURCE = "cache"
+        ev("nodes.cache_hit", {"count": len(nodes), "age_s": round(age, 1),
+                               "ttl_s": NODES_TTL})
+        return nodes
+
+    nodes, last_err = _fetch_remote_nodes()
+    if nodes is not None:
+        _save_nodes_cache(nodes, fingerprint)
+        NODES_SOURCE = "upstream"
+        return nodes
+
     if last_err:
         ev("object_info.failed", {"err": last_err}, "warn")
-        # 兜底：报告 catalog requiredNodes（升序）
-        return sorted([
-            "BasicGuider", "BasicScheduler", "CLIPLoader", "ComfyMathExpression",
-            "ComfySwitchNode", "CreateVideo", "GetImageSize", "GetVideoComponents",
-            "ImageScaleToTotalPixels", "KSamplerSelect", "LoadAudio", "LoadImage",
-            "LoadVideo", "LoraLoaderModelOnly", "MiniMaxH3ImageToVideo",
-            "MiniMaxH3ReferenceToVideo", "PrimitiveBoolean", "PrimitiveFloat",
-            "PrimitiveInt", "PrimitiveStringMultiline", "RandomNoise",
-            "ResolutionSelector", "SamplerCustomAdvanced", "SaveVideo", "UNETLoader",
-            "VAEDecode", "VAEDecodeAudio", "VAELoader",
-        ])
+    if cached is not None and cached[1] >= 0:
+        # 仅同集群的缓存允许 stale-if-error；指纹不符的节点集不能拿到新集群上冒充。
+        NODES_SOURCE = "stale-cache"
+        ev("nodes.cache_stale", {"count": len(cached[0]), "age_s": round(cached[1], 1)}, "warn")
+        return cached[0]
+
+    # 最后防线：报告 catalog requiredNodes（升序）。
+    NODES_SOURCE = "required-fallback"
+    return sorted(REQUIRED_NODES)
 
 
 def rewrite_system_stats(body: bytes) -> bytes:
@@ -1176,7 +1284,7 @@ def main():
     SESSION = read_bootstrap()
     ev("bootstrap", {"generation": SESSION["generation"], "instance": SESSION["instance"].hex()[:16]})
     nodes = fetch_nodes()
-    ev("nodes.fetched", {"count": len(nodes)})
+    ev("nodes.fetched", {"count": len(nodes), "source": NODES_SOURCE})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
