@@ -436,7 +436,8 @@ SRC_PATTERNS = {"shim": "h3-shim*.log", "proxy": "h3-proxy*.log", "main": "main*
                 "design": "design-proxy.jsonl"}
 # 主进程日志 90% 是 product.business 网络噪声，白名单只留能定位问题的 scope/msg
 MAIN_SCOPES = ("host.local-h3",)
-MAIN_MSGS = ("h3-observation-failed", "h3-task-runtime-crashed", "runtime-start-timeout",
+MAIN_MSGS = ("h3-observation-failed", "h3-observation-abandoned",
+             "h3-task-runtime-crashed", "runtime-start-timeout",
              "generation-failed", "runtime-crashed", "root claim", "reconcile",
              "h3-runtime-vram-headroom")
 LVL_ORDER = {"debug": 0, "info": 1, "warn": 2, "error": 3}
@@ -788,11 +789,50 @@ SMOKE_CHAIN = ("start", "bootstrap", "nodes.fetched", "attestation.built",
 SMOKE_SHIM_BAD = ("prompt.rejected", "attestation.fd3_failed", "output.backfill_error",
                   "output.fetch_failed", "object_info.failed", "upstream.error",
                   "upstream_config.error")
-SMOKE_MAIN_BAD = ("h3-observation-failed", "h3-task-runtime-crashed", "runtime-start-timeout",
+SMOKE_MAIN_BAD = ("h3-observation-failed", "h3-observation-abandoned",
+                  "h3-task-runtime-crashed", "runtime-start-timeout",
                   "generation-failed", "runtime-crashed")
 # 交付副本：LibTV 把产物搬进项目 resources 并改名（video_00001_.mp4 → 视频_7.mp4），我方不控制新名
 PROJECT_RES = os.path.expanduser(
     "~/Library/Application Support/LibTV Data/cache/LibTVCache/accounts/*/projects/*/resources")
+
+
+def classify_main_failures(events: list[dict], attempt_id: str | None,
+                           terminal_delivered: bool) -> tuple[dict[str, int], int]:
+    """统计主进程失败码；只把已成功交付 attempt 的单次收尾观测超时降为 WARN。
+
+    豁免必须同时满足：唯一一条 observation-failed、failures=1、attemptId 精确匹配、
+    窗口内没有 observation-abandoned，且台账已 succeeded/delivered。其余失败码不参与豁免。
+    """
+    bad: dict[str, int] = {}
+    observations = []
+    for e in events:
+        m = str(e.get("msg", ""))
+        for k in SMOKE_MAIN_BAD:
+            if k not in m:
+                continue
+            if k == "h3-observation-failed":
+                observations.append(e)
+            else:
+                bad[k] = bad.get(k, 0) + 1
+
+    own = [e for e in observations
+           if str((e.get("data") or {}).get("attemptId") or "") == str(attempt_id or "")]
+    only_timeout = (
+        bool(attempt_id)
+        and terminal_delivered
+        and not bad.get("h3-observation-abandoned")
+        and len(observations) == 1
+        and len(own) == 1
+        and (own[0].get("data") or {}).get("failures") == 1
+    )
+    waived = 0
+    if observations:
+        if only_timeout:
+            waived = 1
+        else:
+            bad["h3-observation-failed"] = len(observations)
+    return bad, waived
 
 
 def sha256_file(path: str) -> str | None:
@@ -922,14 +962,18 @@ def do_smoke(args) -> int:
             ((f"命中 {bad}" if bad else "") + (f" lvl=error×{len(lvl_err)}" if lvl_err else ""))
             or f"pid {pid} 的 {len(pev)} 条事件无失败码")
         win_main = [e for e in main_evs if span[0] <= e["_t"] <= span[1]]
-        mbad = {}
-        for e in win_main:
-            m = str(e.get("msg", ""))
-            for k in SMOKE_MAIN_BAD:
-                if k in m:
-                    mbad[k] = mbad.get(k, 0) + 1
-        chk(ERR if mbad else OK, "主进程侧失败码缺席",
-            str(mbad) if mbad else f"{len(win_main)} 条主进程白名单事件无失败码",
+        terminal_delivered = subj["phase"] == "succeeded" and subj["delivered"]
+        mbad, waived = classify_main_failures(win_main, subj.get("attemptId"), terminal_delivered)
+        if waived:
+            detail = ("h3-observation-failed×1 降为 WARN：failures=1、attemptId 匹配、"
+                      "无 abandoned，且最终 succeeded/delivered（收尾观测超时）")
+            if mbad:
+                detail += f"；其余失败码 {mbad}"
+        elif mbad:
+            detail = str(mbad)
+        else:
+            detail = f"{len(win_main)} 条主进程白名单事件无失败码"
+        chk(ERR if mbad else WARN if waived else OK, "主进程侧失败码缺席", detail,
             "逐条看 `ctl tail --src main --since …`，根因见 §7" if mbad else "")
 
         chk(OK if subj["phase"] == "succeeded" and subj["delivered"] else ERR,

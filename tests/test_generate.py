@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""§9 可重放的生成（ctl generate）：选择规则、台账跟随、闸门的回归。
+"""§9 生成闭环（ctl generate / smoke）：选择规则、台账跟随、闸门与失败码判定的回归。
 
 不驱动 GUI、不联网：AppleScript 只被当作「一段文本 + 一份 TSV 输出」，
-所有判定（选哪个输入框、这次提交对应哪个 attempt、成没成）都在 Python 里，所以可测。
+所有判定（选哪个输入框、这次提交对应哪个 attempt、成没成、smoke 是否豁免）都在 Python 里，所以可测。
 
 跑法：python3 tests/test_generate.py
 """
@@ -351,9 +351,54 @@ def test_applescript_sources_are_embedded_and_named():
     assert "send_disabled_after_paste" in sub, "贴完后台词还在而「发送」仍灰 → 这次点不出去，要在 Return 之前退出"
 
 
+def main_failure_event(msg, attempt_id="a", failures=None):
+    data = {}
+    if attempt_id is not None:
+        data["attemptId"] = attempt_id
+    if failures is not None:
+        data["failures"] = failures
+    return {"msg": msg, "data": data}
+
+
+def test_smoke_waives_one_matching_delivered_observation_timeout():
+    ev = main_failure_event("h3-observation-failed", failures=1)
+    bad, waived = ctl.classify_main_failures([ev], "a", True)
+    assert bad == {} and waived == 1
+
+
+def test_smoke_observation_waiver_requires_all_conditions():
+    ev = main_failure_event("h3-observation-failed", failures=1)
+    cases = [
+        ("failures>1", [main_failure_event("h3-observation-failed", failures=2)], "a", True),
+        ("重复失败", [ev, ev], "a", True),
+        ("attempt 不匹配", [ev], "b", True),
+        ("缺 attemptId", [main_failure_event("h3-observation-failed", None, 1)], "a", True),
+        ("未成功交付", [ev], "a", False),
+        ("已 abandoned", [ev, main_failure_event("h3-observation-abandoned")], "a", True),
+    ]
+    for label, events, attempt_id, delivered in cases:
+        bad, waived = ctl.classify_main_failures(events, attempt_id, delivered)
+        assert waived == 0, label
+        assert bad.get("h3-observation-failed") or bad.get("h3-observation-abandoned"), label
+
+
+def test_smoke_does_not_waive_other_main_failures():
+    events = [main_failure_event("h3-observation-failed", failures=1),
+              main_failure_event("generation-failed")]
+    bad, waived = ctl.classify_main_failures(events, "a", True)
+    assert waived == 1, "单次超时本身可降级，但不能把其他失败码一起吞掉"
+    assert bad == {"generation-failed": 1}
+
+
+def test_smoke_abandoned_without_observation_is_still_error():
+    bad, waived = ctl.classify_main_failures(
+        [main_failure_event("h3-observation-abandoned")], "a", True)
+    assert waived == 0 and bad == {"h3-observation-abandoned": 1}
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
         fn()
         print(f"✅ {fn.__name__}")
-    print(f"\n{len(fns)} 项通过（generate 可重放的生成）")
+    print(f"\n{len(fns)} 项通过（generate/smoke 生成闭环）")
