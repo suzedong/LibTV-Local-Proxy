@@ -692,7 +692,7 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ---
 
-## 7. 验收时间线（真实生成台账，#16–#23）
+## 7. 验收时间线（真实生成台账，#16–#25）
 
 原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
@@ -709,9 +709,11 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 | 21 | 2m41s | 3 | sidecar 钉死 `:8001` + `policy=fixed` | 4,011,519 / `ec2db13f` | `视频_12.mp4` |
 | 22 | 2m56s | 4 | `route.selected{reason:"ws"}` → `:8001` | 4,400,855 / `dc5b1d10` | `视频_13.mp4` |
 | 23 | 2m47s | 4 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001` | 4,168,601 / `d241bede` | `视频_14.mp4` |
+| 24 | 3m35s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N5 流式回写首跑 | 3,678,246 / `9cb8c7ef` | `视频_15.mp4` |
+| 25 | 2m35s | 1 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；1.1.22 首跑 | 3,357,126 / `a7c4d419` | `视频_16.mp4` |
 
-八次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。八次均跑过 `ctl smoke`；
-#22/#23 因收尾单次 `h3-observation-failed` 被当前失败码规则判 ❌，其余逐次通过。该误报口径尚未拍板，
+十次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十次均跑过 `ctl smoke`；
+#22/#23 因收尾单次 `h3-observation-failed` 被当前失败码规则判 ❌，其余逐次通过，#24/#25 为 0 提醒。该误报口径尚未拍板，
 见 `LibTV-DESIGN.md` §7 与 §12#3。
 
 **能从这张表读出来的**：
@@ -731,3 +733,6 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 4. AppleScript 里 `整数 & ","` 拼出的是 list 不是 text，坐标二次闸的字符串比较必假 —— 第一次真跑就是这么被自己拦下的。
 5. `succeeded` 之后 `deliveredAtMs` 还要几秒才写（#19 因此被 `ctl generate` 误判 `delivered=False`）；同源问题还有 smoke 的「心跳 `backfilled` 峰值」，刚回写就读会得 0。
 6. attempt 在飞时同一位置的按钮变成「处理中」，`pick_composers` 要求描述恰为「发送」→ 第二次提交在发现阶段就被拒。这不是工具失效，是产品没有并发入口。
+7. #24 前的 AX 快速 walk 漏了画布发送按钮，`entire contents` 能找到；整窗回退路径用 `e<N>`。发送按钮恰好是最后一个元素时，空 `value` 的尾 tab 被 `.strip()` 删掉会让第 9 列丢失 → 输出只去 `\r\n`。
+8. 首次粘贴返回 `paste_missing val=`，此时尚无新 attempt；用 Computer Use 真实点击一次编辑器后重跑即成功。AX `focused=yes` 不等于 React 已拿到原生粘贴焦点。
+9. #25 前的 1.1.22 升级中，更新器先在 13:05 `staging-failed`，后于 14:23 以 `update-install` 正常退出并把 `/Applications` 升到 1.1.22；实测 `/tmp/LibTV-P.app` 的补丁 asar 未被覆盖。新版主 chunk 改名为 `model-license-consent-store-BfLebLoa.js` / `local-h3-startup-dependencies-C6dzYXlj.js`；Web 门禁的 `nM` 已变成仅 `win32`，macOS 允许列表是 `nP`，不能只认旧 NEW 文本。

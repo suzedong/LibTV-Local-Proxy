@@ -1031,10 +1031,11 @@ COMPOSER_DESC = "输入 @ 引用节点"
 # 脚本落在 /tmp：--dry-run 打印的就是真正执行的那条命令（副本名会漂，这里不会）
 AX_DIR = "/tmp"
 AX_DUMP = os.path.join(AX_DIR, "h3_generate_dump.applescript")
+AX_DUMP_ALL = os.path.join(AX_DIR, "h3_generate_dump_all.applescript")
 AX_SUBMIT = os.path.join(AX_DIR, "h3_generate_submit.applescript")
 AX_PROMPT = os.path.join(AX_DIR, "h3_generate_prompt.txt")
 
-AX_DUMP_SRC = r'''
+AX_CLEAN_SRC = r'''
 on clean(s)
   -- TSV 里出现换行或制表符会打乱列，一律压成空格
   set AppleScript's text item delimiters to return
@@ -1052,7 +1053,9 @@ on clean(s)
   set AppleScript's text item delimiters to ""
   return t
 end clean
+'''
 
+AX_DUMP_SRC = AX_CLEAN_SRC + r'''
 on walk(el, dep, seg, acc)
   tell application "System Events"
     if dep > 24 then return acc
@@ -1128,6 +1131,57 @@ on run
 end run
 '''
 
+# 快速 walk 依赖 UI elements 逐层可达；某些 React 版本会漏节点。整窗枚举慢一些，
+# 但能看到嵌套的发送按钮。e<N> 是 entire contents 的下标，submit 会重新核 class/几何。
+AX_DUMP_ALL_SRC = AX_CLEAN_SRC + r'''
+on run
+  set acc to {}
+  tell application "System Events"
+    tell process "@PROC@"
+      set els to entire contents of window 1
+      repeat with i from 1 to (count of els)
+        set p to item i of els
+        set cls to "?"
+        try
+          set cls to (class of p as text)
+        end try
+        if cls is "text area" or cls is "text field" or cls is "button" then
+          set posi to {-1, -1}
+          try
+            set posi to position of p
+          end try
+          set sz to {-1, -1}
+          try
+            set sz to size of p
+          end try
+          set en to "?"
+          try
+            if (enabled of p) then
+              set en to "1"
+            else
+              set en to "0"
+            end if
+          end try
+          set des to ""
+          try
+            if (description of p) is not missing value then set des to (description of p as text)
+          end try
+          set val to ""
+          try
+            if (value of p) is not missing value then set val to (value of p as text)
+          end try
+          set end of acc to (my clean(cls)) & tab & "e" & (i as text) & tab & ((item 1 of posi) as text) & tab & ((item 2 of posi) as text) & tab & ((item 1 of sz) as text) & tab & ((item 2 of sz) as text) & tab & en & tab & (my clean(des)) & tab & (my clean(val))
+        end if
+      end repeat
+    end tell
+    set AppleScript's text item delimiters to linefeed
+    set s to acc as text
+    set AppleScript's text item delimiters to ""
+  end tell
+  return s
+end run
+'''
+
 AX_SUBMIT_SRC = r'''
 on minOf(a, b)
   if a < b then return a
@@ -1161,6 +1215,18 @@ on elemAt(idxs)
   end tell
 end elemAt
 
+on elemAtPath(s)
+  if s starts with "e" then
+    tell application "System Events"
+      tell process "@PROC@"
+        set n to (text 2 thru -1 of s) as integer
+        return item n of (entire contents of window 1)
+      end tell
+    end tell
+  end if
+  return my elemAt(my idxOf(s))
+end elemAtPath
+
 on idxOf(s)
   set AppleScript's text item delimiters to "."
   set parts to text items of s
@@ -1174,7 +1240,7 @@ end idxOf
 
 on run argv
   -- argv: 1=输入框路径 2=期望 class 3..6=x y w h 7=提示词文件 8=「发送」按钮路径
-  set probe to my elemAt(my idxOf(item 1 of argv))
+  set probe to my elemAtPath(item 1 of argv)
 
   set fh to open for access (POSIX file (item 7 of argv))
   set txt to read fh as «class utf8»
@@ -1245,7 +1311,7 @@ on run argv
       -- 贴完再看「发送」：输入框空时它必然是灰的，贴上了还灰就说明这次点不出去
       set sendState to "unverified"
       try
-        set sEl to my elemAt(my idxOf(item 8 of argv))
+        set sEl to my elemAtPath(item 8 of argv)
         if ((class of sEl as text) is "button") and ((description of sEl) is "发送") then
           if (enabled of sEl) then
             set sendState to "enabled"
@@ -1296,7 +1362,8 @@ def run_osascript(path: str, argv: list[str] | None = None,
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, f"osascript 超时（{timeout} s）：{' '.join(shlex.quote(x) for x in cmd)}"
-    out = (p.stdout or "").strip()
+    # 只去换行，不能 strip 空白：最后一行 value 为空时，尾 tab 本身就是第 9 列。
+    out = (p.stdout or "").strip("\r\n")
     if p.returncode:
         return p.returncode, out or (p.stderr or "").strip()
     return 0, out
@@ -1341,6 +1408,27 @@ def pick_composers(rows: list[dict], token: str = COMPOSER_DESC, slack: int = 12
             hit["send_enabled"] = near[0]["enabled"]
             hits.append(hit)
     return hits
+
+
+def discover_composers() -> list[dict]:
+    """快速 AX walk 找不到提交对时，用 entire contents 兜底（仍由 Python 做几何配对）。"""
+    rc, out = run_osascript(AX_DUMP)
+    if rc:
+        raise Refused(f"AX 枚举失败（exit {rc}）：{out}\n"
+                      "osascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
+    cands = pick_composers(ax_rows(out))
+    if cands:
+        return cands
+    rc2, out2 = run_osascript(AX_DUMP_ALL, timeout=240.0)
+    if not rc2:
+        cands = pick_composers(ax_rows(out2))
+        if cands:
+            print(f"↳ 快速 AX 遍历漏了发送按钮；整窗枚举找到 {len(cands)} 个候选")
+            return cands
+    extra = f"\n  整窗枚举回退也失败（exit {rc2}）：{out2[:300]}" if rc2 else ""
+    raise Refused(f"没找到画布 Agent 输入框（描述含「{COMPOSER_DESC}」，右下方带「发送」按钮）"
+                  "\n  多半是：项目没打开 / 当前在首页 / 画布里那个输入框被折叠了。"
+                  "打开项目画布再跑；`ctl status` 确认副本还在" + extra)
 
 
 def ordinal_of(r: dict) -> int:
@@ -1403,10 +1491,12 @@ def do_generate(args) -> int:
                default=0.0)
 
     dump_cmd = f"/usr/bin/osascript {AX_DUMP}"
+    dump_all_cmd = f"/usr/bin/osascript {AX_DUMP_ALL}"
     submit_tmpl = (f"/usr/bin/osascript {AX_SUBMIT} <path> <class> <x> <y> <w> <h> "
                    f"{AX_PROMPT} <send path>")
     if args.dry_run or args.json:
-        plan = [{"cmd": dump_cmd, "why": "枚举画布窗口的输入框与按钮（只读，实测 5–14 s）"},
+        plan = [{"cmd": dump_cmd, "why": "快速枚举画布窗口的输入框与按钮（只读，实测 5–14 s）"},
+                {"cmd": dump_all_cmd, "why": "仅快速枚举无候选时执行；entire contents 整窗回退（e<N> 路径）"},
                 {"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return"},
                 {"cmd": f"轮询 {TASKS}/*.json 取 ordinal > {baseline}",
                  "why": "新 attempt 的权威信号是台账，不是截图"}]
@@ -1414,6 +1504,8 @@ def do_generate(args) -> int:
 
     with open(AX_DUMP, "w", encoding="utf-8") as fh:
         fh.write(ax_src(AX_DUMP_SRC))
+    with open(AX_DUMP_ALL, "w", encoding="utf-8") as fh:
+        fh.write(ax_src(AX_DUMP_ALL_SRC))
     with open(AX_SUBMIT, "w", encoding="utf-8") as fh:
         fh.write(ax_src(AX_SUBMIT_SRC))
     mp = managed_pids()
@@ -1423,15 +1515,7 @@ def do_generate(args) -> int:
     if best and best < 4.0:
         print("⚠️  三张 4090 空闲显存都 < 4 GB，这次大概会排队或 OOM（LibTV-DESIGN §7）")
 
-    rc, out = run_osascript(AX_DUMP)
-    if rc:
-        raise Refused(f"AX 枚举失败（exit {rc}）：{out}\n"
-                      "osascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
-    cands = pick_composers(ax_rows(out))
-    if not cands:
-        raise Refused(f"没找到画布 Agent 输入框（描述含「{COMPOSER_DESC}」，右下方带「发送」按钮）"
-                      "\n  多半是：项目没打开 / 当前在首页 / 画布里那个输入框被折叠了。"
-                      "打开项目画布再跑；`ctl status` 确认副本还在")
+    cands = discover_composers()
     if len(cands) > 1:
         raise Refused("候选输入框不止一个，提交目标有歧义："
                       + "; ".join(f"{c['path']} @{c['x']},{c['y']} {c['w']}x{c['h']}" for c in cands))
@@ -2279,8 +2363,23 @@ def run_plan(plan: list[dict], dry: bool, as_json: bool = False) -> int:
 
 
 def do_build(args) -> int:
+    env = []
+    if args.orig:
+        orig = os.path.abspath(os.path.expanduser(args.orig))
+        if not os.path.isfile(orig):
+            raise Refused(f"--orig 不是文件：{orig}")
+        env.append(f"LIBTV_ORIG={shlex.quote(orig)}")
+    if args.seed_from:
+        if not args.seed:
+            raise Refused("--seed-from 必须与 --seed 同用")
+        seed_from = os.path.abspath(os.path.expanduser(args.seed_from))
+        if not os.path.isdir(seed_from):
+            raise Refused(f"--seed-from 不是 app bundle：{seed_from}")
+        env.append(f"LIBTV_SEED_BUNDLE={shlex.quote(seed_from)}")
+    env_prefix = " ".join(env) + (" " if env else "")
+
     v1, v2 = sha(VENDOR_ASAR), sha(VENDOR_ASAR2)
-    if v1 and v2 and v1 != v2:
+    if not args.orig and v1 and v2 and v1 != v2:
         print(f"⚠️ vendor 基线 …{v1[:8]} ≠ 已安装原版 …{v2[:8]}：LibTV 已自动更新，"
               "产物会建在过期基线上。先刷新 vendor/app.asar.orig，再 verify_patch.py --record")
     b = bundle_at(args.bundle) if args.bundle else None
@@ -2295,15 +2394,15 @@ def do_build(args) -> int:
             if not args.seed:
                 raise Refused("/tmp 下没有运行副本（会被系统清理）→ --deploy 要配 --seed，"
                               "从 /Applications 复制一份再打补丁")
-            line = f"{BUILD_SH} --deploy --seed-bundle"
+            line = f"{env_prefix}{BUILD_SH} --deploy --seed-bundle"
             print("运行副本：新建 /tmp/LibTV-P.app（build.sh 的默认 LIBTV_RUN_BUNDLE）")
         else:
             gate_deploy("--deploy 覆盖运行副本", b)
-            line = (f"LIBTV_RUN_BUNDLE={shlex.quote(b['path'])} {BUILD_SH} --deploy"
+            line = (f"LIBTV_RUN_BUNDLE={shlex.quote(b['path'])} {env_prefix}{BUILD_SH} --deploy"
                     + (" --seed-bundle" if args.seed else ""))
             print(f"运行副本：{b['path']}")
     else:
-        line = BUILD_SH
+        line = env_prefix + BUILD_SH
         if args.bundle:
             print("ℹ️  --bundle 只在 --deploy 时有意义（build.sh 用它挑运行副本）")
     plan = [{"cmd": line,
@@ -3059,7 +3158,9 @@ def main() -> int:
 
     b = sub.add_parser("build", help="跑补丁流水线（build.sh），跑完强制锚点复检 + 部署 shim")
     b.add_argument("--deploy", action="store_true", help="产物装进运行副本（需 0 running 且副本已退出）")
-    b.add_argument("--seed", action="store_true", help="运行副本缺失时从 /Applications 复制一份（仅 --deploy 有效）")
+    b.add_argument("--seed", action="store_true", help="运行副本缺失时复制一份（默认 /Applications，仅 --deploy 有效）")
+    b.add_argument("--seed-from", help="指定 seed 来源 app（用于尚未安装到 /Applications 的官方新版）")
+    b.add_argument("--orig", help="指定原版 app.asar（其同名 .unpacked 必须配对），用于新版预检构建")
     b.add_argument("--bundle", help="指定运行副本（默认 = 正在跑的 / 最新的 LibTV-*.app）")
     b.add_argument("--no-shim", dest="no_shim", action="store_true", help="跳过受管 shim 部署")
     b.add_argument("--dry-run", dest="dry_run", action="store_true")

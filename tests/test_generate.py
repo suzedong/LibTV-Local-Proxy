@@ -292,13 +292,59 @@ def test_design_view_only_warns_for_unmanaged_live_backend():
     assert health(True, False) == (0, 1, 1, 0), "非我方占用 18188 应提示归属"
 
 
+def test_run_osascript_keeps_final_empty_tsv_column():
+    old = ctl.subprocess.run
+    line = "button\te334\t1574\t921\t24\t24\t0\t发送\t"
+
+    def fake_run(cmd, **_kwargs):
+        return ctl.subprocess.CompletedProcess(cmd, 0, stdout=line + "\n", stderr="")
+
+    ctl.subprocess.run = fake_run
+    try:
+        rc, out = ctl.run_osascript("/tmp/unused.applescript")
+    finally:
+        ctl.subprocess.run = old
+    assert rc == 0 and out == line
+    rows = ctl.ax_rows(out)
+    assert len(rows) == 1 and rows[0]["path"] == "e334" and rows[0]["value"] == ""
+
+
+def test_discover_composers_uses_entire_contents_fallback():
+    old = ctl.run_osascript
+    calls = []
+    entire_tsv = "\n".join([
+        "text area\te101\t1039\t845\t561\t64\t1\t输入 @ 引用节点，或指定模型完成任务\t ",
+        "button\te202\t1574\t921\t24\t24\t0\t发送\t",
+    ])
+
+    def fake_os(path, argv=None, timeout=180.0):
+        calls.append(path)
+        if path == ctl.AX_DUMP:
+            return 0, ""
+        if path == ctl.AX_DUMP_ALL:
+            return 0, entire_tsv
+        raise AssertionError(f"不该执行脚本：{path}")
+
+    ctl.run_osascript = fake_os
+    try:
+        hits = ctl.discover_composers()
+    finally:
+        ctl.run_osascript = old
+    assert calls == [ctl.AX_DUMP, ctl.AX_DUMP_ALL]
+    assert len(hits) == 1 and hits[0]["path"] == "e101"
+    assert hits[0]["send"] == "e202" and hits[0]["send_enabled"] is False
+
+
 def test_applescript_sources_are_embedded_and_named():
     """两份脚本是内联的（部署形态与 shim 同理：不额外落模块），且占位符必须被替换掉。"""
     dump = ctl.ax_src(ctl.AX_DUMP_SRC)
+    dump_all = ctl.ax_src(ctl.AX_DUMP_ALL_SRC)
     sub = ctl.ax_src(ctl.AX_SUBMIT_SRC)
-    assert "@PROC@" not in dump and "@PROC@" not in sub
-    assert ctl.AX_PROC in dump and ctl.AX_PROC in sub
-    assert "properties of every UI element" in dump, "整层取属性是枚举能在 15 s 内跑完的关键"
+    assert "@PROC@" not in dump and "@PROC@" not in dump_all and "@PROC@" not in sub
+    assert ctl.AX_PROC in dump and ctl.AX_PROC in dump_all and ctl.AX_PROC in sub
+    assert "properties of every UI element" in dump, "整层取属性是快速枚举的关键"
+    assert "entire contents of window 1" in dump_all, "快速 walk 漏节点时要有整窗回退"
+    assert "on elemAtPath" in sub and "entire contents of window 1" in sub, "e<N> 路径必须能重新定位"
     assert "key code 36" in sub and "AXPress" not in sub, \
         "提交只认 Return：AX 点「发送」不会触发 React 的 onClick"
     assert "does not contain needle" in sub, "粘贴没落上就绝不按 Return"

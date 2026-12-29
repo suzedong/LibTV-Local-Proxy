@@ -9,10 +9,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ORIG="$ROOT/vendor/app.asar.orig"
+ORIG="${LIBTV_ORIG:-$ROOT/vendor/app.asar.orig}"
 OUT="$ROOT/build/app.asar.patched"
 EXTRACT=/tmp/libtv_asar
 RUN_BUNDLE="${LIBTV_RUN_BUNDLE:-/tmp/LibTV-P.app}"
+SEED_BUNDLE="${LIBTV_SEED_BUNDLE:-/Applications/LibTV.app}"
 VP="python3 $ROOT/patch/verify_patch.py"
 
 DEPLOY=0; SEED=0
@@ -29,7 +30,7 @@ command -v npx >/dev/null || { echo "需要 npx（@electron/asar）"; exit 2; }
 
 if [[ $SEED -eq 1 && ! -d "$RUN_BUNDLE" ]]; then
   echo "── seed 运行副本（约 1 GB，-X 去除 provenance，避免启动后 bundle 写入 EPERM）"
-  cp -R -X /Applications/LibTV.app "$RUN_BUNDLE"
+  cp -R -X "$SEED_BUNDLE" "$RUN_BUNDLE"
 fi
 
 echo "── 1/6 解包（每次全新，避免叠加补丁）"

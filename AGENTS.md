@@ -1,6 +1,6 @@
 # AGENTS.md — 在这个仓库里工作的规则
 
-项目：把 LibTV（macOS，`com.liblib.libtvdesktop` 1.1.21）画布上的「本机 H3」入口接到局域网三张 RTX 4090，
+项目：把 LibTV（macOS，`com.liblib.libtvdesktop` 1.1.22）画布上的「本机 H3」入口接到局域网三张 RTX 4090，
 **不改 LibTV 生成的 workflow**，只在运行时环境层替换：「LibTV 以为本机有个私有 ComfyUI fork，实际是反代到远端集群」。
 
 先读文档，别从代码猜设计：
@@ -68,6 +68,9 @@ python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [-
                        #   --allow-parallel 只松我方 assert_no_running，别指望真能并行。
                        #   它只触发 + 追终态，契约判定仍是 smoke —— 闭环就是 generate → smoke
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
+                       [--orig ORIG.asar] [--seed-from APP]
+                       # --orig/--seed-from 用于官方新版尚未装入 /Applications 时从下载产物构建；
+                       # orig 的同名 .unpacked 必须配对
 python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once] [--refresh 10] [--dry-run]
                        # 一键：通路 2 端口齐了 / 补丁副本在跑了就跳过，缺什么补什么，然后直接进 TUI
                        #   常驻 proxy 副本过期（doctor 的「常驻 proxy 副本 == 工作区」）会自动同步 + 重启服务，
@@ -158,7 +161,10 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   会永远匹配不上 → 把成功的启动误判成失败（`ctl.py app_pid()` 曾踩）。用不带 `$` 锚的前缀。
 - `open <副本>` 对一份**新拷贝**的 bundle 要先过 syspolicyd 评估 + `local-h3` 重建，进程可能 2 分钟后才出现；
   `ctl launch` 的等待窗口已放到 180 s，别在脚本里自己 `sleep 5` 就判失败。
-- LibTV 自动更新会覆盖 `Contents/Resources/app.asar`：`doctor` 比对 `vendor` 与 `/Applications` 的 sha，不同就先刷新 vendor 备份。
+- LibTV 自动更新会覆盖 `/Applications` 的 `Contents/Resources/app.asar`：`doctor` 比对 `vendor` 与 `/Applications` 的 sha，不同就先刷新 vendor 备份。
+  #25 前实测它以 `update-install` 正常退出并升级原版，`/tmp/LibTV-P.app` 的 asar 未被覆盖；重启补丁副本前仍要核对 hash/锚点，别直接启动原版。
+- `ctl generate` 快速 AX 遍历找不到发送按钮时会自动用 `entire contents` 回退（`e<N>` 路径）；若在 Return 前
+  返回 `paste_missing val=`，先在画布上真实点击一次输入框再重跑（AX focused ≠ React 已拿到原生粘贴焦点）。
 - 「终态」≠「已交付」：台账 `phase=succeeded` 之后 `deliveredAtMs` 还会晚几秒才写。`ctl generate` 因此会
   继续轮询到 `--wait` 结束才判；`ctl smoke` 的「心跳 `backfilled` 峰值」要等过一个 30 s 心跳周期再跑，
   否则产物明明已落盘却读到 0（attempt #19 实测：刚跑完就判 → 假 ❌ + 假 WARN）。

@@ -2,7 +2,7 @@
 
 > 日期：2026-12-28 · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
 > 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
-> 适用版本：LibTV 1.1.21（`com.liblib.libtvdesktop`）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
+> 适用版本：LibTV 1.1.22（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 
 ---
 
@@ -576,10 +576,13 @@ python3 patch/verify_patch.py --record    # 升级后把新版本已知good 状�
 6) 运行副本必须放在 /private/tmp/LibTV-P.app
 ```
 
-⚠️ **当前实况（2026-12-28 校验）**：补丁存在于运行副本 `/private/tmp/LibTV-P.app`（1.1.21-1300，asar 41,976,373 B）
-与仓库产物 `build/app.asar.patched`（41,976,044 B）；`/Applications/LibTV.app` 里的 asar 仍是**未打补丁**的原版
-（与 `vendor/app.asar.orig` 同大小，逐锚点 `PATCHABLE`）。从「应用程序」里启动 LibTV = 回到原版 →
-托管环境起不来（`runtime-start-timeout`）。`/tmp` 里的副本也可能被系统清理 → `--seed-bundle` 重建。
+⚠️ **当前实况（2026-12-29 校验）**：补丁存在于运行副本 `/private/tmp/LibTV-P.app`（1.1.22-1350，
+asar sha256 `233d769772a6040d…`）与仓库产物 `build/app.asar.patched`（同 sha）。
+`/Applications/LibTV.app` 已由更新器升到 1.1.22，其 asar 仍是**未打补丁**的原版
+（sha256 `c86f466a4eb0a8c3…`，与 `vendor/app.asar.orig` 一致，逐锚点 `PATCHABLE`）。
+从「应用程序」里启动 LibTV = 回到原版 → 托管环境起不来（`runtime-start-timeout`）。
+`/tmp` 里的副本也可能被系统清理 → `--seed-bundle` 重建；若官方新版尚未装入 `/Applications`，
+可用 `build --orig NEW.asar --seed-from NEW.app` 从已校验的下载产物构建完整新副本。
 
 ⚠️ **仓库里不放 bundle**：原先的 `LibTV-patched/LibTV.app`（1.0 GB、且 app.asar 已被挪走 = 装不回去的残破副本）
 已于 2026-12-28 删除。bundle 只在 `/tmp/LibTV-P.app` 存在；即便保留，macOS「App 管理」TCC 也会让工作区内
@@ -696,6 +699,7 @@ python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [-
                       #   有在跑的补丁副本、class+坐标二次校验、粘贴读回、「发送」贴完变亮。
                       #   之后按台账 ordinal 追新 attempt 到终态；契约判定仍交给 smoke。会创建真实任务
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
+                       [--orig ORIG.asar] [--seed-from APP]
                       # = ./patch/build.sh（extract→patch→pack→锚点复检→全部 tests/test_*.py）
                       #   跑完强制 verify_patch 复检产物；产物 sha ≠ 运行副本 → 只提示，必须显式 --deploy
                       #   --deploy 会把选定的运行副本经 LIBTV_RUN_BUNDLE 传给 build.sh（闸与覆盖同一个目标）
@@ -812,13 +816,17 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    **它不驱动 GUI**：触发那一步是下面 3 的 `ctl generate`；smoke 只把判定从回忆里拿出来。
    逐次实测结果与产物 sha 见 `LibTV-RESEARCH.md` §7。
 3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]`
-   （`tests/test_generate.py` 11 项）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
-   （class / 点分层路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
+   （`tests/test_generate.py` 15 项）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
+   （class / 路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
    只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
-   `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。
+   `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。快速 walk 找不到提交对时，
+   自动再用 `entire contents of window 1` 枚举；此时路径为 `e<N>`，submit 仍会重新定位并复核 class/几何。
+   `run_osascript()` 只去行尾换行、不 strip 空白，否则最后一个元素的空 `value` 会丢掉尾 tab 和第 9 列。
    四条实现约束（都已固化在代码里，成因见 `LibTV-RESEARCH.md` §7）：提示词必须走**剪贴板粘贴**而非 `set_value`
    （后者会把输入框里的 @节点 mention 压成纯文本）；提交必须用 `key code 36`，AX 点「发送」不触发 React `onClick`；
    「发送」的启用闸必须在**粘贴之后**判（枚举时输入框为空，它必然是灰的）；坐标二次闸要逐维 `as integer` 比。
+   若返回 `ERR paste_missing val=`，说明 AX 虽报 focused，React 编辑器仍未拿到原生粘贴焦点；先真实点击一次
+   画布输入框再重跑。该分支在 Return 前退出，不会形成第二次提交。
    提交与否**不靠 UI 断言**：按台账 `ordinal` 严格大于基线认新 attempt（时间戳会并列），没出现就失败并截输入框区域
    （`/tmp/h3_generate_timeout.png`）。提示词必须含 `本地 H3 视频`，否则可能落云端链路（花积分且不验证通路）。
    终态判定不能抢在 `deliveredAtMs` 之前：`succeeded` 落台账后交付还要几秒才写（#19 曾被误判 `delivered=False`）。
@@ -826,7 +834,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    `timed_out`。同源口径还有 smoke 的「心跳 `backfilled` 峰值」——周期 30 s，刚回写就读会得 0。
    并发边界（§11.2）：attempt 在飞时该位置按钮变「处理中」，而 `pick_composers` 要求描述恰为「发送」→ 第二次
    提交在**发现阶段**就被拒；这不是工具失效，是产品没有并发入口。`--allow-parallel` 只松 `assert_no_running` 一道闸。
-   `--dry-run` 打印的三条命令就是真正执行的三条。逐次真跑记录（判据、产物 sha、跨度）见 `LibTV-RESEARCH.md` §7。
+   `--dry-run` 列出快速枚举、整窗回退、提交与台账轮询；回退只在快速枚举无候选时执行。逐次真跑记录（判据、产物 sha、跨度）见 `LibTV-RESEARCH.md` §7。
 
 已补齐的三项（§3.6/§3.7/§3.8 三条最脆契约）用 `/tmp/h3_probe/` 的真 fixture 复检；fixture 不存在时自动跳过合成用例仍全跑。
 
@@ -1012,7 +1020,7 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
 
 LibTV 自动更新会覆盖补丁，comfy 远端升级会改 history 形状。
 
-1. ✅ `verify_patch.py`（取代原设想的 `verify_installation.sh`）：锚点复用 `patch_asar.PATCHES`；
+1. ✅ `verify_patch.py`（取代原设想的 `verify_installation.sh`）：锚点复用 `patch_asar.PATCH_VARIANTS`（1.1.22 / 1.1.21）；
    多目标（解包 `main/` + 各 bundle 的 `app.asar`）逐个给 `PATCHED/PATCHABLE/AMBIGUOUS/DRIFT/MISSING-FILE`；
    chunk 哈希改名与受管 `python.exe`↔`shim.py` 漂移单列；`--record/--diff` 维护 `patch-baseline.json`
    （版本 + asar sha256 + 逐锚点状态）；`--apply` 仅在全部 `PATCHABLE` 时重放。
@@ -1095,6 +1103,9 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 
 ## 13. 术语与符号对照
 
+> 下表保留已逆向的 1.1.21 符号；1.1.22 的直接替换名以 `patch/patch_asar.py` 的
+> `PATCH_VARIANTS["1.1.22"]` 为可执行事实源，避免压缩变量改名后两处文档不一致。
+
 | 本文术语 | asar 内符号 / 位置 | 说明 |
 | --- | --- | --- |
 | 托管环境 | `local-h3-startup-dependencies-*.js` | 本机 H3 私有 ComfyUI fork 的安装/启动/校验主体 |
@@ -1132,7 +1143,7 @@ LibTV-Local-Proxy/
 ├── patch/       patch_asar.py（11 处锚点，单一事实源）、verify_patch.py、build.sh、patch-baseline.json
 ├── tests/       guardian + history/upload/backfill 契约 + multi_upstream/generate/design_proxy（7 个套件）
 ├── reference/   local-h3-startup-dependencies-CcR-3RAh.js（逆向参考）
-├── vendor/      app.asar.orig            41,976,023 B 原版备份（gitignore）
+├── vendor/      app.asar.orig            42,184,357 B（1.1.22）原版备份（gitignore）
 │   └── app.asar.orig.unpacked → /Applications/LibTV.app/Contents/Resources/app.asar.unpacked
 │                                （asar 的 unpacked 约定按文件名配对，缺它 extract 会 ENOENT）
 └── build/       app.asar.patched         唯一补丁产物（gitignore）

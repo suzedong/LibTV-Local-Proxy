@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """补丁漂移防线：LibTV 自动更新后，判定 11 处门禁补丁是否仍然可用。
 
-锚点全部复用 patch_asar.PATCHES，避免两处定义漂移。
+锚点全部复用 patch_asar.PATCH_VARIANTS，避免两处定义漂移。
+混合版本过渡期按实际形态选择 1.1.21 / 1.1.22 锚点集。
 
 逐锚点状态：
   PATCHED     补丁已在目标里（new 恰好 1 次）
@@ -28,7 +29,7 @@ import plistlib
 import subprocess
 import sys
 
-from patch_asar import PATCHES, BASE, CONSENT, LH3
+from patch_asar import BASE, DEFAULT_PATCH_SET, PATCH_VARIANTS
 
 HERE = os.path.dirname(os.path.abspath(__file__))          # <root>/patch
 ROOT = os.path.dirname(HERE)                               # <root>
@@ -55,7 +56,6 @@ RUNTIME_PY = os.path.expanduser(
     "~/Library/Application Support/LibTV/local-h3/runtime/*/python_embeded/python.exe")
 
 # 这两个 chunk 带内容哈希名，LibTV 一升级就会改名 → 单独的漂移信号
-HARD_NAMES = {"consent": CONSENT, "local-h3": LH3}
 NAME_PATTERNS = {
     "consent": "model-license-consent-store-*.js",
     "local-h3": "local-h3-startup-dependencies-*.js",
@@ -97,47 +97,73 @@ def app_version_for(target: str) -> str | None:
         return None
 
 
+def _variant_score(rows: list[dict]) -> int:
+    weights = {"PATCHED": 4, "PATCHABLE": 3, "AMBIGUOUS": 2}
+    return sum(weights.get(r["status"], 0) for r in rows if r["scope"] != "filename")
+
+
+def _best_variant(candidates: list[tuple[str, list[dict]]]) -> list[dict]:
+    # PATCH_VARIANTS 的声明顺序决定全 DRIFT 时的默认版本（当前为新版）。
+    return max(candidates, key=lambda item: _variant_score(item[1]))[1]
+
+
+def patch_set_of(rows: list[dict]) -> str:
+    return next((r.get("patch_set") for r in rows if r.get("patch_set")), DEFAULT_PATCH_SET)
+
+
 def check_asar(asar: str) -> list[dict]:
     """按字节在 asar 里数锚点（asar 默认不压缩文件内容）。"""
     with open(asar, "rb") as fh:
         blob = fh.read()
-    rows = []
-    for path, label, old, new in PATCHES:
-        n_old, n_new = blob.count(old.encode()), blob.count(new.encode())
-        rows.append({"scope": os.path.basename(path), "label": label,
-                     "status": classify(n_old, n_new), "old": n_old, "new": n_new})
-    return rows
+    candidates = []
+    for version, spec in PATCH_VARIANTS.items():
+        rows = []
+        for path, label, old, new in spec["patches"]:
+            n_old, n_new = blob.count(old.encode()), blob.count(new.encode())
+            rows.append({"scope": os.path.basename(path), "label": label,
+                         "status": classify(n_old, n_new), "old": n_old, "new": n_new,
+                         "patch_set": version})
+        candidates.append((version, rows))
+    return _best_variant(candidates)
 
 
 def check_dir(main_dir: str) -> list[dict]:
-    texts: dict[str, str | None] = {}
-    rows: list[dict] = []
-    for path, label, old, new in PATCHES:
-        if path not in texts:
-            p = os.path.join(main_dir, os.path.basename(path))
-            texts[path] = open(p, encoding="utf-8").read() if os.path.isfile(p) else None
-        txt = texts[path]
-        if txt is None:
+    candidates = []
+    for version, spec in PATCH_VARIANTS.items():
+        texts: dict[str, str | None] = {}
+        rows: list[dict] = []
+        for path, label, old, new in spec["patches"]:
+            if path not in texts:
+                p = os.path.join(main_dir, os.path.basename(path))
+                texts[path] = open(p, encoding="utf-8").read() if os.path.isfile(p) else None
+            txt = texts[path]
+            if txt is None:
+                rows.append({"scope": os.path.basename(path), "label": label,
+                             "status": "MISSING-FILE", "old": 0, "new": 0,
+                             "patch_set": version})
+                continue
+            n_old, n_new = txt.count(old), txt.count(new)
             rows.append({"scope": os.path.basename(path), "label": label,
-                         "status": "MISSING-FILE", "old": 0, "new": 0})
-            continue
-        n_old, n_new = txt.count(old), txt.count(new)
-        rows.append({"scope": os.path.basename(path), "label": label,
-                     "status": classify(n_old, n_new), "old": n_old, "new": n_new})
+                         "status": classify(n_old, n_new), "old": n_old, "new": n_new,
+                         "patch_set": version})
 
-    for key, pat in NAME_PATTERNS.items():
-        hits = sorted(os.path.basename(p) for p in glob.glob(os.path.join(main_dir, pat)))
-        hard = os.path.basename(HARD_NAMES[key])
-        if not hits:
-            rows.append({"scope": "filename", "label": f"{key} chunk 存在性",
-                         "status": "MISSING-FILE", "old": 0, "new": 0, "found": []})
-        elif hard not in hits:
-            rows.append({"scope": "filename", "label": f"{key} chunk 名匹配 patch_asar",
-                         "status": "DRIFT", "old": 0, "new": 0, "found": hits})
-        else:
-            rows.append({"scope": "filename", "label": f"{key} chunk 名匹配",
-                         "status": "OK", "old": len(hits), "new": 0, "found": hits})
-    return rows
+        for key, pat in NAME_PATTERNS.items():
+            hits = sorted(os.path.basename(p) for p in glob.glob(os.path.join(main_dir, pat)))
+            hard = os.path.basename(spec[key])
+            if not hits:
+                rows.append({"scope": "filename", "label": f"{key} chunk 存在性",
+                             "status": "MISSING-FILE", "old": 0, "new": 0, "found": [],
+                             "patch_set": version})
+            elif hard not in hits:
+                rows.append({"scope": "filename", "label": f"{key} chunk 名匹配 patch_asar",
+                             "status": "DRIFT", "old": 0, "new": 0, "found": hits,
+                             "patch_set": version})
+            else:
+                rows.append({"scope": "filename", "label": f"{key} chunk 名匹配",
+                             "status": "OK", "old": len(hits), "new": 0,
+                             "patch_set": version})
+        candidates.append((version, rows))
+    return _best_variant(candidates)
 
 
 def check_runtime() -> dict:
@@ -207,7 +233,8 @@ def main() -> int:
         pending = [r for r in rows if r["scope"] == "runtime" and r["status"] != "OK"]
         drift += len(bad)
         if not args.json:
-            print(f"\n目标：{target}   版本：{app_version_for(target) or '未知'}")
+            print(f"\n目标：{target}   版本：{app_version_for(target) or '未知'}"
+                  f"   锚点集：{patch_set_of(rows)}")
             for r in rows:
                 extra = f"  found={r['found']}" if r.get("found") else ""
                 print(f"{STATUS_MARK[r['status']]} {r['label']:48s} {r['status']:12s}"
@@ -219,7 +246,8 @@ def main() -> int:
                      "不阻断本次构建" if pending else ""))
 
     snap = {"app_version": next((app_version_for(t) for t in asars if app_version_for(t)), None),
-            "targets": {t: {"sha256": sha256_file(t) if t.endswith(".asar") else None,
+            "targets": {t: {"sha256": sha256_file(t) if os.path.isfile(t) else None,
+                            "patch_set": patch_set_of(rows),
                             "anchors": {r["label"]: r["status"] for r in rows}}
                         for t, rows in targets.items()}}
 
@@ -254,7 +282,7 @@ def main() -> int:
         if any(r["status"] != "PATCHABLE" for r in targets[BASE] if r["scope"] != "runtime"):
             print("--apply 中止：目标不处于「全部锚点未打补丁」状态", file=sys.stderr)
             return 1
-        subprocess.run([sys.executable, PATCH_ASAR], check=True)
+        subprocess.run([sys.executable, PATCH_ASAR, "--set", patch_set_of(targets[BASE])], check=True)
 
     return 1 if drift else 0
 

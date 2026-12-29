@@ -9,10 +9,23 @@ from pathlib import Path
 import stat
 import tempfile
 
-CHUNK_REL = "public/_next/static/chunks/1sf5mlg78pwma.js"
-CHUNK_PATH = "/_next/static/chunks/1sf5mlg78pwma.js"
-OLD = b':n_.includes(t)?{kind:"supported"}'
-NEW = b':nM.includes(t)?{kind:"supported"}'
+WEB_PATCHES = [
+    {
+        "version": "1.1.22",
+        "rel": "public/_next/static/chunks/04iqa5bi2cc_m.js",
+        "path": "/_next/static/chunks/04iqa5bi2cc_m.js",
+        # 1.1.22 的 nM 仅含 win32；darwin/win32 列表改名为 nP。
+        "old": b':nM.includes(t)?{kind:"supported"}',
+        "new": b':nP.includes(t)?{kind:"supported"}',
+    },
+    {
+        "version": "1.1.21",
+        "rel": "public/_next/static/chunks/1sf5mlg78pwma.js",
+        "path": "/_next/static/chunks/1sf5mlg78pwma.js",
+        "old": b':n_.includes(t)?{kind:"supported"}',
+        "new": b':nM.includes(t)?{kind:"supported"}',
+    },
+]
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -41,27 +54,44 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(args.web_root) if args.web_root else Path(args.app) / "Contents/Resources/web/app"
-    chunk = root / CHUNK_REL
     manifest_path = root / "desktop-entry.json"
     digest_path = root / "desktop-entry.sha256"
 
-    data = chunk.read_bytes()
-    old_count = data.count(OLD)
-    new_count = data.count(NEW)
+    found = []
+    for spec in WEB_PATCHES:
+        chunk = root / spec["rel"]
+        if chunk.is_file():
+            data = chunk.read_bytes()
+            found.append((spec, chunk, data))
+    if not found:
+        raise SystemExit("FAIL canvas platform gate: 未找到 1.1.21/1.1.22 chunk")
+
+    selected = None
+    for item in found:
+        spec, _chunk, data = item
+        if data.count(spec["old"]) == 1 or data.count(spec["new"]) == 1:
+            selected = item
+            break
+    if selected is None:
+        selected = found[0]
+    spec, chunk, data = selected
+    old_count = data.count(spec["old"])
+    new_count = data.count(spec["new"])
     if old_count == 1 and new_count == 0:
-        assert len(OLD) == len(NEW)
-        data = data.replace(OLD, NEW)
+        assert len(spec["old"]) == len(spec["new"])
+        data = data.replace(spec["old"], spec["new"])
         atomic_write(chunk, data)
-        print("OK   canvas darwin platform gate")
+        print(f"OK   canvas darwin platform gate ({spec['version']})")
     elif old_count == 0 and new_count == 1:
-        print("OK   canvas darwin platform gate (already patched)")
+        print(f"OK   canvas darwin platform gate ({spec['version']}, already patched)")
     else:
-        raise SystemExit(f"FAIL canvas platform gate: old={old_count} new={new_count}")
+        raise SystemExit(f"FAIL canvas platform gate ({spec['version']}): "
+                         f"old={old_count} new={new_count}")
 
     actual_sha = hashlib.sha256(data).hexdigest()
     raw = manifest_path.read_bytes()
     manifest = json.loads(raw)
-    entry = next(f for f in manifest["files"] if f["path"] == CHUNK_PATH)
+    entry = next(f for f in manifest["files"] if f["path"] == spec["path"])
     if entry["size"] != len(data):
         raise SystemExit(f"FAIL chunk size changed: manifest={entry['size']} actual={len(data)}")
 
