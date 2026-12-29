@@ -1,6 +1,7 @@
 # MiniMax Design（第三条线）设计与运维
 
-> 日期：2026-12-28 · 状态：L1 反代与 L2 安装链已落地并跑通一次 direct run；画布卡片 `/run` 的 ack 断链仍未收口
+> 日期：2026-12-28（12-29 复检，见 §5/§7） · 状态：L1 反代与 L2 安装链已落地；18188 上已有
+> 两次完整 `/prompt`→`/view`，但触发入口未确证，画布卡片 `/run` 的 ack 断链仍未收口
 > 适用版本：MiniMax Design 4.0.24 / 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 > 前置阅读：`MINIMAX-DESIGN-RESEARCH.md` §1（兼容调研与取证，本文不重复推导）；画布 `/run` 断链现场见同文 §2
 > 从 `LibTV-DESIGN.md` §8.7 拆出（12-28）。**本文只放判据与规格；Design 的逐次实测写
@@ -102,6 +103,18 @@ H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va
 
 ## 5. 当前状态快照
 
+**2026-12-29 复检**：`design-models status-all` 仍为 **28/28** mapped、mappingValid、
+graphMatches、installed、selectable、ready，桌面预检 `configured=True missing=0`；
+反代常驻 PID 7832（`design-up` 于 14:19 起，`spawn_detached()` 独立会话），18188 `responding=true`，
+`current=0.1.15 / build-20261113085225 / managedBy=libtv-local-proxy`，`system.argv` 的
+`--base-directory` 指向 `…/comfyui/userdata`。当日 `/system_stats` 3758 次全 200（`statsCache`
+以 `stale` 为主），12-28 那批 `upstream.error` 在 14:19 之后为 0。14:30 与 14:35 各有一次经
+18188 的完整 `POST /prompt` → `/history` 轮询 → `/view` 200（上游 8001 / 8000，产物
+`design-h3-full-t2v-remote_00001_.mp4` / `Local H3_00001_.mp4`），`prompt_id`/`filename`
+亲和按 `router-routes.json` 落回同一实例 —— 但**触发入口（画布卡片 vs internal direct run）
+未从 gateway/ack 侧确证**，逐次证据与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
+远端权重缺口沿用 12-28 的核对结论（未复核）：见下段与 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
+
 2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
 但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
 `h3-realism-people-t2v-i2v-r2v.safetensors` 为 missing。同日补齐该文件后，
@@ -136,16 +149,27 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 `MINIMAX-DESIGN-RESEARCH.md` §2。
 请求号与现场证据见同文 §1.6。
 
+2026-12-29 14:19 重启反代（PID 7832）后，18188 上出现两次完整 `POST /prompt` → `/history` →
+`/view` 200（8001 / 8000，跨度 2m52s / 1m49s），其中一次的 client 为上述 `tsk_66fdc1a10f88`；
+即 §12-28 那次「`backend.begin` 就绪探测失败 → 端口占用」的拦下点已不在。但这两次只有代理侧
+证据，没对上 gateway 的 requestId/ack 与 workflow `/run`，**不能据此判画布箭头验收通过**。
+逐次台账与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
+
 ---
 
 ## 7. 判据与测试（原 `LibTV-DESIGN.md` §9 表的 Design 行）
 
 **自动化与实测**
 
-- `test_design_proxy.py` ✅ 16 项（2026-12-28 晚）：安装态哈希/幂等/漂移拒绝/安全清理、
-  argv 改写（含 `/api/system_stats`）、`/system_stats` 就绪缓存（5 s TTL、过期先返旧体 +
-  单飞刷新、冷启动三台取首个 200、磁盘恢复）、client/prompt/file/name 亲和与重启恢复、
-  CORS/PNA、跨站头剥离、HTTP/WS 假上游往返、流式 `/view` 提前 EOF 时关闭连接且代理存活。
+- `test_design_proxy.py` ✅ **19 项**（2026-12-29 复跑全绿）：安装态预置匹配清单且幂等、
+  版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）；
+  `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
+  持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
+  冷启动三台取首个 200、上游全失败仍返回最后成功体）；client/prompt/file/name 亲和与
+  运行中任务的重启恢复；CORS/PNA 与跨站头剥离在 HTTP/WS 假上游往返中覆盖；
+  流式 `/view` 提前 EOF 时关闭连接且代理存活；28 变体 installs 的双哈希/幂等/可逆、
+  未知官方图与用户改过的文件拒绝覆盖、`ref2va` 派生与 int8 保持不变、
+  预检 marker 只删自有文件。
 - 安装链：28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、
   双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 marker、幂等与只删自有文件。
 - 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、
@@ -156,8 +180,12 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 - 26 个依赖的本地 marker 只用于桌面预检；实际采样已由一次 T2V internal direct run 证明，
   但不能外推到其他图。
 - fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑。
-- 画布卡片 `/run` 的 ack 断链仍在；direct run 的 `/prompt`、远端 success、`/view`、
-  MP4 物化和 v3 视频节点回流已验证，详见 §6 与调研文档 §2。
+- 「卡在 `backend.begin`、到不了 `/prompt`」这条拦下点已解：2026-12-29 14:30/14:35 有两次经
+  18188 的完整 `POST /prompt` → `/history` 轮询 → `/view` 200，其中一次的 client 是 12-28 被
+  `backend.begin` 拦下的同一个 `tsk_66fdc1a10f88`（`:generate:0:2`，疑似 retry）。但**触发入口
+  未确证**：gateway 的 requestId/ack、workflow `/run`、canvas command 这条链没有对上，
+  所以「画布卡片 `/run` 的 ack 断链」不能改判收口。direct run 的 `/prompt`、远端 success、
+  `/view`、MP4 物化和 v3 视频节点回流已验证，详见 §6 与调研文档 §2。
 - I2V/R2V/LoRA、多 client `/queue` 聚合与混合素材仍未验证。
 - 新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样；6 个 BF16 变体仍缺远端权重。
 

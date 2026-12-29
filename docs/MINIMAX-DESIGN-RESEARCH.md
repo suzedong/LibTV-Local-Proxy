@@ -408,8 +408,8 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 > 原 `debug-design-session-binding.md` 全文并入（12-28），标题整体降一级；状态与证据路径保持原文。
 > 后续复验直接追加在本章，不再另开文件。
 
-- **Status**: [REOPENED]
-- **progress_status**: stats-cache-deployed-awaiting-arrow-retest
+- **Status**: [REOPENED]（`backend.begin` 那道拦截已解；`/run` 的入口确证仍未完成）
+- **progress_status**: two-prompts-reached-18188-entry-point-unconfirmed（2026-12-29 14:30/14:35 本地）
 - **Issue**: Design 4.0.24 workspace gateway 的 ComfyUI `/run` 两次均 `delivered=true` 并创建节点草稿，但 90 秒后等待队列超时；可见 resource_v3 画布未打开 ComfyUI 编辑器，18188 未收到新 `/prompt`。
 - **Evidence Source**: gateway 日志、asar 静态调用链、ComfyUI `hub-bootstrap.js`、canvas SQLite（只读）、既有 18188/远端观察。
 - **Evidence Dir**: `/tmp/libtv-design-debug/design-session-binding`
@@ -505,6 +505,41 @@ body，并原子持久化到 `~/.hub/plugin-data/comfyui/system-stats-cache.json
 最终两轮 `test_guardian.py` 均在真实 keep-alive `/system_stats` 检查失败：首次 502、
 复测空响应；没有修改 shim，也未把它记为通过。此前 12:43Z 的完整一轮测试曾包含
 guardian 通过。**部署后没有再点击画布；继续验证 `/run` 需要新的一次性点击授权。**
+
+### 2026-12-29 复验：18188 上出现两次完整 `/prompt`→`/view`
+
+stats 就绪缓存与 `router-routes.json` 持久化于 07:28/07:45 落地（`60232e1`、`af3784c`），
+14:19:58 `design-up` 起 PID 7832（`spawn_detached()` 独立会话），14:22 重启 MiniMax Design
+app。以下只依据代理侧证据：`~/.hub/plugin-data/comfyui/design-proxy.jsonl`（当日 00:00Z 起
+9191 行，`ts` 为 UTC）与 `router-routes.json`（`savedAt` 14:37）。
+
+| UTC（本地 +8） | 事件链 | 上游 | 产物（`router-routes.names`） |
+| --- | --- | --- | --- |
+| 06:30:16.897（14:30） | `POST /prompt` 200 → `/history/146e6128-5230-45b8-a31d-d338158a3fd3` 64 次轮询（06:30:17→06:33:06）→ `GET /view` 200（06:33:08） | 8001 | `design-h3-full-t2v-remote_00001_.mp4` → idx 1，跨度 ~2m52s |
+| 06:35:59.304（14:35） | `POST /prompt` 200 → `/history/39bf3bca-aca6-4790-aaf4-b29e811714fb` 42 次轮询（06:35:59→06:37:45）→ `GET /view` 200（06:37:48） | 8000 | `Local H3_00001_.mp4` → idx 0，client `tsk_66fdc1a10f88:generate:0:2`，跨度 ~1m49s |
+
+**能判的**：`backend.begin` 这条失效路径已解。第二次提交的 client 是
+`tsk_66fdc1a10f88:generate:0:2`，任务号正是 12-28 12:24Z 那次干净箭头点击被
+`LOCAL_MODEL_PREPARATION_FAILED` / 「端口 18188 被其他程序占用」拦下的同一个 `tsk_66fdc1a10f88`；
+`:generate:0:2` 后缀像是同一任务的 retry 计数。也就是说：请求走到了 Design 自己向 18188 的
+`POST /prompt`，远端执行、`/history` 轮询与 `/view` 取回全部齐平，且 `prompt_id`/`filename`
+亲和按 `router-routes.json` 落回同一实例（8001 与 8000 各一次，无跨实例串台）。
+
+**不能判的**：这两次的**触发入口未确证**。本轮没有取 gateway 日志、canvas command journal、
+`/api/comfyui/commands/{requestId}/ack`，也没查 workflow `/run`；`ws.open` 的 `client` 字段为空，
+不能从 WS 反推是画布卡片还是 internal direct run。第一次的产物名与 12-28 internal direct run
+同一个 workflow（`design-h3-full-t2v-remote`），因此**至少不能把它记成画布箭头验收**。结论边界：
+「`/run` 的 ack 断链」不改为已收口，只是把「卡在 `backend.begin`、到不了 `/prompt`」这一条
+具体拦下点判为已解；要动 §1.6 的 L1 行判据，需先在 gateway 侧对上 requestId 与 ack。
+
+**旁证**：当日 warn 只有 `/api/userdata` 与 `/api/userdata/comfy.templates.json` 的 404
+（远端没有该 userdata，不影响链路）；12-28 的 101 个 `upstream.error` 全部集中在
+12:17–12:47Z 的上游抖动窗口，14:19 之后为 0。`/system_stats` 当日 3758 次全 200，
+`statsCache` 以 `stale` 为主、少量 `fresh`，符合 5 s TTL 对上 gateway ~11 s 心跳的节奏。
+
+**共享代价**：两次 run 落在 8000/8001；14:4x `ctl doctor` 测得 8000=1.4/24.0 GB free、
+8001=1.1/24.0 GB free（8002=22.5），即 Design 跑过之后残留权重把两条 LibTV 通路的
+`vram_free` 排序压低了 —— 与 `LibTV-RESEARCH.md` 既有结论一致（驻留会随新任务换出，别加显存地板）。
 
 ### Reproduction Steps
 1. 保持 18188 Design proxy、8003 workspace gateway 和 `design-h3-i2v工作流` 打开。
