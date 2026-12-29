@@ -680,7 +680,6 @@ sha256 `8093522d…b04d730` 两端一致，5.167s，h264 + aac，`observation-fa
 ## 5. 后续仍开放的验证实验
 
 - 伪造 `state/runtime.json`（schema 见本文「画布选本机 H3 模型：选择器逆向」末段），看能否把模型管理页从「补丁恒 ready」升级为自洽状态；触发条件见 `LibTV-DESIGN.md` §11.4。
-- 把 shim 的产物回写改成流式（大文件时 `/view` 全量 read 会占内存），见 `LibTV-DESIGN.md` §11.5。
 
 已完成的实验不再在这里保留待办：多实例选路、实例亲和与并发回写见 `LibTV-DESIGN.md` §11.1–§11.2；
 i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。

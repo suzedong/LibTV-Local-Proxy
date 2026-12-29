@@ -44,6 +44,7 @@ class _Server:
 
     def __init__(self, status: int = 200, blob: bytes = BLOB):
         self.hits, self.queries, self.status, self.blob = 0, [], status, blob
+        self.truncate = False
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -60,7 +61,11 @@ class _Server:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(outer.blob)))
                 self.end_headers()
-                self.wfile.write(outer.blob)
+                payload = outer.blob[:100] if outer.truncate else outer.blob
+                self.wfile.write(payload)
+                self.wfile.flush()
+                if outer.truncate:
+                    self.close_connection = True
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.srv.server_address[1]
@@ -200,6 +205,109 @@ def test_failed_fetch_leaves_no_partial_file():
     finally:
         c.close()
         srv.close()
+
+
+def test_truncated_download_is_discarded_and_retried():
+    srv = _Server()
+    srv.truncate = True
+    c = _Case(srv)
+    try:
+        data = history("ns-9", "h3_v.mp4")
+        c.run(data)
+        target = os.path.join(c.outputs, "ns-9", "h3_v.mp4")
+        assert not os.path.exists(target), "截断的响应不能被当成完整产物 replace"
+        assert _files_under(c.root) == [], _files_under(c.root)
+        assert ("ns-9", "h3_v.mp4") not in shim.BACKFILLED
+
+        srv.truncate = False
+        c.run(data)
+        assert open(target, "rb").read() == BLOB
+        assert srv.hits == 2, "失败不能污染 BACKFILLED，下一轮必须能重试"
+        assert not [p for p in _files_under(c.root)
+                    if os.path.basename(p).startswith(TMP_PREFIX)]
+    finally:
+        c.close()
+        srv.close()
+
+
+def test_download_reads_bounded_chunks_and_fsyncs():
+    reads, fsync_calls = [], []
+    real_connection = shim.http.client.HTTPConnection
+    real_fsync = os.fsync
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self):
+            self.pos = 0
+
+        def getheader(self, name):
+            return str(len(BLOB)) if name.lower() == "content-length" else None
+
+        def read(self, amt):
+            reads.append(amt)
+            if self.pos >= len(BLOB):
+                return b""
+            chunk = BLOB[self.pos:self.pos + 1024]
+            self.pos += len(chunk)
+            return chunk
+
+    class FakeConnection:
+        def __init__(self, *_args, **_kwargs):
+            self.resp = FakeResponse()
+
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            return self.resp
+
+        def close(self):
+            pass
+
+    def fsync_spy(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    shim.http.client.HTTPConnection = FakeConnection
+    shim.os.fsync = fsync_spy
+    try:
+        def check(c: _Case):
+            c.run(history("ns-9", "h3_v.mp4"))
+            assert open(os.path.join(c.outputs, "ns-9", "h3_v.mp4"), "rb").read() == BLOB
+        with_case(check)
+    finally:
+        shim.http.client.HTTPConnection = real_connection
+        shim.os.fsync = real_fsync
+    assert reads and all(n == shim.VIEW_CHUNK for n in reads), reads
+    assert len(fsync_calls) == 1, "落盘后、replace 前必须 fsync 临时文件"
+
+
+def test_concurrent_backfill_fetches_only_once():
+    def check(c: _Case):
+        data = history("ns-9", "h3_v.mp4")
+        barrier = threading.Barrier(8)
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                c.run(data)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert not any(t.is_alive() for t in threads)
+        assert not errors, errors
+        assert c.server.hits == 1, f"同命名空间并发回写必须复用首个成品：{c.server.hits}"
+        assert os.listdir(os.path.join(c.outputs, "ns-9")) == ["h3_v.mp4"]
+        assert not [p for p in _files_under(c.root)
+                    if os.path.basename(p).startswith(TMP_PREFIX)]
+    with_case(check)
 
 
 def test_incomplete_status_is_not_backfilled():

@@ -254,6 +254,32 @@ def with_case(fn, policy: str = "vram_free", extra=()):
 
 
 # ---------------------------------------------------------------------------
+def test_debug_dir_is_disabled_until_sidecar_explicitly_enables_it():
+    saved = (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, tuple(shim.EXTRA_UPSTREAMS),
+             shim.UPSTREAM_POLICY, shim.UPSTREAM_CONFIG, shim.H3_DEBUG_DIR)
+    try:
+        with tempfile.TemporaryDirectory(prefix="h3-debug-config-") as root:
+            cfg_path = os.path.join(root, "shim-upstream.json")
+            shim.UPSTREAM_CONFIG = os.path.join(root, "missing.json")
+            shim.H3_DEBUG_DIR = "/tmp/leaky-debug-default"
+            shim._apply_upstream_config()
+            assert shim.H3_DEBUG_DIR is None, "没有 sidecar 时必须关闭"
+
+            shim.UPSTREAM_CONFIG = cfg_path
+            debug_dir = os.path.join(root, "probe")
+            cases = ((debug_dir, debug_dir), (None, None), ("", None), (123, None))
+            for configured, expected in cases:
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump({"host": "127.0.0.1", "port": 8000,
+                               "debug_dir": configured}, fh)
+                shim._apply_upstream_config()
+                assert shim.H3_DEBUG_DIR == expected, configured
+    finally:
+        (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, extra, shim.UPSTREAM_POLICY,
+         shim.UPSTREAM_CONFIG, shim.H3_DEBUG_DIR) = saved
+        shim.EXTRA_UPSTREAMS = list(extra)
+
+
 def test_cluster_shape_keeps_primary_first():
     def check(c, ups):
         assert shim.cluster() == [(u.host, u.port) for u in ups], shim.cluster()
@@ -309,6 +335,27 @@ def test_history_returns_to_the_running_instance():
         assert set(item) == {"filename", "subfolder", "type"}, "归一化要和路由共存"
         after = c.hitp("/history/")
         assert after == [before[0], before[1], before[2] + 1], "猜错实例 = 任务永远 pending"
+    with_case(check)
+
+
+def test_debug_history_files_are_separated_by_prompt_id():
+    def check(c, ups):
+        debug_dir = os.path.join(c.root, "probe")
+        os.makedirs(debug_dir)
+        shim.H3_DEBUG_DIR = debug_dir
+        _, pid1 = c.submit("debug-client", prefix="nsA/video")
+        _, pid2 = c.submit("debug-client", prefix="nsB/video")
+        for pid in (pid1, pid1, pid2):
+            status, _data = c.get("/history/" + urllib.parse.quote(pid))
+            assert status == 200
+
+        names = sorted(n for n in os.listdir(debug_dir) if n.startswith("history-"))
+        assert names == [f"history-{pid1}.json", f"history-{pid2}.json"], names
+        for pid in (pid1, pid2):
+            with open(os.path.join(debug_dir, f"history-{pid}.json"), encoding="utf-8") as fh:
+                assert list(json.load(fh)) == [pid]
+        assert not os.path.exists(os.path.join(debug_dir, "history.json"))
+
     with_case(check)
 
 

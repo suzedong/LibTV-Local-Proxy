@@ -8,7 +8,7 @@
 - `docs/LibTV-DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
   **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 LibTV-RESEARCH §7**，别两处都写。
   §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 是还能做的；当前未收口的是
-  §11.2（GUI 无并发入口）、§11.4/11.5/11.6/11.8/11.10，其中 §11.10 为 ⚠️/🔶 混合。
+  §11.2（GUI 无并发入口）、§11.4/11.6/11.10，其中 §11.10 为 ⚠️/🔶 混合。
 - `docs/MINIMAX-DESIGN.md` — **MiniMax Design 是第三条线，不属于下面两条通路**：18188 反代、28 个 template
   安装链、桌面依赖预检、自己的状态根 `~/.hub/plugin-data/comfyui/` 与清理闸门。改 `runtime/design_proxy.py`、
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
@@ -105,7 +105,7 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - challenge 响应 **body 必须为空**，凭证在响应头；签名请求被钉在同一 keep-alive socket → 必须正确回 `Content-Length`。
 - 转发前剥掉 6 个 `X-LibTV-H3-*` 签名头；`/system_stats` 只改 4 个字段（os / embedded_python / pytorch_version / devices）。
 - history：产物项键集**恰好** `{filename, subfolder, type}`（远端多带 `id`/`metadata` → 每次轮询被拒、任务永远 running）；`outputs` 键 ⊆ `{92} ∪ LoadVideo 节点`。
-- 产物落盘：**先落盘再返回 `/history`**；临时文件建在 `outputs/` 之外再 `os.replace`；0600、`nlink==1`、命名空间目录内恰好 1 个文件；文件名不可改写（完成凭证绑它）。
+- 产物落盘：**先落盘再返回 `/history`**；`/view` 按 1 MiB 分块写入 `outputs/` 之外的临时文件，`fsync` 并校验完整后 `os.replace`；0600、`nlink==1`、命名空间目录内恰好 1 个文件；文件名不可改写（完成凭证绑它）。
 - 不改 graph、不改产物名、不注册自定义节点。
 - 多实例（LibTV-DESIGN §11.1）：`history`/产物/输入素材都是**实例本地**的 → 一台用过的 `prompt_id`/`client_id`/产物坐标
   必须回到那台（`shim-routes.json`），别按显存重新分配；`/upload` 必须 fan-out，ComfyUI 撞名会静默改名
@@ -148,7 +148,8 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
 
 跑测试需要能连远端 `10.203.3.52:8000`（`test_guardian.py` 走真远端，`/object_info` 约 25 s）。
 契约 fixture 在 `/tmp/h3_probe/`（`remote_history.json`、`history.json`、`upload_raw.json`、`upload.json`、`prompt.json`）——
-被 `/tmp` 清理后须人工重抓，**不可伪造**（伪造的 history 会让回归基线失去意义）。
+被 `/tmp` 清理后须人工重抓（先按 DESIGN §8.3 在 sidecar 显式开 `debug_dir`；新 history 文件带 prompt_id，
+喂 fixture 前按测试需要整理为 `history.json`），**不可伪造**（伪造的 history 会让回归基线失去意义）。
 
 ## 已知坑（别在这里重复踩）
 

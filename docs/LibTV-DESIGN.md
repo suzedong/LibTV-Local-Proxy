@@ -232,6 +232,7 @@ shim 策略：取远端真实响应，**只改写这四处字段**，其余透�
 3. 权限 0600、`nlink==1`、命名空间目录内**恰好 1 个文件**。
 4. 完成凭证绑定文件名不可改写：
    `Ar(["h3-authenticated-history-v1", operationId, outputNamespace, runtimeGeneration, promptId, graphDigest, fileName])`。
+5. ✅ 下载按 1 MiB 分块写临时文件，`fsync` 且完整校验后才能 replace；截断/断连不得留下半成品或写入 `BACKFILLED`（§11.5）。
 
 ### 3.8 输入上传（i2v / r2v / flf2v）✅
 
@@ -624,6 +625,11 @@ JSON
 亲和表 `shim-routes.json` 删掉即可强制重新选路（下次生成前删；正在跑的那次会走探测恢复）。
 环境变量 `H3_SHIM_UPSTREAM[_PORT]` 只在手工/测试 spawn 里有意义（主进程会清洗环境），
 且它 = 钉死单实例；测试还必须设 `H3_ROUTE_FILE` 隔离亲和表，否则会把假路由写进受管目录。
+prompt/history/upload 调试体**默认不落盘**。重抓契约 fixture 时，在同一份 sidecar 顶层加
+`"debug_dir": "/tmp/h3_probe"`（删除该键或设为 `null` 即关闭）；它只在 shim 启动时读取，
+改后需在 0 running 时重启 shim。开启后 `prompt.json`、`upload[_raw].json` 沿用原名，
+history 写为 `history-<prompt_id>.json`（同一 prompt 的轮询仍更新同一文件，不同 prompt 不互相覆盖）。
+这些文件含用户提示词，取完证应立即关闭。
 
 ### 8.4 回滚
 
@@ -760,7 +766,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 9 项 / `test_multi_upstream_routing.py` ✅ 21 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404 不留半成品；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
+| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 23 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#23**（20:11，`route.selected{reason:"graph"}` → `:8001`）实质契约判据均满足，但当前 smoke 仍把收尾单次 `h3-observation-failed` 计为 ❌（§7、§12#3） | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
@@ -768,7 +774,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
-1. ~~`test_multi_upstream_routing.py`~~ ✅ 21 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8）：三个假上游
+1. ~~`test_multi_upstream_routing.py`~~ ✅ 23 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8；另含 §11.8 的两项调试落盘配置测试）：三个假上游
    （`/queue`、`/system_stats.devices[0].vram_free`、各自独立的 `history`/`view`/`uploads` 集合），
    在进程内起真 `shim.Handler`。断言：集群形态不把主选挪位；`/prompt` 先比空闲再比显存
    （最松但正在排队的 A 必输）；`client_id` 绑定赢过策略（显存变了也不换实例）；`/ws?clientId=` 绑实例后
@@ -832,8 +838,8 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 
 - shim 只绑 `127.0.0.1`，随机端口；`X-LibTV-H3-*` 签名头在转发前剥离，不泄漏 secret 派生物到远端。
 - secret 只在内存（`SESSION`），不落日志。
-- ⚠️ `H3_DEBUG_DIR` 目前**默认开启**，会把每次提交的 prompt graph 与 history 全量写进 `/tmp/h3_probe`
-  （含用户提示词，且 history 被每次轮询覆盖）。上线前应改为 sidecar 开关（§11.8）。
+- ✅ prompt/history/upload 调试体**默认不落盘**；只有 sidecar 显式配置 `debug_dir` 才开启。
+  开启后会含用户提示词，history 按 `prompt_id` 分文件；取证完毕应删除配置并重启 shim（§8.3、§11.8）。
 - 远端 ComfyUI 绑 `0.0.0.0` 且无鉴权，只应在受信任局域网内使用；跨网段需 SSH 隧道（`-L 8188:127.0.0.1:8000`）。
 - 本方案仅用于本机个人工作流；不改动 LibTV 云端行为、不绕过积分体系之外的任何限制。
 
@@ -979,12 +985,18 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 **真权重不在本机时无法完全自洽** → 结论：runtime.json 可伪造，模型哈希校验只能继续靠补丁 #8/#6）。
 优先级：中（只在出现「尚未部署」文案时才必要）。
 
-### 11.5 N5 流式产物回写 🔶
+### 11.5 N5 流式产物回写 ✅（2026-12-29 收口）
 
-`_proxy()` 现在把整个响应 `read()` 进内存（实测 3 MB 无压力，远端出 4K/长视频会到几百 MB）。
-改法：`/view?type=output` 走分块下载到临时文件（`chunked → write`），再 `os.replace`；
-`_normalize_history()` 仍需完整 JSON（无法流式，可接受）。
-**不要**对普通 API 响应做流式——`Content-Length` 必须重算，keep-alive 语义才能守住 §3.3。
+history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 分块读取并写入
+`outputs/` 之外的 `.h3-artifact-*` 临时文件，同时增量计算 sha256；完成后 `flush + fsync`、
+校验 `Content-Length`（有该响应头时）、`chmod 0600`，再 `os.replace` 进命名空间目录。
+非 200、空响应、中途断连或长度不符都会删除临时文件且不写 `BACKFILLED`，下一轮 history 可重试；
+跨实例轮询、目标文件存在性检查、命名空间锁与产物亲和保持不变。成功事件的 `bytes`/`sha8`
+改由流式累计值给出，`ctl smoke` 的核对口径不变。
+
+`_normalize_history()` 仍需完整 JSON（无法流式，可接受）；普通 API 响应也继续完整缓冲，
+以便归一化并重算 `Content-Length`，守住 keep-alive 与签名连接语义（§3.3）。直接预览的
+`/view` 通用透传尚未改为流式；本次收口的是 history 完成后的**产物回写**内存峰值。
 
 ### 11.6 N6 spawn 加速与上游韧性 🔶
 
@@ -1010,18 +1022,21 @@ LibTV 自动更新会覆盖补丁，comfy 远端升级会改 history 形状。
    `build/app.asar.patched` → `verify_patch --asar` 复检全 `PATCHED` → 跑 `tests/` 全部测试；
    `--deploy` 才装进 `/tmp/LibTV-P.app`，`--seed-bundle` 用于运行副本被清理后重建。任一步失败即停。
 
-### 11.8 N8 调试落盘改为显式开关 ⚠️（隐患已修，开关未做）
+### 11.8 N8 调试落盘改为显式开关 ✅（2026-12-29 收口）
 
-`H3_DEBUG_DIR` 默认开 → 提示词全量落 `/tmp`。改法：从 sidecar 读 `"debug_dir": null|"<path>"`；
-默认关；`history` 落盘改为带 prompt_id 后缀（现在被每次轮询覆盖，取证价值低）。
+`H3_DEBUG_DIR` 默认 `None`；`_apply_upstream_config()` 从 sidecar 顶层读 `"debug_dir": null|"<path>"`，
+只有非空字符串才开启（支持 `~` 展开，非法类型记 `upstream_config.error` 并按关闭处理）。
+history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文件名转义，超长时用 sha256，
+同一 prompt 的轮询覆盖自己的文件，不同 prompt 不再互相覆盖。配置只在 shim 启动时读取。
 
-已做的一半（2026-12-28，接可观测层时顺手修的隐患）：归一化与落盘**已解耦** —— `_normalize_upload`
+前置修复（2026-12-28，接可观测层时完成）：归一化与落盘**已解耦** —— `_normalize_upload`
 原先只在 `if H3_DEBUG_DIR:` 分支里被调用，关掉取证就会破坏 §3.8 契约；现在无条件归一化，落盘只是副作用。
 访问日志也已被 `http.request` 事件取代（`log_message()` 不再 print）。
 
 ### 11.9 N9 契约回归测试补齐 ✅（上线前必须的三项已完成）
 
-§9 缺口 1–3 已补齐（`tests/test_history_contract.py` / `tests/test_backfill_invariants.py` / `tests/test_upload_contract.py`，各 9 项，
+§9 缺口 1–3 已补齐（`tests/test_history_contract.py` / `tests/test_backfill_invariants.py` / `tests/test_upload_contract.py`，
+分别为 9 / 12 / 9 项，
 直接 import `shim` 的 `_normalize_history` / `_normalize_upload` / `_backfill_outputs`；`tests/` 里用 `sys.path`
 引导到 `../runtime`，跑法 `python3 tests/test_x.py`，无需 pytest）。守的是 §3.6/§3.7/§3.8 三条最脆的契约——都是「远端多一个键就把整条链路打挂」的形态。
 产物回写用假上游（`ThreadingHTTPServer`）驱动，同时断言「被请求次数」，因此幂等与不重拉也是可证伪的。

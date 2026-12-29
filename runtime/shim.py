@@ -47,7 +47,7 @@ PROBE_TTL = 2.0                 # 没有它，LibTV 每次 history 轮询都会�
 STICKY_MAX_QUEUE = 1            # 同流同卡的逃生阀：那台已排到这个数就不再粘（权重热 ≠ 值得排队）
 
 OUTPUTS_DIR = None          # 来自 --output-directory
-H3_DEBUG_DIR = "/tmp/h3_probe"   # 置空即关闭取证落盘
+H3_DEBUG_DIR = None         # 默认不落 prompt/history；只能由 sidecar 的 debug_dir 显式打开
 BACKFILLED = set()          # (subfolder, filename) 已回写，避免重复拉取
 
 FORK_ID = "comfy-v0.36.0-libtv-h3-v1"
@@ -245,8 +245,9 @@ def _apply_upstream_config():
           "policy":"vram_free"|"fixed"} → 集群
     显式给了 H3_SHIM_UPSTREAM[_PORT] 也视为「钉死单实例」——测试与被隧道进去的单机就靠这个。
     """
-    global UPSTREAM_HOST, UPSTREAM_PORT, EXTRA_UPSTREAMS, UPSTREAM_POLICY
+    global UPSTREAM_HOST, UPSTREAM_PORT, EXTRA_UPSTREAMS, UPSTREAM_POLICY, H3_DEBUG_DIR
     pinned = bool(os.environ.get("H3_SHIM_UPSTREAM") or os.environ.get("H3_SHIM_UPSTREAM_PORT"))
+    H3_DEBUG_DIR = None
     cfg = None
     try:
         with open(UPSTREAM_CONFIG, "r", encoding="utf-8") as fh:
@@ -256,6 +257,12 @@ def _apply_upstream_config():
     except Exception as e:
         ev("upstream_config.error", {"path": UPSTREAM_CONFIG, "err": str(e)}, "warn")
     if isinstance(cfg, dict):
+        debug_dir = cfg.get("debug_dir")
+        if isinstance(debug_dir, str) and debug_dir:
+            H3_DEBUG_DIR = os.path.expanduser(debug_dir)
+        elif debug_dir is not None:
+            ev("upstream_config.error", {"path": UPSTREAM_CONFIG, "field": "debug_dir",
+                                        "err": "必须是 null 或非空字符串；本次按关闭处理"}, "warn")
         ups = cfg.get("upstreams")
         if isinstance(ups, list) and ups:
             EXTRA_UPSTREAMS = []
@@ -648,17 +655,63 @@ def _guard(target_dir: str):
         return _backfill_guards.setdefault(target_dir, threading.Lock())
 
 
-def _fetch_view(u, subfolder: str, filename: str):
+VIEW_CHUNK = 1024 * 1024
+
+
+def _cleanup_tmp(tmp) -> None:
+    if not tmp:
+        return
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        ev("output.tmp_cleanup_error", {"tmp": tmp, "err": str(exc)}, "warn")
+
+
+def _fetch_view(u, subfolder: str, filename: str, tmp_dir: str):
+    """流式下载到 outputs 之外的临时文件 → (status, tmp, bytes, sha256)。
+
+    只有完整收到非空 200 响应才返回 tmp；非 200、空响应或中途断连都不留下半成品。
+    """
     query = "/view?type=output&filename=" + urllib.parse.quote(filename)
     if subfolder:
         query += "&subfolder=" + urllib.parse.quote(subfolder)
     conn = http.client.HTTPConnection(u[0], u[1], timeout=300)
-    conn.request("GET", query)
-    resp = conn.getresponse()
-    blob = resp.read()
-    status = resp.status
-    conn.close()
-    return status, blob
+    tmp = None
+    try:
+        conn.request("GET", query)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return resp.status, None, 0, None
+        expected = resp.getheader("Content-Length")
+        expected = int(expected) if expected is not None else None
+        fd, tmp = tempfile.mkstemp(prefix=".h3-artifact-", dir=tmp_dir)
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(fd, "wb") as fh:
+            while True:
+                chunk = resp.read(VIEW_CHUNK)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if expected is not None and expected != size:
+            raise OSError(f"incomplete /view response: got {size} of {expected} bytes")
+        if size == 0:
+            _cleanup_tmp(tmp)
+            tmp = None
+            return resp.status, None, 0, None
+        os.chmod(tmp, 0o600)
+        return resp.status, tmp, size, digest.hexdigest()
+    except BaseException:
+        _cleanup_tmp(tmp)
+        raise
+    finally:
+        conn.close()
 
 
 def _backfill_outputs(data: bytes, u=None):
@@ -686,36 +739,40 @@ def _backfill_outputs(data: bytes, u=None):
         target = os.path.join(target_dir, filename)
         with _guard(target_dir):
             if os.path.isfile(target):
-                BACKFILLED.add(key)
+                with _state_lock:
+                    BACKFILLED.add(key)
                 _save_state()
                 continue
-            blob, src = None, None
+            tmp, src, size, sha256 = None, None, 0, None
+            # 临时文件放在 outputs 之外，避免破坏「命名空间内唯一文件」校验
+            tmp_dir = os.path.dirname(os.path.abspath(OUTPUTS_DIR))
             for cand in order:
                 try:
-                    status, got = _fetch_view(cand, subfolder, filename)
+                    status, got_tmp, got_size, got_sha = _fetch_view(
+                        cand, subfolder, filename, tmp_dir)
                 except Exception as e:
                     ev("output.backfill_error", {"filename": filename, "upstream": _key(cand),
                                                  "err": str(e)}, "warn")
                     continue
-                if status == 200 and got:
-                    blob, src = got, cand
+                if status == 200 and got_tmp:
+                    tmp, src, size, sha256 = got_tmp, cand, got_size, got_sha
                     break
                 ev("output.fetch_failed", {"filename": filename, "status": status,
                                            "upstream": _key(cand)}, "warn")
-            if blob is None:
+            if tmp is None:
                 continue
-            os.makedirs(target_dir, mode=0o700, exist_ok=True)
-            # 临时文件放在 outputs 之外，避免破坏「命名空间内唯一文件」校验
-            fd, tmp = tempfile.mkstemp(prefix=".h3-artifact-", dir=os.path.dirname(OUTPUTS_DIR))
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(blob)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, target)
-            BACKFILLED.add(key)
+            try:
+                os.makedirs(target_dir, mode=0o700, exist_ok=True)
+                os.replace(tmp, target)
+                tmp = None
+            finally:
+                _cleanup_tmp(tmp)
+            with _state_lock:
+                BACKFILLED.add(key)
             bind_artifact(subfolder, filename, src)
             STATS["backfilled"] += 1
-            ev("output.backfilled", {"target": target, "bytes": len(blob), "upstream": _key(src),
-                                     "sha8": hashlib.sha256(blob).hexdigest()[:8]})
+            ev("output.backfilled", {"target": target, "bytes": size, "upstream": _key(src),
+                                     "sha8": sha256[:8]})
 
 
 
@@ -876,7 +933,11 @@ class Handler(BaseHTTPRequestHandler):
         if H3_DEBUG_DIR and self.command == "POST" and path == "/prompt":
             _dump(os.path.join(H3_DEBUG_DIR, "prompt.json"), body)
         if H3_DEBUG_DIR and self.command == "GET" and path.startswith("/history/"):
-            _dump(os.path.join(H3_DEBUG_DIR, "history.json"), data)
+            pid = path[len("/history/"):].strip("/") or "unknown"
+            safe_pid = urllib.parse.quote(pid, safe="")
+            if len(safe_pid) > 120:
+                safe_pid = hashlib.sha256(pid.encode("utf-8")).hexdigest()
+            _dump(os.path.join(H3_DEBUG_DIR, f"history-{safe_pid}.json"), data)
         # /view：产物坐标的亲和丢了（重启过 / 表被剪）就按其余实例轮询补一次；
         # 取到了就把坐标绑到真正持有它的实例，后续预览不再重复探测
         if cls == "view":
