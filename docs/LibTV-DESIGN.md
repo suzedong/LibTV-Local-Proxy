@@ -107,6 +107,8 @@ canda agent → mcp__public_comfyui_comfy_local__*（comfy-mcp v0.2.0，35 个�
   是最高频 comfy 工具（6 次调用）。`--multi` 映射 8188/8189/8190 → 8000/8001/8002，纯 TCP，HTTP+WS 通吃。
 - 两条通路互不依赖（shim 停 → 画布本机 H3 不可用；`proxy.py` 停 → 只影响 models 族），
   但**共用同一批 4090 与权重池** → 并发时互相抢卡，统一选路见 §11.1。
+  三条线（含 `MINIMAX-DESIGN.md` 的 Design）放在一起的总览图见 `docs/libtv-technical-architecture.svg`
+  （源数据 `.archify/architecture-libtv-technical-20261228-232315/candidate.json`；改结构或入口时两处同步）。
 
 ### 2.2 分层职责
 
@@ -279,11 +281,19 @@ LibTV 编译出的 graph 直接写死权重文件名；权重清单在 `model-li
 | `h3-lite-frame-model`（20,970,379,616 B） | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | **t2v / i2v / flf2v 共用同一个 frame 权重**（不存在 t2v 专用 UNET） |
 | `h3-lite-reference-model` | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | r2v |
 | `h3-lite-text-encoder` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`（`type=minimax`） | 全部 |
-| `h3-common-vaes` | `minimax_h3_video_vae_fp16.safetensors` / `minimax_h3_audio_vae_fp32.safetensors` | 全部 |
+| `h3-full-frame-model`（66,280,487,368 B） | `minimax_h3_fl2va_bf16.safetensors` | full 档的 t2v / i2v / flf2v |
+| `h3-full-reference-model`（66,280,487,368 B） | `minimax_h3_ref2va_bf16.safetensors` | full 档的 r2v |
+| `h3-full-text-encoder`（51,506,295,256 B） | `qwen3vl_32b_minimax_h3_bf16.safetensors` | full 档全部 capability |
+| `h3-common-vaes` | `minimax_h3_video_vae_fp16.safetensors` / `minimax_h3_audio_vae_fp32.safetensors` | 全部（**不随档位变**） |
 | turbo LoRA | `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16`（t2v=i2v=flf2v） / `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16`（r2v） | Turbo 开 |
 
-⇒ **远端共享模型池必须存在同名文件**：`10.203.3.52:8000/object_info` 已确认上表 4 个文件全部实装
-（UNETLoader 14 项、LoraLoaderModelOnly 11 项可见）。
+选档不是「换文件名的黑话」，而是一段可读出映射的函数（2026-12-29 从 `vendor/app.asar.orig` 提取核实）：
+`ae = {lite:{clip,frame,reference}, full:{clip,frame,reference}}`，
+`Gs(edition, capability, turbo)` ⇒ `unet = capability==="r2v" ? reference : frame`、`vae` 恒 `h3-common-vaes`、
+只有 `turbo` 为真才追加 `lora`。⇒ **档位只换三件模型组，VAE 与 Turbo LoRA 与档位无关**。
+
+⇒ **远端共享模型池必须存在同名文件**：lite 四件 + 两个 VAE + 两个 Turbo LoRA + full 三件已确认全部实装
+（2026-12-29 逐台复核 `UNETLoader`/`CLIPLoader`/`VAELoader`/`LoraLoaderModelOnly`，见 §11.10）。
 换档位（full）或换 Turbo 前，先按 graph 里的文件名清单去远端池核对；缺文件的表现是 `generation-failed`。
 另外远端必须有 `LoadVideo(file)` / `LoadAudio(audio)` / `GetVideoComponents(video)` 三个节点（已确认存在），
 否则 r2v 的混合参考图无法编译。
@@ -637,6 +647,17 @@ prompt/history/upload 调试体**默认不落盘**。重抓契约 fixture 时，
 history 写为 `history-<prompt_id>.json`（同一 prompt 的轮询仍更新同一文件，不同 prompt 不互相覆盖）。
 这些文件含用户提示词，取完证应立即关闭。
 
+同一台宿主机常有**多个可填地址**（局域网口 `10.203.3.52`、公网口 `121.17.49.99`，实测是同一实例：
+`/system_stats` 的 `vram_free`/`torch_vram_free` 与 `/object_info` 字节数完全一致）。选入口的判据不是「ping 通不通」，
+而是 **MiB 级响应的吞吐**：小请求（`/system_stats`、`/queue`、`/history` 轮询）两边落在噪声范围内，
+而 `/object_info` / `/view` 这类大响应差 2 倍以上 —— 恰好是 attestation 首拉节点表与产物回写两处耗时所在。
+数字与采样口径见 `LibTV-RESEARCH.md` §7。
+
+两条推论别弄反：① **ICMP 被过滤 ≠ 服务不可用**，我方 shim/proxy/`ctl` 全走 TCP 上的 HTTP+WS，从不调用 `ping`，
+所以「公网口 ping 不通」既不构成故障判据，也不构成优势判据；② 公网入口等于把**无认证的 ComfyUI 直接暴露**
+（`/prompt`、`/free`、`/upload`、`/history` 全开放，任何人可占卡或删队列）——
+内置默认保持局域网口，公网口只在真出局域网时临时兜底，用完改回并 `ctl down --shim` 重载。
+
 ### 8.4 回滚
 
 ```
@@ -691,6 +712,32 @@ python3 ctl.py status  [--json]   # 现场：/tmp 补丁副本及谁在跑、进
 python3 ctl.py tail    [--json]   # 合流事件流（shim / proxy / 主进程白名单），--since/--level/--follow
 python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 → 根因候选 + 证据行（AI 的入口，见 §7.1）
 ```
+
+`ctl tui` 的刷新语义（别把「周期」当「卡顿」）：一屏 = 日志尾部 + 一次体检。日志每文件最多读 3 MB，
+实测 14 个文件 / 35 MB —— 读的量跟「窗口里有几条新事件」完全脱钩，所以按**游标**增量读：
+游标 = (inode, 已消费到的字节偏移)，第二次起只读新增字节，解析结果按文件缓存，`--since` 只在缓存出的事件上
+现过滤（过滤条件进缓存，换窗口就会读到旧结果的空集）。没换行结尾的最后一行先不解析，等 append 补完再算一次。
+实测常规 tick 664 ms → 265 ms、`--since 30m` 的解析 378 ms → 9 ms（第二次起 0 字节）。
+轮转换 inode / 文件被换小 / 被删都退回冷读；判据是「游标结果必须与此刻冷读、以及与改动前那套实现逐事件相等」
+（`tests/test_ctl_observability.py`）。
+取数跑在**后台线程**，主线程只画最近快照，所以体检再慢也不会把界面按停、按键不会排队；底栏自报
+「体检 Ns 前 / 数据 Ns 前」，观察工具宁可标明多旧也不把旧数据画成实时的。
+`--refresh`（默认 10 s，下限 2 s）只规定「最迟多久重新取一次」，同时是限流阀 —— 主进程本来就每 ~2 s 轮询
+`/history`，TUI 无节制地刷等于把每次刷新放大成三路远端请求。周期里真正花钱的几项各有失效判据：
+
+- **锚点判定**按内容指纹缓存（各 asar 的 path+sha、受管 `python_embeded/python.exe` 与工作区 `runtime/shim.py` 的
+  mtime），指纹没变就沿用上次判定，`ANCHOR_TTL=300 s` 兜底。它只在 LibTV 升级或我方重部署时才会变，
+  犯不着每个周期都 spawn 一次 `verify_patch`（实测 0.6–2.7 s）。
+- **远端 `/system_stats`** 失败后按 5→10→20→40→60 s 退避（三台并行、单台超时 4 s；不退避时集群不可达
+  = 每个体检周期白付 4 s），退避期间沿用上次失败行，并在体检里写明「(Ns 前的失败，Ms 后重试)」。
+- **缓存旁路**：`--no-cache` 或 `H3_CTL_NO_CACHE=1` 一律绕过（锚点指纹、远端退避、体检 TTL、日志游标都不复用）。
+  这些缓存只在同进程内复用，测试与门禁默认带旁路 —— 否则同进程里重复跑的 `doctor()` 会互相吃掉结果，
+  把真漂移藏起来（缓存唯一能造成的危害就是这个）。
+- `r` 键作废体检缓存 + 锚点指纹 + 远端退避，全部现跑；日志游标**不在作废范围**——它只跳过没变过的字节，
+  每次取数都补到文件末尾，不存在「画旧数据」。**`ctl doctor` 这条 CLI 永远现跑**，
+  不吃上面任何缓存（§9 的门禁判据必须以它为准）。
+
+判定仍全部在 `ctl.py` 观察层，不往 `runtime/` 运行体里塞（§7.1）。
 
 已实现的**写操作**（均支持 `--dry-run`：打印的就是将要执行的同一条命令；除 `start` 外也支持
 `--json` 只输出计划、不执行。`start` 默认进入 TUI，目前没有 `--json`）：
@@ -778,6 +825,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#26**（N6a 缓存首跑，`route.selected{reason:"graph"}` → `:8001`，2m38s）smoke 0 提醒；**#25** 为 1.1.22 首跑；#22/#23 的收尾单次观测超时已按 §9 的严格豁免复跑为 exit 0、1 项 WARN | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
+| 观察层 | `test_ctl_observability.py` ✅ 8 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode |
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
@@ -985,7 +1033,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
    溢出参考图、独立音频参考均已跑通，过程见 `LibTV-RESEARCH.md` §4.7。
 4. 抽帧数量由 `hn()` 定量：`min(⌊(totalFrames-1)/5⌋, images?⌈15/4⌉:0, ⌊15/minClipSec⌋)`。
 
-**遗留**：full 档位与 Turbo 关闭组合（§11.10）。
+**遗留**：full 档位（standard/Turbo 均未跑）与 r2v Turbo 4 步分支（§11.10）。
 
 ### 11.4 N4 伪造 `state/runtime.json`（把「补丁恒 ready」升级为自洽状态）🔶 条件触发，暂不做
 
@@ -1011,7 +1059,7 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
 以便归一化并重算 `Content-Length`，守住 keep-alive 与签名连接语义（§3.3）。直接预览的
 `/view` 通用透传尚未改为流式；本次收口的是 history 完成后的**产物回写**内存峰值。
 
-### 11.6 N6 spawn 加速与上游韧性 🔶
+### 11.6 N6 spawn 加速（N6a 已实测收口）与上游韧性 🔶
 
 - ✅ **节点名缓存（N6a）**：25.7 s 的 spawn→ready 几乎全在 `/object_info`（1403 节点）。
   `fetch_nodes()` 现在把排序后的节点名原子写入 `local-h3/shim-nodes.json`（0600），
@@ -1020,8 +1068,19 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
   同集群回源全失败时允许沿用过期缓存（`nodes.cache_stale`），指纹不符则绝不借用其他集群的旧列表；
   无可用缓存才退回 28 个 requiredNodes。`nodes.fetched.source` 区分
   `cache/upstream/stale-cache/required-fallback`。5 项假上游回归在 `test_multi_upstream_routing.py`。
-  #26 仅验证真 app 冷建缓存（`source=upstream`），尚未验证缓存命中，也未做 spawn 计时对比，
-  **不能提前宣称 spawn→ready 已降低多少。**
+  实测（2026-12-30，同一副本 `LibTV-P.app`、同一项目「试验项目」，三次连续 spawn）：
+  - **命中**（#27，shim pid 51536）：`nodes.cache_hit{count:1403, age_s:55774.4, ttl_s:86400}`
+    → `nodes.fetched{source:"cache"}`；shim 侧 `start`→`attestation.sent` = **13 ms**，
+    主进程侧 `Process Runtime lifecycle spawned → ready` = **0.645 s**。
+  - **回源**（#26，shim pid 50171，缓存当时还不存在）：`nodes.fetched{source:"upstream"}`（`/object_info` 2.29 s）；
+    `start`→`attestation.sent` = **2.295 s**，`spawned → ready` = **3.016 s**。
+  - **反向对照**（#28，shim pid 53424，sidecar 把集群改成单台）：`nodes.cache_invalid{reason:"fingerprint"}`
+    → `nodes.fetched{source:"upstream", count:1404}`，`spawned → ready` = **2.589 s**——
+    换集群后旧列表绝不借用，指纹判据成立。
+  - 缓存不改变凭证：#26/#27 `attestation.built` 均为 31,201 B / 1403 节点（#28 是 31,222 B / 1404，
+    远端自己多了一个节点）。
+  计时口径 = 主进程 `spawned` → `ready`。省下的只有 `/object_info` 那一趟：这两次它 2.3 s，历史最慢 25.7 s，
+  所以「3.0 s → 0.65 s」是这一对的实测差，**不是稳定承诺**，波动来自远端节点表的冷热。
 - 上游不可达：`/prompt` 会 502 → LibTV 侧 `generation-failed`。设计：在 shim 内对**未提交成功**的
   `/prompt` 做跨实例重试（配合 N1 亲和表）；一旦远端接受（拿到 prompt_id）就绝不重试，避免重复出片。
 - shim 韧性：每个请求 handler 内 `try/except`，禁止全局退出（`os._exit(0)` 只允许在 stdin EOF 时）；
@@ -1060,18 +1119,56 @@ history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文
 引导到 `../runtime`，跑法 `python3 tests/test_x.py`，无需 pytest）。守的是 §3.6/§3.7/§3.8 三条最脆的契约——都是「远端多一个键就把整条链路打挂」的形态。
 产物回写用假上游（`ThreadingHTTPServer`）驱动，同时断言「被请求次数」，因此幂等与不重拉也是可证伪的。
 剩余缺口：通路 2 冒烟（`ctl smoke` 只覆盖通路 1 的生成链）；多实例与并发回归已由
-`test_multi_upstream_routing.py` 的 21 项覆盖（§11.1、§11.2）。
+`test_multi_upstream_routing.py` 的 28 项覆盖（§11.1、§11.2、§11.6）。
 
-### 11.10 N10 full 档位与 Turbo 关闭 ⚠️/🔶
+### 11.10 N10 full 已跑通一格（t2v + Turbo，#28）；Turbo 已实证；矩阵仍有洞 ⚠️/🔶
 
-权重清单已由 `model-license-consent-store` 的 artifact 组坐实（§3.9），不再需要猜：
-`edition:"full"` / `turbo:false` 需要远端池另有 BF16 全量权重与不带 turbo LoRA 的组合
-（`minimax_h3_fl2va_bf16.safetensors` 66 GB 级）。
-设计：用 `prompt.json` + artifact 组名生成「档位 → 权重清单」映射，做一次远端存在性自检
-（`comfy-mcp` 的 `search_models`/`check_models` 经 8188 即可枚举），缺哪些再决定是否 scp。
-VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
+权重清单已由 `model-license-consent-store` 的 artifact 组坐实（§3.9）。2026-12-29 已只读枚举三台
+`/object_info` 与 `/models/{diffusion_models,text_encoders,loras}`，清单一致：
 
-⚠️ 顺带修正一处早前误记：Turbo 开关**不会**改变模型文件名（只切 LoRA 挂载与否），
+- **Turbo 所需文件已齐且 t2v 已实证**：两个 LoRA 三台均可见。#26 台账为 `request.turbo=true`，
+  上游 history 的原始 graph 同时有 `PrimitiveBoolean=true`、frame Turbo LoRA（strength=1）与 8 步分支
+  （false 为 20）；生成成功、产物同 sha 回流，复跑 smoke 0 提醒。r2v 的 4 步 LoRA 尚未单独真跑。
+  当前画布参数区未见独立 Turbo 开关，不能把「找不到 UI」解释为 Turbo 未启用。
+- **full 档位可达，且不需要新补丁**（2026-12-29 静态判定）：提交 schema 里 `edition` 是必填枚举
+  `["lite","full"]`，画布 Agent 侧的入参名叫 **`quality`**；`node_key` 与 `quality` 都省略时 LibTV 会按
+  两档的 stage 排名自动选档 —— 所以「没写档位」不等于「一定跑 lite」。
+  闸在 `queryEnvironment`：stage 由 `runtime.ready && models.ready` 决定，否则 `install-required`/`action-required`
+  并直接抛错，而 `inspectModels(selection)` **是按档位感知的**（正常安装形态下 full 没装就会被判缺）。
+  我方靠补丁 **G4 `Ue runtime inspect -> ready` + `G4 De model inspect -> ready`** 两针绕过（`verify_patch.py` 可判）；
+  正因为有这两针，受管 `models/` 空目录才能跑通 lite，full 同理不会触发 LibTV 自己去下载 171 GiB。
+- **full 精确权重三件已齐**：`minimax_h3_fl2va_bf16` / `minimax_h3_ref2va_bf16` /
+  `qwen3vl_32b_minimax_h3_bf16` 均已下载并按 LibTV artifact catalog 的 SHA-256 **全量校验通过**，
+  三台的 `/models/diffusion_models` 与 `/object_info/UNETLoader`（文本编码器为 `CLIPLoader` 族）都能枚举到，
+  全程没有重启远端进程。逐次下载台账、校验值与踩坑见 `LibTV-RESEARCH.md` §7。
+  远端另有 `minimax_h3_fl2va_pruned_bf16` 与 `qwen3vl_32b_minimax_h3_int8_convrot`，但文件名/artifact 不同，
+  在「不改 graph」红线下不能冒充 full；它们只能作为通路 2 的独立实验素材。
+- artifact 元数据（落盘长度与 catalog 一致）：fl2va / ref2va full 各 **66,280,487,368 B**，
+  BF16 文本编码器 **51,506,295,256 B**，三件合计 **184,067,269,992 B（171.43 GiB）**。
+  只覆盖 fl2va 的 t2v/i2v/flf2v 需 **117,786,782,624 B（109.70 GiB）**；两个 Turbo LoRA 各 195,619,303 B。
+  **峰值磁盘 ≠ 终态磁盘**：分段续传时临时文件与目标同卷并存，ref2va 单件峰值多占 47.2 GB；
+  规划容量要按「已落盘 + 当前件全长」算，不是按终态算。
+- 审计时三实例报告同一主机 RAM 总量 255.4 GiB、空闲约 216.8 GiB；这只能说明 CPU offload 可能有内存空间，
+  **不证明 24 GB 显存下 full 的速度或稳定性**。
+- 同日稍后 SSH 22 已可达：使用项目 `comfyui/ssh/libtv_desktop52_ed25519` 以 `lenovo@10.203.3.52` 登录。
+  三台共享模型根为 `C:\Users\Lenovo\ComfyUI-Shared\models`；C: 总容量 1,023.05 GB、剩余 407.74 GB
+  （约 379.7 GiB），顺序下载 + SHA-256 校验后同卷改名可容纳 full 三文件。D: 虽约 1,016 GB 空闲，
+  但不在三台当前的 `extra-model-paths-config` 搜索路径里，不能直接把模型只放到 D:。
+  三件实装后 C: 剩 **191,158,206,464 B（178.0 GiB）**——够跑，但已不是「还能再塞一套 full」的余量。
+
+full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入口与绕过闸都已核实，r2v 也在覆盖范围内，
+**首次 full 真跑已于 2026-12-30 完成（#28）**：0 running 时固定单实例（sidecar `policy=fixed` 钉 `:8001`，
+别让三台各自换入 66 GB 权重），提示词里**显式写档位=full（`quality` 传 `full`）**——省略时 LibTV 会自动选档，
+跑成 lite 无从发现。判据按最硬的那条走：上游 history 里原始 graph 的 `UNETLoader`/`CLIPLoader` 模型名
+实测为 `minimax_h3_fl2va_bf16.safetensors` / `qwen3vl_32b_minimax_h3_bf16.safetensors`（LibTV 自己的 stage 记录
+`edition=full` 作对照，不是产物证据），没按「产物出来了」反推。
+结论边界：24 GB 的 4090 在主机 offload 下**能完成** full 权重 + Turbo 的 t2v（跨度 5m32s，同日 lite #27 为 3m09s，
+`smoke --attempt 28` 九项全 ✅、0 提醒），但 n=1 —— 不作稳定性承诺，更不作速度或画质承诺。
+还欠的格子：full × 非 Turbo（graph 里 `140:136` 的 false 分支 = 20 步）、full × r2v（真正吃
+`minimax_h3_ref2va_bf16` 的那条），以及若要补 Turbo 矩阵再跑一次 r2v 核对
+`minimax_h3_ref2v_turbo_4step_v0.1` 与 4 步分支；逐次证据在 LibTV-RESEARCH §7「full 档位首次真跑」。
+
+⚠️ 顺带修正一处早前误记：Turbo 开关**不会**改变基础模型文件名（只切 LoRA 挂载与否），
 所以「Turbo 关闭 → 模型名变化」的推断不成立；真正的变化是采样步数与是否需要 turbo LoRA 文件。
 
 ### 11.11 N11 统一入口与可观测层 ✅（已收口）
@@ -1091,6 +1188,18 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
   `LibTV Desktop`（带空格），加了就永远匹配不上，会把成功的 `open` 判成失败。
 - **`--refresh` 别调到 2 s**：一屏要跑 `verify_patch` + 远端只读（≈2 s）。三盏灯里两盏心跳始终从
   `h3-shim.log`/`h3-proxy.log` 取，**不受 `--src`/`--level` 过滤影响**，否则「只看 main」会把灯变成「没证据」。
+- **底栏的体检计数与正文不是同一集合**：底栏统计 `doctor()` 的全部判定，正文只画其中几项（远端族以显存条呈现）。
+  差额靠 `undrawn_warns()` 补成「体检告警（正文没画的）」摘要行 —— 少了这一步，`⚠ 体检 0 ERR / 1 WARN`
+  就成了屏幕上一个无从对应的数字（实测：`常驻 proxy 副本 == 工作区` 漂移时屏幕上没有任何一行提到它）。
+  因此 `TUI_DRAWN_CHECKS` 必须与 `render()` 里的 `pick()` 调用同步改；`test_render_hidden_warn_summary` 锁这个不变量。
+- **主屏只画 8/18 项 → `d` 切明细页**：`vendor` 基线、Design 三态、comfy 键、正在生成的任务这类「不阻断但不能
+  立刻动手」的判定在主屏没有归属，`d` 那一页按 doctor 原序铺开全量（含 OK/INFO 与 hint），台账 5 行、comfy job、
+  端口三列一并挪过去；`design` 视图不铺开（它的 `checks` 已被 `view_health` 过滤，硬塞回去等于把噪音带回来）。
+  不变量是 **doctor 每一项都能在 ops ∪ health 某一页上找到**（`test_render_two_pages` 断言）；判据仍只在
+  `screen()`/`doctor()` 里算，`render(..., page=…)` 只决定画哪一页。
+- **装不下也要吭声**：34 行终端下以前会静默截掉时间线尾部、并把钻取窗口整个丢掉（按 1-9 没反应，看着像键位坏了）→
+  `MIN_BODY`/`DRILL_H` 给钻取保底、时间线先按 `ev_max` 收缩，正文仍溢出时底栏显示「↕ a-b/c」，↑↓/jk、Home/End、
+  PgUp/PgDn 滚。别退回「放不下就不画且不吭声」。
 - `launchctl bootstrap` 在受限上下文里回 `Bootstrap failed: 5`，代码退回 `load -w`；改 plist 前先 `bootout`。
 
 ---
@@ -1122,9 +1231,9 @@ VRAM 24 GB 下 full 是否跑得动属实测问题，不作设计承诺。
 | 本文术语 | asar 内符号 / 位置 | 说明 |
 | --- | --- | --- |
 | 托管环境 | `local-h3-startup-dependencies-*.js` | 本机 H3 私有 ComfyUI fork 的安装/启动/校验主体 |
-| 平台闸 G1 | `model-license-consent-store-CMsG-xoa.js` `ea` = `isLocalH3SupportedHost` | `win32` 判定 |
+| 平台闸 G1 | `model-license-consent-store-*.js`（1.1.22-1350 = `…-BfLebLoa.js`）`ea` = `isLocalH3SupportedHost` | `win32` 判定；chunk 名随构建变，别钉死 |
 | GPU 闸 G3 | `li` / `Wr` / `verifyAccelerator` | `e.gpu()` kind 判定 |
-| 安装态 G4 | `Fe`（runtime）、`Me`（模型组）、`Kl`（runtime.json schema） | headSha256/tailSha256 校验 |
+| 安装态 G4 | runtime inspect `Fe`(1.1.21) / `Ue`(1.1.22)；模型组 inspect `Me`(1.1.21) / `De`(1.1.22)；`Kl`（runtime.json schema） | headSha256/tailSha256 校验；符号名随版本变，`patch_asar.py` 两套锚点各一份 |
 | Guardian 报告 | `hf`（校验）、`ff`（序列化）、`pf`（nodes 升序）、`uf`（键序） | attestation 侧 |
 | 连接握手 | `nf` + `Qu` / `Qn` | challenge/proof、keep-alive 绑定 |
 | 健康校验 | `qu` | `/system_stats` 四闸 |

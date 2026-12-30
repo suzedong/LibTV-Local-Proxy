@@ -1,6 +1,6 @@
 # MiniMax Design 调研与现场记录
 
-> 日期：2026-12-28 · 状态：调研已收敛；画布 `/run` → `/prompt` 的断点仍 REOPENED
+> 日期：2026-12-28（12-29 复验与服务化见 §2） · 状态：调研已收敛；画布 `/run` → `/prompt` 的断点仍 REOPENED
 > 配套规格：`MINIMAX-DESIGN.md`（L1/L2 契约、运维入口、当前状态与判据）；本文只放调研、取证、逐次复验与调试过程。
 > 来源：`LibTV-RESEARCH.md` 原 §6（6.0–6.6 → 本文 §1.1–1.7）与原 `docs/debug-design-session-binding.md` 全文（→ 本文 §2）。
 > 后续新取证写本文；稳定结论回写 `MINIMAX-DESIGN.md`，别两处重复。
@@ -410,6 +410,8 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 
 - **Status**: [REOPENED]（`backend.begin` 那道拦截已解；`/run` 的入口确证仍未完成）
 - **progress_status**: two-prompts-reached-18188-entry-point-unconfirmed（2026-12-29 14:30/14:35 本地）
+- **proxy 形态**: LaunchAgent `com.libtv.design-proxy` 常驻（2026-12-29 16:32 起；pid 链
+  7832 → 53183 → 53286 → 53496 → 72255，17:2x 现值）
 - **Issue**: Design 4.0.24 workspace gateway 的 ComfyUI `/run` 两次均 `delivered=true` 并创建节点草稿，但 90 秒后等待队列超时；可见 resource_v3 画布未打开 ComfyUI 编辑器，18188 未收到新 `/prompt`。
 - **Evidence Source**: gateway 日志、asar 静态调用链、ComfyUI `hub-bootstrap.js`、canvas SQLite（只读）、既有 18188/远端观察。
 - **Evidence Dir**: `/tmp/libtv-design-debug/design-session-binding`
@@ -557,6 +559,213 @@ targets = 仓库副本 + `<data-dir>/service/` 副本，且 raw 与 realpath 两
 → `doctor` 的「常驻 design 副本 == 工作区」转 WARN → `design-install-service --force` 消除；
 `design-up` 在服务已加载时只报「由 LaunchAgent 常驻」，不起第二个进程。`test_design_proxy.py`
 由 19 项增至 22 项（plist 指副本不指仓库、副本漂移可判可刷、进程判据覆盖两份副本 + 钉死 pgrep 坑）。
+
+**让位没有打断桌面**（17:07 复检，`design-proxy.jsonl` 窗口 08:30:04Z → 09:07:45Z）：201 条事件
+**全 info**，按 pid 分 7832=47 / 53183=4 / 53286=6 / **53496=144**；`start` 与 `stop` 各 3 次，
+恰好对应「7832 让位 → 53183 bootstrap」「KeepAlive 试验 kill → 53286 重拉」「副本漂移
+--force → 53496」三次交接，没有第 4 次重启，也没有 `upstream.error`/`ws` 失败。144 条里主体是
+Design 桌面自己的 `http.request` 轮询 → 换绑 launchd 后客户端自动重连，无需重启 Design。
+
+同一时刻 `design-models status-all`：28 个变体 `mapped / mappingValid / graphMatches /
+workflowExists` 全 True，文本视图 28/28 `selectable=True`、28/28 `readiness=ready`，
+桌面预检 `configured=True missing=0`、26 个 marker 文件 `state=ours`（与 12-28/12-29 上午一致，
+未发生安装漂移）。`design-status --json`：`service={installed:True, loaded:True, drift:[],
+dir:~/.hub/plugin-data/comfyui/service, note:"已加载 pid 53496"}`、`pids:[53496]`、
+`port=18188 responding=true`。`ctl doctor` exit 0，两条 Design 检查均 ✅。
+
+**这轮的门禁台账**（`H3_LOG_DIR=/tmp/h3_test_logs`，16:5x 复跑）：`test_backfill_invariants` 12 ·
+`test_design_proxy` **22** · `test_generate` 19 · `test_history_contract` 9 ·
+`test_multi_upstream_routing` 28 · `test_upload_contract` 9 全绿，`test_guardian` 走真远端通过；
+`ctl smoke --since 20h` ✅ 0 提醒（心跳×160、backfilled 峰值=1、成片同 sha 回流）。
+
+#### 17:1x Design 客户端要升级：先钉基线、再加闸
+
+**基线**（`vendor/design-4.0.24/`，`vendor/` 已 gitignore；同内容还有一份
+`/tmp/design-baseline-20261229/`，重启会没）：`SHA256SUMS` 9 行 —— app 侧
+`backend-bundle.json` 4734 B（后端 `0.1.15 / build-20261113085225`、tarball 15 个文件 sha、
+889 MB / installedBytes 1.86 GB、`launchArgs=['--enable-manager']`）、`app-version.txt`
+（客户端 `CFBundleShortVersionString 4.0.24` / `CFBundleVersion 4.0.24.187`）、
+`plugin-dir-listing.txt`；状态根五件 `backend_current.json` 199 B（directory hash `bgfUJoQ`）、
+`backend-state.json`、`featured-workflow-installs.json` 312 KB（28 条 pins 的现值）、
+`model-paths.json`、`router-routes.json`。
+
+**这轮加的判据**（都是只读，不改运行体）：`doctor` 与 `design-status` 的
+「Design 安装态 == app bundle」比对 `bundle=(version, target, buildId)` 与状态根
+`backend/current.json` 的三元组；判据刻意复刻 `prepare_state()` 的拒绝闸（比 manifest 的
+**target 键**，不是 bundle 内层的 `target` 字段），两边必须同判。`design-status` 另加
+`--plugin-dir`，能把三元组从另一份 app 的 `bundled-plugins/comfyui` 里读出来先比一遍。
+`design_proxy.py` 绑不上 18188 现在落 `bind_failed` **error** 事件再 `return 1`
+（此前只有 stderr + exit 1，在 LaunchAgent 下事件流一片空白，看起来像服务活着）。
+
+**实测**：`test_design_proxy.py` 22 → **26 项**（升级闸门 4 项：漂移时 `doctor` 判漂与
+`prepare_state()` 抛 `DesignError("…拒绝覆盖…")` 同时发生；plugin dir 不存在 → `bundle=None`
+不抛异常；端口被占 → 事件流里恰好一条 `bind_failed/lvl=error` 且**没有** `start`；
+`design-status` 的 `--json` 与文本视图都带漂移且退出码 0 —— 前一条测试抓到了
+`do_design_status` 里 `result` 缺 `bundle` 键的 KeyError）。7 套件复跑
+12 / **26** / 19 / 9 / 28 / 9 + `test_guardian` 全绿；`doctor` exit 0，三行 Design 检查全 ✅
+（常驻 pid 72255、副本无漂移、`0.1.15/darwin-arm64/build-20261113085225（我方预置）`）。
+`--force` 重刷副本后 pid 由 53496 变 72255，18188 仍 `responding=true`。
+
+**升级后要做的**（顺序与理由见 `MINIMAX-DESIGN.md` §2「客户端升级时」）：别先开客户端，
+先 `design-down --purge-state && design-up` 按新 bundle 重新预置，否则它会去装 889 MB 真后端
+抢 18188；然后 `status-all` 看 28 个 graph pin 漂没漂、预检 26 个 marker 有没有新增名字，
+再 `design-install-service --force`。这三样都漂的话就是本轮没预料到的工作量，届时补进本节。
+
+#### 17:17:51 客户端实际升到 4.0.25：后端身份没动，但「28 个」判不出
+
+`/Applications/MiniMax Design.app` 现为 **4.0.25 / 4.0.25.189**，而我方基线里那份
+`hub/backend-bundle.json` 与新包 **`diff` 逐字节一致**（sha `b5044349…`）→ 后端三元组仍是
+`0.1.15 / darwin-arm64 / build-20261113085225`，`doctor` 的「Design 安装态 == app bundle」保持
+✅，**没有**触发 §2 那条 purge + 重新预置，常驻服务（pid 72255）与 28 条安装态原地不动。
+客户端 17:17 起已在跟反代说话：窗口 09:17Z→ 共 214 条事件 —— `/system_stats` 200×114、
+`/api/userdata` 200×2、一次性 `/api/features`、`/api/users`、`/api/settings`、`/api/i18n`、
+`/api/experiment/models`、`/api/extensions`、`/api/v2/customnode/installed`、
+`/api/v2/customnode/import_fail_info_bulk`、`/extensions/civicomfy/js/ui/previewRenderer.js`；
+除一条既有的 `/api/userdata` 404 外没有新的失败族。
+
+**「还是不是 28 个官方 template」这个问题，从 app 包里判不出来**（别再拿 token-diff 当证据）：
+4.0.25 的 `bundled-plugins/comfyui/hub/` 只有 `backend-bundle.json`、`install-backend.py`、
+`start-backend.py` 和 `workflows/minimax-h3-image/{manifest.json + 4 个 workflow}`；manifest 钉
+`upstream_template_ref v0.11.105`、`backend_ref 989d93d0d968…`，4 个 file sha
+`a82bc4ca… / 6bed6ce5… / fe4d898a… / 4151c2e5…`。另外 24 个（15 视频 + 8 qwen image + 1 音频）
+不内嵌：108 MB 的 `app.asar` 里 `"templateId"` / `"id":"image_…"` / `"featuredWorkflow"` 命中 **0**
+次，`qwen_image_2_1` 也 0 次 —— **0 命中不代表被删**，4.0.24 同样不内嵌这些 id，asar 里出现的
+`minimax_h3_int8_t2v`（20 次）、`official_ir_2k`（130 次）是 mcp-tools 自带的变体清单，
+不是桌面注册表。所以本地只能确证「内嵌的 4 个 image 没变」。
+
+我方侧能确证的现值：`featured-workflow-installs.json` 仍 **28 条**；
+`design-models status-all` 28/28 `mapped / mappingValid / graphMatches / workflowExists`
+（注意这是对我方 pins 的自洽校验，不是对远端注册表的核对）；预检 `configured=True missing=0`。
+注册表总数只能等客户端真去拉一次（或跑一次生成）才算确证 —— 届时把新 pins 与本节 diff。
+
+基线改存 **`vendor/design-4.0.25/`**（`app/backend-bundle.json`、`app/workflows/manifest.json`、
+`app-version.txt`、状态根 5 件 + `SHA256SUMS` 9 行，348 KB）；`vendor/design-4.0.24/` 是旧 app 的
+**唯一留存**（旧包已被升级覆盖），别删。
+
+#### 18:24 拉到注册表 + 18:30 跑通一次：28 个官方 template 没变
+
+**注册表缓存的确切位置**（别再 grep asar，判据在这儿）：
+`~/.hub/plugin-data/comfyui/local-models-config-cache-v3.json`（12-29 18:24:06，客户端升级后自己拉的）；
+旁边还有一份旧 schema 的 `local-models-config-cache.json`（11-26 15:24，25 条）——
+两份就是「升级前 vs 升级后」的天然对照。每条 `models[]` 带
+`workflow_id=template:<base64>`（与我方 pins **同一坐标系**）、`template_sha256`、`name`、
+`capability_id`、`adapter_id`、`parameter_profile`、`category`、`execution_location`、`enabled`。
+
+**计数**：v3 = **29 条**（15 video + 13 image + 1 audio），第 29 条是
+`hub-sd15-text-to-image`「文生图最简（测试）」（`capability_id generate_image:local:sd15-test`、
+`template_sha256 ed506059…`、`enabled=true`），但它**11-26 那份里就有**，不是 4.0.25 新增，
+而且 4.0.25 的「本地模型」页不展示它（图片类正好 12 张卡 = 4 H3 Image + 8 Qwen，全部「已下载」）。
+去掉这条测试模板 → **官方变体仍是 28 个**：15 视频 + 12 图片 + 1 音乐。
+
+**diff**：11-26(25) vs 12-29(29) 按 `workflow_id` 对齐 —— 共有 25 条的
+`template_sha256 / name / parameter_profile / capability_id` **逐条一致，0 漂移**；
+新增 4 条全是 `image_minimax_h3_image_{t2i,edit}[_bf16]`（`config_revision`
+`2026-10-28.3` → `2026-10-28.3+h3_image:2026-11-12.h3-image.2+h3_image_bf16:h3-image-bf16-20261112-v2`，
+即 12-12 那批 H3 Image）。我方 28 条 pins **全部**命中注册表，注册表里除 sd15 外也没有我方未 pin 的
+→ `MINIMAX-DESIGN.md` §3 的版本表不用动。
+
+**别拿 `template_sha256` 去比 pins 的 `officialSha256`**：只有 15/28（视频族）等于
+`sourceSha256`，13 条图像族两边都不等 —— 注册表那个 sha 是 CDN 模板文件本体
+（`a82bc4ca…` 正好 == 4.0.25 内嵌 manifest 里 `image_minimax_h3_image_t2i.json` 的 sha），
+我方 `officialSha256` 是改造后图的哈希。判漂移要么**注册表 ↔ 注册表**（跨客户端版本），
+要么 pins ↔ 安装态（`status-all` 的 `graphMatches`）；拿这两个不同坐标系硬比会得到「28 条全漂」的假结论。
+
+**这次生成的链**（GUI 全程，18:29:43→18:30:39，跨度 56 s）：本地模型 →「图片生成」筛 →
+`Qwen Image 2.1 Turbo－文生图` 的「使用 → 新建创作页并使用」→ 新工作区 URL 钉
+`initialComfyUiWorkflowId=template:aW1hZ2VfcXdlbl9pbWFnZV8yXzFfdHVyYm9fdDJp`（= `image_qwen_image_2_1_turbo_t2i`）；
+代理侧 `POST /prompt` 200 → **8002**，`prompt_id 4bd099b1-dbaa-4c68-9426-01f5cc50aac8`，
+`/history/<id>` 200 轮询 15 次 + `/queue` 交替，`GET /view` 200（18:30:39）。
+产物 1024×1024 PNG 1,652,693 B、sha `026f63f83e9193c8…`，落
+`~/Movies/Hub/Projects/Qwen Image 2.1 Turbo/assets/0-Local_H3_00002.png` 与 `store/ver_d10f4f37ef05.png`
+（**同一 inode、nlink=2**，客户端自己落盘，18188 对 `/view` 只透传；`generated/local-h3-<sha>/` 是空的客户端 staging 目录）。
+内容肉眼复核与提示词一致（窗台上的橘色柴犬、暖色逆光）。
+
+**GUI 自动化的实测差异**（跟 LibTV `ctl generate` 不一样，别照搬）：画布区**不导出 AX** ——
+输入条、`使用` 弹层、提交按钮都不在 UI 树里，只能 grounding 取点后按 0–1000 归一坐标点；
+画布输入条里 **Return 是换行不是提交**（LibTV 恰好相反），18:30 那次点的是输入卡右下角白色 ↑。
+19:58 那次 BF16 模板又是另一种布局：提示词是画布上的文本节点，底部居中的 `⊕ / 箭头 / ^ / …`
+是**画布工具栏**（点 `(450,960)` 两次只选中工具，没有任何 `/prompt`）；真正提交是先点文本区
+再按 **Cmd+Return**，输入卡消失、侧栏变「生成中」。右侧「新建对话」面板是独立的 H3 助手，
+别拿它的输入框当画布生成入口。
+
+**28 个 template 的后台权重核对（12-29 只读复跑，脚本 `/tmp/design_model_audit.py`）**：
+判据取安装图（`~/.hub/plugin-data/comfyui/userdata/user/default/workflows/design-*-remote.json`，
+28 个文件，与 28 条 pins 的 `filename` 一一对应）里 **LiteGraph 的 `widgets_values`** ——
+那才是客户端转 API 格式后提交给上游的 loader 名；`properties.models[].name` + HF `url` 是官方
+原始 BF16 名和桌面下载元数据，拿它核对会得出「后台全缺」的假结论。三台 `/object_info` 初始各
+65 个模型文件、彼此一致（共享目录）。19:47 初跑为 **22/28 齐全、缺 4 文件 ≈81.95 GiB**；
+当晚补齐 Qwen 两个 BF16 UNET 后复跑为 **26/28**，再补齐 H3 Image BF16 那一对后为
+**28/28 三台齐全**（见下文两处「补齐」）。补齐前最后缺的是：
+
+| 缺失文件 | GiB | 目标目录 | 挡住 |
+| --- | --- | --- | --- |
+| `minimax_h3_image_pruned_bf16.safetensors` | 37.47 | `diffusion_models` | `design-h3-image-bf16-{t2i,edit}` |
+| `qwen3.5_9b_bf16.safetensors` | 17.98 | `text_encoders` | `design-h3-image-bf16-{t2i,edit}` |
+
+`qwen3vl_32b_minimax_h3_bf16.safetensors`（47.97 GiB）12-29 白天已在三台 `/object_info` 可见
+（LibTV 自己从 `download.liblib.art/libtv-desktop/h3/model-files/` 拉的，未碰）；
+12-28 补的 `qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot`、`qwen_image_2.1_turbo_int8_convrot`
+与 `qwen3vl_8b_bf16`、各 VAE、`h3-realism-people` LoRA、Music3 三件套同样在。
+`status-all` 的 `ready` 与预检 `missing=0` 只证本机 marker，不证后台有权重 —— 缺权重那几条在 GUI 里
+照样可选，点了会在上游报缺模型，不是代理侧问题。存在性核对本身不是采样验证。
+
+**补齐 #3/#4（12-29 晚，授权后）**：下载通路实测 Mac→hf-mirror 0.74 MB/s、Mac→远端 scp
+1.36 MB/s、远端→hf-mirror 4.8 KB/s，而**远端→ModelScope 31.4 MB/s**，故直接在 Windows 远端下：
+
+```
+curl -fL -C - --retry 6 --retry-delay 5 --retry-all-errors -m 3600 \
+  -o qwen_image_2.1_bf16.safetensors -w @cfmt.txt \
+  https://modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/diffusion_models/qwen_image_2.1_bf16.safetensors
+```
+
+`qwen_image_2.1_{,turbo_}bf16.safetensors` 各 **14,230,280,616 B**；certutil SHA256 分别为
+`89f4158d066cc33906a199fca85634f766892dd78f49b6698dabf187ac86c4bc`（473 s @30.1 MB/s）与
+`8b74237a7f505773e2c66726fa696444b4c704585c93a347cff9044937f7914a`，均与安装图 url 钉的
+revision `a8342359c61979b06a8dafb1a47991fe1f30e994` 官方 lfs oid 逐字节一致。确认目标不存在后
+`move /y` 进 `C:\Users\Lenovo\ComfyUI-Shared\models\diffusion_models\`，**三台无需重启**即从
+65→67 条可见。两条 Windows 坑：`dir` 对正在写入的文件可能显示 0 字节（句柄未关不更新目录项），
+别据此判 curl 僵死，以 `-w` 的 `got=/speed=` 为准；经 ssh→cmd 时 `curl -w "%{http_code}"` 的
+`%{...}` 会被吞，`-w` 格式写进 `cfmt.txt` 再用 `@cfmt.txt`。
+
+**BF16 T2I 真跑（12-29 19:58–19:59，`image_qwen_image_2_1_t2i_bf16`）**：新建设计项目
+`Qwen Image 2.1 满血版（B`，提示词 `A red fox sitting on a wooden windowsill, soft morning light,
+shallow depth of field, photorealistic`，Cmd+Return 提交。代理事件：
+`2026-12-29T11:58:22.266Z POST /prompt 200 → 10.203.3.52:8001`，
+`prompt_id 518541fe-f18b-47d6-a924-1ad4a64f942c`，`client_id/hub_task_id = tsk_e3cd24e2d46c`；
+`/history/<id>` 轮询至 success，`11:59:40.919Z GET /view 200 → 8001`，从提交到 `/view` 约 **79 s**。
+上游图 15 节点，loader 确为 `UNETLoader=qwen_image_2.1_bf16.safetensors`、
+`CLIPLoader=qwen3vl_8b_bf16.safetensors`、`VAELoader=qwen_image_2.1_vae_bf16.safetensors`，
+外加 PE 文本编码器 `qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors`；
+KSampler `seed=656986685824273, steps=25, cfg=1.0, euler/simple, denoise=1.0`。
+产物 `Local H3_00003.png` 1024×1024、**1,718,166 B**，sha256
+`cb6614fa14805b3e4700972add926f3ad2f2b9704664b733a1c6523ab1abadda`；
+本机 `assets/0-Local_H3_00003.png` 与 `store/ver_7a501cf852f1.png` 同 inode（nlink=2）、同 sha，
+画布正常显示。期间 3 条 `upstream.error ... Broken pipe`（11:59:31–36Z）是客户端中断轮询连接，
+随后 `/view` 与落盘均成功，不影响判定。这是 BF16 权重的第一次采样验证；同批 turbo 文件已校验、
+三台可见，但 turbo 模板尚未单独跑。
+
+**补齐 H3 Image BF16 那一对（12-29 22:15–22:51，授权后）**：先按安装图定位 loader 与目录 ——
+`UNETLoader=minimax_h3_image_pruned_bf16.safetensors`（`diffusion_models`）、
+`CLIPLoader=qwen3.5_9b_bf16.safetensors`（`text_encoders`，`minimax` 类型）；两图还共用
+`CLIPLoader=qwen3vl_32b_minimax_h3_bf16.safetensors` 与 `VAELoader=minimax_h3_image_vae_fp16.safetensors`，
+那两个后台早有。钉 revision 的官方元数据走 `hf-mirror.com/api/models/<repo>/revision/<rev>?blobs=true`
+（`huggingface.co` 从本机仍超时，不带 `blobs=true` 时 `lfs` 回 `null`）：
+`Comfy-Org/MiniMax-H3-Image@0bb149f51e3156ed4b90dd45d5620346bfe1df8f` → 40,234,657,162 B /
+`a767f5325db019588b3491a93d80288d336c826a7aeb87bec67675e554367222`；
+`Comfy-Org/Qwen3.5@a3f61d217d07c6936174625ce5d06e6079e9393e` → 19,306,312,328 B /
+`7e6e9f08d598f829cb940e60ac0c698e1f1c27a47daffd7e598cd78c78b4cc53`。ModelScope 上同名 blob 的
+`Sha256`/`Size` 与之一致，故仍走远端直下：两个分别 **1343 s @29.96 MB/s**、**641 s @30.14 MB/s**，
+certutil SHA256 与官方 lfs oid **逐字节相等**。各自确认目标不存在后 `move /y` 进
+`ComfyUI-Shared\models\diffusion_models\` 与 `…\models\text_encoders\`，**三台无需重启**即能看到
+（`/object_info` 递归扫字符串：三台都命中两个新文件名）。复跑审计 → **齐全 28 / 有缺 0**。
+C: 盘从 191.7 GB 降到 **130.7 GB free**，这条线到此已把 28 条模板的权重全部铺开；
+但 `design-h3-image-bf16-{t2i,edit}` 仍只有存在性证据，没跑过采样 —— 那是 40 GB UNET +
+32B CLIP + 9B PE 的组合，单张 4090 上能不能跑、跑多慢都未知。
+
+**非新问题的噪声**：生成窗口里 7 条 `/api/view` broken pipe 与 2 条
+`/api/global_subgraphs/<hash>` 超时**都不是 4.0.25 引入** —— 前者首现 12-28 06:00:55Z、
+后者首现 12-28 08:43:22Z，来自内嵌 ComfyUI webview（origin `wi-…-g1.hilo.localhost:8003`）；
+run 结束后还有一条 `/history/<id>` 超时，产物已在 56 s 前交付，不影响判定。
 
 ### Reproduction Steps
 1. 保持 18188 Design proxy、8003 workspace gateway 和 `design-h3-i2v工作流` 打开。

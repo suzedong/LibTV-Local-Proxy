@@ -149,7 +149,7 @@
       "col": 3,
       "type": "backend",
       "label": "LaunchAgent",
-      "sublabel": "com.libtv.h3-proxy",
+      "sublabel": "h3-proxy · design-proxy",
       "tag": "RunAtLoad + KeepAlive · 运行受管副本",
       "size": [216, 88],
       "sources": [{ "path": "ctl.py", "line": 2359, "end_line": 2384 }]
@@ -160,7 +160,7 @@
       "col": 0,
       "type": "backend",
       "label": "design_proxy.py",
-      "sublabel": "127.0.0.1:18188",
+      "sublabel": "127.0.0.1:18188 · LaunchAgent 常驻",
       "tag": "后端状态预置 + HTTP/WS 透传 + 实例亲和",
       "size": [216, 88],
       "sources": [
@@ -185,8 +185,8 @@
       "col": 2,
       "type": "backend",
       "label": "ctl.py 统一入口 + TUI",
-      "sublabel": "doctor / status / tail / explain / smoke",
-      "tag": "同一取数内核 · 事件流 × 台账 × 失效表",
+      "sublabel": "doctor / smoke / tui / design-*",
+      "tag": "同一取数内核 · 事件流 × 台账 × 失效表 · libtv-h3",
       "size": [216, 88],
       "sources": [
         { "path": "ctl.py", "line": 1, "end_line": 20 },

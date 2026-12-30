@@ -14,6 +14,8 @@
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
   `docs/MINIMAX-DESIGN-RESEARCH.md`（§1 调研 / §2 会话绑定）。
 - `docs/LibTV-RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
+- `docs/libtv-technical-architecture.svg` — 三条通路的总览图（唯一进 git 的那份；改结构/入口后同步它的标签，
+  源数据在 `.archify/architecture-libtv-technical-20261228-232315/candidate.json`）
 
 ## 两条通路（只有两条）
 
@@ -38,6 +40,8 @@ MiniMax Design（`127.0.0.1:18188` → 同一批远端）是**独立第三条线
 受管 shim       local-h3/runtime/*/python_embeded/python.exe   = "#!/usr/bin/python3" + runtime/shim.py 全文
 受管 proxy 副本  local-h3/proxy/{proxy,shim}.py                ← LaunchAgent 跑这份，不是仓库那份（TCC）
 上游集群 sidecar  local-h3/shim-upstream.json                   ← 缺省即用内置三实例（8000/8001/8002, vram_free）
+                                                                    填局域网口；公网口是同一实例但大响应慢 2 倍
+                                                                    且无认证暴露，别当默认（DESIGN §8.3）
 节点缓存        local-h3/shim-nodes.json                       ← /object_info 节点名 + 集群指纹 + 24h TTL（0600，H3_NODES_FILE 可隔离）
 亲和表          local-h3/shim-routes.json                      ← prompts/clients/artifacts/assets/graphs + 已回写命名空间（0600）
 任务台账        local-h3/state/tasks/<attemptId>.json（phase / lastProgress* / runtimeGeneration / deliveredAtMs）
@@ -58,6 +62,12 @@ python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → �
 python3 ctl.py snapshot [--src shim,proxy,main,design --since 30m --level warn --events N --inspect N --noise --json]
 python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
                                     #   + n 折叠/展开心跳与高频轮询 + f 切到 design（Design 视图收起 LibTV 明细；有 ERR 则 exit 1）
+                                    #   + d 切「明细页」：全量体检（含 OK/INFO，与页脚计数同源）+ 台账 / comfy job / 端口
+                                    #     终端矮到装不下时底栏给「↕ a-b/c」，↑↓/jk、Home/End、PgUp/PgDn 滚正文（时间线先少显示几条、
+                                    #     钻取窗口保底不丢），别把「按了没反应」当成键位坏了
+                                    #   取数在后台线程（一屏 = 日志尾部 + 体检，首屏最坏几秒），主线程只画最近快照，
+                                    #   体检按 --refresh 复用、锚点按内容指纹缓存、远端失败按退避、日志按游标只读新增字节
+                                    #   （r = 体检类缓存全部作废现跑；--no-cache / H3_CTL_NO_CACHE=1 连日志游标一起绕过）
 python3 ctl.py smoke [--since 3h --attempt N --json]  # --since 默认 3h；要覆盖最近 4h 可显式传 4h
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
                        #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
@@ -80,6 +90,9 @@ python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once
 python3 ctl.py up | down [--shim] | launch [--bundle APP --force --wait SEC] | rollback [--purge …]
                        # launch/start 的 --wait 只等 shim（默认 0 = 不等）；主进程发现窗口约 180 s
 python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻：LaunchAgent RunAtLoad + KeepAlive
+python3 ctl.py design-install-service [--force] | design-uninstall-service
+                       # 第三条线常驻：同一套 TCC 副本规则，服务跑 ~/.hub/plugin-data/comfyui/service/{design_proxy,shim}.py
+                       #   （plist 不钉 --data-dir，安装根运行时解析；没装时 doctor 对第三条线一句都不说）
 ```
 
 `ctl.py start` 另装了一个 macOS 命令 `libtv-h3`（`~/.local/bin/libtv-h3`，参数直接透传给 `start`）；
@@ -87,6 +100,9 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 
 除 `start` 外，写操作都吃 `--dry-run`（打印的就是真正执行的那条命令）与 `--json`（只出计划、不执行）；
 `start` 默认进入 TUI，目前只有 `--dry-run`，没有 `--json`。
+只读观察类（`doctor` / `status` / `tail` / `explain` / `snapshot` / `smoke` / `tui` / `start`）都吃 `--no-cache`：
+锚点指纹、远端退避、体检 TTL、日志游标一律不复用，全部现跑（等价 `H3_CTL_NO_CACHE=1`）——
+要判「到底有没有漂移」就用它，别信同进程里重复跑出来的第二遍。
 
 ## 硬规则（违反 = 破坏运行中的环境，代码里已有断言）
 
@@ -128,6 +144,10 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - 时间戳：两套日志的 `ts` **都是 UTC 带 `Z`**（实测 `main*.log` 里 `+08:00` 出现 0 次），但 `ctl.py` 显示本地钟；
   跨源比较/`--since` 一律先经 `ctl.py _epoch()` 归一，**别拿显示的本地时间当原始 `ts` 去比**（差 8 小时）。
 - 事件只说明「发生过的通信」，不证明产物内容一致；shim 事件必须归属 `host_spawned` 为真的那次 `start`，孤儿事件剔除并报 INFO。
+- 日志读法 = 按 (inode, 字节偏移) 的**游标**只读新增字节，解析结果按文件缓存，`--since` 只在缓存出的事件上现过滤
+  （过滤条件进缓存 = 换窗口读到旧结果的空集）。判据：游标结果必须与「此刻冷读」及改动前实现**逐事件相等**；
+  inode 变 / 文件被换小 / 被删 → 退回冷读。怀疑缓存藏住了真漂移就 `--no-cache`（或 `H3_CTL_NO_CACHE=1`），
+  别给观察层再加第二套缓存。
 
 ## 改动的门禁
 
@@ -135,11 +155,15 @@ python3 ctl.py install-service [--force] | uninstall-service   # 通路 2 常驻
 - 改 `runtime/shim.py` → `python3 ctl.py build`（它负责备份旧部署体、写 shebang+全文、0 running 才 pkill、`verify_patch` 复检）；
   **只改 shim 不用 `--deploy`** —— `--deploy` 是覆盖 app 副本里的 asar，运行中的副本会被闸门拒。
   改完 `shim.py`/`proxy.py` 还要 `python3 ctl.py install-service --force`：通路 2 的 LaunchAgent 跑的是受管副本（TCC）。
-- 任何改动后：7 个测试套件（含第三条线的 `test_design_proxy.py`，它自己用临时目录隔离
-  `HUB_PLUGIN_DATA_DIR`）+ `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
+  第三条线常驻后同理：改 `runtime/design_proxy.py`（或它 `import` 的 `shim.py`）→
+  `python3 ctl.py design-install-service --force`，`doctor` 的「常驻 design 副本 == 工作区」是漂移判据。
+- 任何改动后：8 个测试套件（含观察层 `test_ctl_observability.py`：日志游标必须与「此刻冷读」和改动前那套实现
+  逐事件相等；含第三条线的 `test_design_proxy.py`，它自己用临时目录隔离 `HUB_PLUGIN_DATA_DIR`）
+  + `ctl doctor` 必须绿（`build.sh` 末尾会自动跑测试）。
 - 真跑过一次生成后：`python3 ctl.py smoke --since 4h`（或 `--attempt N`）判定那次，它断言事件链齐全、
   两侧失败码缺席、台账终态、产物不变量（0600/nlink==1/目录内唯一/sha 与 `output.backfilled` 一致）、
-  成片同 sha 回流到项目 resources；只读，**不驱动 GUI** —— 单次
+  成片同 sha 回流到项目 resources；只读，**不驱动 GUI**（判定在 `ctl.py do_smoke()`，
+  别往 `runtime/` 运行体里塞判定）；单次
   `h3-observation-failed{failures:1}` 只有在 attemptId 精确匹配、无 `h3-observation-abandoned`、
   且 attempt 最终 succeeded/delivered 时才降为 WARN；重复失败、failures>1、未交付或其他失败码仍判 ERR
   （见 LibTV-DESIGN §7/§9）；
@@ -196,3 +220,8 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   它读的是主进程对**本机**的 NVIDIA 显存探测（`hostProbe.vramTotalsMib()`），探测只在 `platform==="win32"` 跑，
   Mac 上永远 `void 0` → `reason:"missing"`，跳过的是传给 `prepareLaunch` 的 headroom GiB，启动照常。
   跟 shim 改写 `/system_stats` 那 4 个字段无关（LibTV-DESIGN §7）。
+- 判「远端慢」之前先确认本机**真的在同一局域网**：`ping 10.203.3.52` 的 RTT 应是 <5 ms 量级，实测有次 80 ms
+  （= 当时不在局域网），那一刻做的「局域网口 vs 公网口」对比没有意义。公网口 `121.17.49.99:8000` 是**同一实例**
+  （`vram_free`、`/object_info` 字节数完全一致），ICMP 被过滤（`ping` 100% 丢包）而 HTTP/WS 正常 ——
+  我方 shim/proxy/`ctl` 从不 `ping`，别把「ping 不通」当故障，也别把小请求的抖动当快慢结论；
+  入口快慢只看 MiB 级响应（`/object_info`、`/view`）的吞吐（LibTV-DESIGN §8.3、RESEARCH §7）。

@@ -58,6 +58,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -176,6 +177,128 @@ def anchors_report(targets: list[str]) -> dict:
         return {"error": str(exc)}
 
 
+# 缓存旁路：模块级缓存让 TUI 不必每 10 s 重付 verify_patch、远端探测和日志解析，
+# 但同一个进程里重复跑 doctor（测试、门禁、脚本连调）会互相吃到对方的结果，
+# 真漂移就被藏起来 —— 那正是缓存唯一能造成的危害。H3_CTL_NO_CACHE=1 或 --no-cache 一律绕过。
+_NO_CACHE = False
+
+
+def no_cache() -> bool:
+    return _NO_CACHE or str(os.environ.get("H3_CTL_NO_CACHE", "")).strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+# 一次锚点判定要 spawn verify_patch 并扫 6 个 asar（实测 0.6–2.7 s），可它只在 LibTV 升级
+# 或我方重部署时才会变。TUI 每 10 s 体检一次没必要反复付这笔钱，所以按「被检内容有没有变」
+# 缓存：asar 的 path+sha、工作区 shim.py 与受管 python.exe 的 mtime 进指纹，没变就沿用上次
+# 判定；另有 ANCHOR_TTL 兜底（手改受管副本这类契约外动作不会改上面任何一项）。
+ANCHOR_TTL = 300.0
+_ANCHOR_CACHE: dict = {"key": None, "ts": 0.0, "rows": []}
+
+
+def _stamp(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+        return (path, int(st.st_mtime_ns), st.st_size)
+    except OSError:
+        return (path, 0, 0)
+
+
+def _anchor_key(bs: list[dict]) -> tuple:
+    return (tuple(sorted([(b["asar"], b["sha"] or "") for b in bs]
+                         + [(BUILD_ASAR, sha(BUILD_ASAR) or ""),
+                            (VENDOR_ASAR2, sha(VENDOR_ASAR2) or "")])),
+            tuple(sorted(_stamp(p) for p in glob.glob(MANAGED_EXE))), _stamp(SHIM_SRC))
+
+
+def _anchor_rows(ar: dict, bs: list[dict]) -> list[dict]:
+    """verify_patch 的输出 → 体检行（锚点漂移 + 受管 shim 是否与工作区一致）。"""
+    rows: list[dict] = []
+
+    def add(name: str, level: str, detail: str, hint: str = ""):
+        rows.append({"name": name, "level": level, "detail": detail, "hint": hint})
+
+    labels = {BUILD_ASAR: "仓库产物 build/app.asar.patched", VENDOR_ASAR2: "已安装原版 /Applications"}
+    for b in bs:
+        labels[b["asar"]] = f"副本 {os.path.basename(b['path'])}" + ("（正在跑）" if b["pids"] else "")
+
+    if "targets" not in ar:
+        add("补丁锚点", ERR, f"verify_patch 无法运行：{ar.get('error')}")
+        return rows
+
+    for target, blob in ar["targets"].items():
+        # verify_patch 把「受管 python.exe」锚点附加到每个目标上；那一条由下面单独判，
+        # 否则同一个 DRIFT 会在每个 asar 目标后重复报 6 次（假故障）
+        st = {k: v for k, v in blob["anchors"].items() if not k.startswith("受管 python.exe")}
+        bad = [k for k, v in st.items() if v in ("DRIFT", "AMBIGUOUS", "MISSING-FILE")]
+        patched = sum(1 for v in st.values() if v == "PATCHED")
+        name = labels.get(target, target)
+        if bad:
+            add(f"补丁锚点 :: {name}", ERR, f"漂移 {bad}",
+                "改 patch/patch_asar.py 的锚点（LibTV-DESIGN.md §6）")
+        elif patched == 0:
+            add(f"补丁锚点 :: {name}", INFO, "全部为原版形态（这里本就不该有补丁）")
+        else:
+            add(f"补丁锚点 :: {name}", INFO, f"{len(st)} 项判定，其中 PATCHED={patched}")
+
+    shim_label = [v for blob in ar["targets"].values()
+                  for k, v in blob["anchors"].items() if k.startswith("受管 python.exe")]
+    if shim_label:
+        bad = [s for s in shim_label if s != "OK"]
+        add("受管 shim == runtime/shim.py", ERR if bad else OK,
+            "部署副本与工作区一致" if not bad else f"部署副本过期 {set(bad)}",
+            "python3 ctl.py build（部署 shim + 复检；有 running 任务时它会拒绝）" if bad else "")
+    return rows
+
+
+def anchor_checks(bs: list[dict], force: bool = False) -> list[dict]:
+    """带缓存的锚点判定；`force`（CLI doctor、TUI 按 r）永远重跑。"""
+    key = _anchor_key(bs)
+    now = time.monotonic()
+    c = _ANCHOR_CACHE
+    if not (force or no_cache()) and c["rows"] and c["key"] == key and now - c["ts"] <= ANCHOR_TTL:
+        return [dict(r, cached_s=round(now - c["ts"], 1)) for r in c["rows"]]
+    rows = _anchor_rows(anchors_report([b["asar"] for b in bs] + [BUILD_ASAR, VENDOR_ASAR2]), bs)
+    if not any(r["name"] == "补丁锚点" for r in rows):   # verify_patch 跑挂了别把错误态缓存住
+        c.update(key=key, ts=now, rows=[dict(r) for r in rows])
+    return rows
+
+
+# 远端只读探测（rule 4：只读 /system_stats）。不可达时每次探测都要撞满 timeout（4 s），
+# 三台并行 = 每个体检周期白付 4 s，连着几个周期就是「数据显示得很慢」的主因；
+# 所以失败后退避（5→10→20→40→60 s），成功即清零。退避期间沿用上次失败行并注明重试时间。
+REMOTE_BACKOFF = (5.0, 10.0, 20.0, 40.0, 60.0)
+_REMOTE_CACHE: dict = {"rows": {}, "fail": {}, "until": {}, "last": {}}
+
+
+def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
+    now = time.monotonic()
+    c = _REMOTE_CACHE
+    force = force or no_cache()
+    rows, todo = {}, []
+    for host, port in UPSTREAMS:
+        prev = c["rows"].get(port)
+        if not force and prev is not None and now < c["until"].get(port, 0.0):
+            row = dict(prev)
+            row["cached_s"] = round(now - c["last"].get(port, now), 1)
+            row["retry_in"] = round(c["until"].get(port, now) - now, 1)
+            rows[port] = row
+        else:
+            todo.append((host, port))
+    if todo:
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            for r in ex.map(lambda hp: system_stats(hp[0], hp[1], timeout=timeout), todo):
+                port = r["port"]
+                rows[port] = r
+                c["rows"][port], c["last"][port] = dict(r), now
+                if r["up"]:
+                    c["fail"][port], c["until"][port] = 0, 0.0
+                else:
+                    n = c["fail"][port] = c["fail"].get(port, 0) + 1
+                    c["until"][port] = now + REMOTE_BACKOFF[min(n, len(REMOTE_BACKOFF)) - 1]
+    return [rows[p] for _, p in UPSTREAMS]
+
+
 def task_rows(limit: int = 6) -> list[dict]:
     rows = []
     for p in glob.glob(os.path.join(TASKS, "*.json")):
@@ -233,7 +356,7 @@ def running_tasks(rows: list[dict] | None = None) -> list[dict]:
             if (r.get("phase") or "") not in TERMINAL]
 
 
-def doctor() -> tuple[list[dict], dict]:
+def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict], dict]:
     checks: list[dict] = []
 
     def add(name: str, level: str, detail: str, hint: str = ""):
@@ -241,28 +364,8 @@ def doctor() -> tuple[list[dict], dict]:
 
     bs = bundles()
     active = active_bundle(bs)
-    labels = {BUILD_ASAR: "仓库产物 build/app.asar.patched", VENDOR_ASAR2: "已安装原版 /Applications"}
-    for b in bs:
-        labels[b["asar"]] = f"副本 {os.path.basename(b['path'])}" + ("（正在跑）" if b["pids"] else "")
-
-    ar = anchors_report([b["asar"] for b in bs] + [BUILD_ASAR, VENDOR_ASAR2])
-    if "targets" not in ar:
-        add("补丁锚点", ERR, f"verify_patch 无法运行：{ar.get('error')}")
-    else:
-        for target, blob in ar["targets"].items():
-            # verify_patch 把「受管 python.exe」锚点附加到每个目标上；那一条由下面单独判，
-            # 否则同一个 DRIFT 会在每个 asar 目标后重复报 6 次（假故障）
-            st = {k: v for k, v in blob["anchors"].items() if not k.startswith("受管 python.exe")}
-            bad = [k for k, v in st.items() if v in ("DRIFT", "AMBIGUOUS", "MISSING-FILE")]
-            patched = sum(1 for v in st.values() if v == "PATCHED")
-            name = labels.get(target, target)
-            if bad:
-                add(f"补丁锚点 :: {name}", ERR, f"漂移 {bad}",
-                    "改 patch/patch_asar.py 的锚点（LibTV-DESIGN.md §6）")
-            elif patched == 0:
-                add(f"补丁锚点 :: {name}", INFO, "全部为原版形态（这里本就不该有补丁）")
-            else:
-                add(f"补丁锚点 :: {name}", INFO, f"{len(st)} 项判定，其中 PATCHED={patched}")
+    # 锚点判定按内容指纹缓存：没变就沿用上次结果，别在每个体检周期 spawn verify_patch
+    checks.extend(anchor_checks(bs, force=force))
 
     if not bs:
         add("补丁副本", ERR, "/tmp 下没有 LibTV-*.app 副本", "python3 ctl.py build --deploy --seed")
@@ -301,14 +404,6 @@ def doctor() -> tuple[list[dict], dict]:
         add("副本可执行", ERR, "、".join(os.path.basename(b["path"]) for b in exe_missing) + " 缺主程序二进制",
             "./patch/build.sh --seed-bundle 重建")
 
-    shim_label = [v for blob in (ar.get("targets") or {}).values()
-                  for k, v in blob["anchors"].items() if k.startswith("受管 python.exe")]
-    if shim_label:
-        bad = [s for s in shim_label if s != "OK"]
-        add("受管 shim == runtime/shim.py", ERR if bad else OK,
-            "部署副本与工作区一致" if not bad else f"部署副本过期 {set(bad)}",
-            "python3 ctl.py build（部署 shim + 复检；有 running 任务时它会拒绝）" if bad else "")
-
     alive = [p for p in LISTEN_PORTS if port_open(p)]
     if len(alive) == len(LISTEN_PORTS):
         add("通路 2 转发器", OK, f"127.0.0.1:{alive} 全部在听（models 族可用）")
@@ -343,12 +438,25 @@ def doctor() -> tuple[list[dict], dict]:
             "python3 ctl.py design-install-service --force（重写副本并重新 bootstrap）"
             if dsvc["drift"] else "")
 
+    # 客户端升级的第 365 天：安装态还钉在旧 bundle 上，但 18188 照样应答 ——
+    # 不比对就会把「健康」读错，所以只要状态根有 current.json 就报这一行。
+    if os.path.isfile(os.path.join(DESIGN_DATA_DIR, "backend", "current.json")):
+        dst = design_bundle_state()
+        bad = dst["drift"] or dst["bundle"] is None
+        add("Design 安装态 == app bundle", WARN if bad else OK,
+            dst["note"] or "/".join(dst["bundle"]) +
+            ("（我方预置）" if dst["managedBy"] == design_proxy.MARKER else "（官方安装态）"),
+            "" if not bad else
+            ("确认 /Applications/MiniMax Design.app 的 hub/backend-bundle.json 还在、形状没改"
+             if dst["bundle"] is None else
+             "python3 ctl.py design-down --purge-state && python3 ctl.py design-up"
+             "（会短暂停 18188），再 design-models status-all 看 pins 漂移"))
+
     ok, detail = background_key()
     add("comfy-cli background 键", OK if ok else ERR, detail,
         "" if ok else f"应为 background = ({EXPECTED_BACKGROUND[0]}, {EXPECTED_BACKGROUND[1]}, 1)")
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
+    ups = remote_probe(timeout=probe_timeout, force=force)
     for u in ups:
         if u["up"]:
             free = min((g["vram_free_gb"] for g in u["gpus"]), default=0.0)
@@ -357,7 +465,10 @@ def doctor() -> tuple[list[dict], dict]:
                 f"{u['version']} · {gpu_line(u)}",
                 "显存吃紧：两条通路同时提交会互相排队（3 张 4090）" if tight else "")
         else:
-            add(f"远端 {u['port']}", ERR, u["error"], "集群/端口不通；别用 launch_comfyui 去'修'")
+            backoff = (f"（{int(u['cached_s'])}s 前的失败，{int(u['retry_in'])}s 后重试）"
+                       if "cached_s" in u else "")
+            add(f"远端 {u['port']}", ERR, f"{u['error']}{backoff}",
+                "集群/端口不通；别用 launch_comfyui 去'修'")
 
     rows = task_rows(limit=200)
     running = running_tasks(rows)
@@ -365,18 +476,19 @@ def doctor() -> tuple[list[dict], dict]:
         f"{len(running)} 个 running / 共 {len(rows)} 个 attempt",
         "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else "")
 
-    return checks, {"upstreams": ups, "recent": rows[:6], "running": running}
+    return checks, {"upstreams": ups, "recent": rows[:6], "running": running, "bundles": bs}
 
 
-def status(ups: list | None = None) -> dict:
-    bs = bundles()
+def status(ups: list | None = None, bs: list | None = None,
+           attempts: list | None = None) -> dict:
+    bs = bundles() if bs is None else bs              # 一屏里 doctor 已经发现过副本，别重复扫 + 重复 sha
     procs = {
         "LibTV(补丁副本)": pgrep(r"/private/tmp/LibTV-[^/]+\.app/Contents/MacOS/LibTV"),
         "shim(主程序子进程)": pgrep("python_embeded/python.exe"),
         "proxy.py": proxy_pids(),  # 仓库与受管服务副本；别匹配 design_proxy.py 或其他项目
     }
     ports = {p: listening_pids(p) for p in LISTEN_PORTS}
-    rows = task_rows()
+    rows = task_rows() if attempts is None else attempts
     jobs = []
     for p in sorted(glob.glob(os.path.join(COMFY_CLI_HOME, "jobs", "*.json")),
                     key=os.path.getmtime, reverse=True)[:4]:
@@ -470,17 +582,108 @@ def sources(want: list[str]) -> dict[str, list[str]]:
     return out
 
 
-def read_tail(path: str, max_bytes: int = 3_000_000) -> list[str]:
-    """只读文件尾部：main*.log 单个 5 MB、共 47 MB，全量 parse 会让 tail 自己变成瓶颈。"""
+# 只读文件尾部：main*.log 单个 5 MB、共 47 MB，全量 parse 会让 tail 自己变成瓶颈。
+# 但「读多少」跟「窗口里有几条新事件」完全脱钩：实测每 tick 读 14 个文件 / 33 MB / 27k 行，
+# 30 min 窗口最后只剩几百条 —— 于是按文件记游标（inode + 已消费到的偏移），
+# 只读上次没读过的字节、解析结果留在内存里，--since 只在缓存出的事件上现过滤（不进缓存，
+# 否则换窗口会读到旧结果的空集）。判据：游标结果必须与冷读全量逐事件相等。
+TAIL_MAX_BYTES = 3_000_000
+TAIL_KEEP_S = 600.0
+TAIL_MAX_FILES = 32
+_TAIL_CACHE: dict = {}
+
+
+def _line_event(chunk: bytes, name: str) -> dict | None:
+    """一行 → 事件 dict（带 _t/_file），或 None（非 JSON、半行、主进程白名单外）。"""
+    text = chunk.decode("utf-8", "replace").strip()
+    if not text.startswith("{"):
+        return None                                    # stderr 兜底行 / 半行
     try:
-        size = os.path.getsize(path)
+        d = json.loads(text)
+    except ValueError:
+        return None
+    if d.get("src") == "main":
+        s, m = str(d.get("scope", "")), str(d.get("msg", ""))
+        if not any(s.startswith(p) for p in MAIN_SCOPES) and not any(k in m for k in MAIN_MSGS):
+            return None
+    d["_t"] = _epoch(d.get("ts"))
+    d["_file"] = name
+    return d
+
+
+def _scan_tail(path: str, size: int, max_bytes: int, from_off: int | None) -> tuple[list, int]:
+    """[起点, size) 的字节 → [(行起始偏移, 事件)]，加上「已完整消费到的偏移」。
+
+    from_off=None 是冷读：只取尾部 max_bytes 窗口，窗口开头那半行照旧丢掉。
+    没换行结尾的最后一行不解析（下次 append 再读），免得把半行当成一行。
+    """
+    pos = max(0, size - max_bytes) if from_off is None else from_off
+    drop_first = from_off is None and pos > 0
+    try:
         with open(path, "rb") as fh:
-            if size > max_bytes:
-                fh.seek(size - max_bytes)
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-        return lines[1:] if size > max_bytes else lines   # 截断窗口时丢掉半行
+            fh.seek(pos)
+            data = fh.read(size - pos)
     except OSError:
+        return [], pos
+    end = pos + len(data)
+    consumed = end
+    if data and not data.endswith(b"\n"):
+        nl = data.rfind(b"\n")
+        consumed = pos + nl + 1 if nl >= 0 else pos
+    rows: list = []
+    off = pos
+    for i, chunk in enumerate(data.split(b"\n")):
+        line_end = off + len(chunk)
+        if not (i == 0 and drop_first) and line_end < consumed:
+            ev = _line_event(chunk, os.path.basename(path))
+            if ev is not None:
+                rows.append((off, ev))
+        off = line_end + 1
+    return rows, consumed
+
+
+def tail_events(path: str, max_bytes: int = TAIL_MAX_BYTES) -> list[dict]:
+    """一个日志文件尾部窗口里的全部事件（未过 --since）；同一份内容第二次调用不再读盘。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        _TAIL_CACHE.pop(path, None)
         return []
+    ent = None if no_cache() else _TAIL_CACHE.get(path)
+    if ent is not None and (ent["ino"] != st.st_ino or ent["consumed"] > st.st_size
+                            or max_bytes > ent["cap"]):
+        ent = None                       # 换 inode / 被截断 / 要更宽的窗口 → 退回冷读
+    if ent is None:
+        new, consumed = _scan_tail(path, st.st_size, max_bytes, None)
+        if no_cache():
+            return [e for _, e in new]
+        ent = {"ino": st.st_ino, "consumed": consumed, "rows": [], "cap": max_bytes, "used": 0.0}
+        _TAIL_CACHE[path] = ent
+    elif st.st_size > ent["consumed"]:
+        new, consumed = _scan_tail(path, st.st_size, max_bytes, ent["consumed"])
+        ent["consumed"] = consumed
+    else:
+        new = []
+    # 窗口边界用「行起始偏移」判，跟冷读 seek 到 size-max_bytes 同一条线：
+    # seek 点 > 0 时那半行一定被丢（起始偏移 <= seek 点），seek 点 == 0 时整行都留。
+    floor = st.st_size - max_bytes
+    ent["rows"] = [(o, e) for o, e in ent["rows"] if floor <= 0 or o > floor]
+    ent["rows"].extend(new)
+    now = time.monotonic()
+    ent["used"] = now
+    if len(_TAIL_CACHE) > TAIL_MAX_FILES:              # 轮转掉的旧日志别再占着内存
+        for p in [p for p, e in _TAIL_CACHE.items()
+                  if now - e["used"] > TAIL_KEEP_S or not os.path.exists(p)]:
+            _TAIL_CACHE.pop(p, None)
+    return [e for _, e in ent["rows"]]
+
+
+def clear_caches() -> None:
+    """作废全部模块级缓存（--no-cache / H3_CTL_NO_CACHE=1，或改了日志目录后自测）。"""
+    _ANCHOR_CACHE.update(key=None, ts=0.0, rows=[])
+    _REMOTE_CACHE.update(rows={}, fail={}, until={}, last={})
+    _HEALTH_CACHE.update(ts=0.0, checks=[], extra={})
+    _TAIL_CACHE.clear()
 
 
 def _epoch(ts) -> float:
@@ -502,27 +705,14 @@ def _epoch(ts) -> float:
 
 
 def parse_events(files: list[str], cutoff: str = "") -> list[dict]:
+    """按 source→files 的顺序合流再排序；返回的是缓存里那批 dict，调用方别就地改。"""
     evs = []
     cut = _epoch(cutoff) if cutoff else 0.0
     for f in files:
-        for line in read_tail(f):
-            line = line.strip()
-            if not line.startswith("{"):
-                continue                                    # stderr 兜底行 / 半行
-            try:
-                d = json.loads(line)
-            except ValueError:
+        for e in tail_events(f):
+            if cut and e["_t"] < cut:
                 continue
-            t = _epoch(d.get("ts"))
-            if cut and t < cut:
-                continue
-            if d.get("src") == "main":
-                s, m = str(d.get("scope", "")), str(d.get("msg", ""))
-                if not any(s.startswith(p) for p in MAIN_SCOPES) and not any(k in m for k in MAIN_MSGS):
-                    continue
-            d["_file"] = os.path.basename(f)
-            d["_t"] = t
-            evs.append(d)
+            evs.append(e)
     evs.sort(key=lambda d: (d["_t"], d.get("seq", 0)))
     return evs
 
@@ -1646,6 +1836,24 @@ LV_ORDER = {OK: 0, INFO: 1, WARN: 2, ERR: 3}
 # 两条通路 emitter 的心跳间隔（shim 30 s、proxy 60 s，实测值）；超过 3 个周期没心跳才算 ⚠
 HB_EVERY = {"shim": 30.0, "proxy": 60.0}
 
+# 正文里真的画出来的体检项（按 name 前缀，与 render() 的 pick 调用一一对应；
+# 「远端 」族另在远端段以显存条 + ⚠ 吃紧 呈现）。底栏的「体检 N ERR / N WARN」统计的是
+# doctor 的全部判定，没画出来的那些一旦变 WARN/ERR，屏幕上会只剩一个找不到北的数字 ——
+# render() 据此把它们补成摘要行。
+TUI_DRAWN_CHECKS = ("当前承载补丁的副本", "产物 == 运行副本", "受管 shim",
+                    "通路 2 转发器", "通路 2 常驻服务", "远端 ")
+
+# 终端几行都别让钻取消失：正文至少留 MIN_BODY 行（页眉 + 三盏灯足够认脸），
+# 钻取窗口最多 DRILL_H 行；FOOT = 常驻的「分隔线 + 页脚 + 空行」。
+MIN_BODY, DRILL_H, FOOT = 6, 11, 3
+
+
+def undrawn_warns(checks: list[dict]) -> list[dict]:
+    """级别 ≥WARN 而正文没画的体检项（按 doctor 原序，别在展示层重排严重度）。"""
+    return [c for c in checks
+            if c["level"] in (WARN, ERR)
+            and not any(c["name"].startswith(p) for p in TUI_DRAWN_CHECKS)]
+
 
 def pick(checks: list[dict], prefix: str) -> dict:
     for c in checks:
@@ -1711,20 +1919,20 @@ def is_noise_event(e: dict) -> bool:
                  or any(path.startswith(p) for p in DESIGN_QUIET_PREFIXES)))
 
 
-_HEALTH_CACHE = {"ts": 0.0, "checks": [], "upstreams": []}
+_HEALTH_CACHE = {"ts": 0.0, "checks": [], "extra": {}}
 
 
 def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, float]:
-    """TUI 专用：锚点校验/服务状态/远端探测不必每 10 s 全跑；任务台账仍每次重读。"""
+    """TUI 专用：整份体检按 ttl 缓存；锚点与远端探测另有更细的失效判据（指纹 / 退避）。"""
     now = time.monotonic()
+    force = force or no_cache()
     age = now - _HEALTH_CACHE["ts"]
     if not force and _HEALTH_CACHE["checks"] and age <= ttl:
-        checks = [c for c in _HEALTH_CACHE["checks"] if c["name"] != "正在生成的任务"]
-        ups = _HEALTH_CACHE["upstreams"]
+        checks = _HEALTH_CACHE["checks"]
+        extra = _HEALTH_CACHE["extra"]
     else:
-        checks, extra = doctor()
-        ups = extra["upstreams"]
-        _HEALTH_CACHE.update(ts=now, checks=checks, upstreams=ups)
+        checks, extra = doctor(force=force)
+        _HEALTH_CACHE.update(ts=now, checks=checks, extra=extra)
         age = 0.0
     checks = [c for c in checks if c["name"] != "正在生成的任务"]
     rows = task_rows(limit=200)
@@ -1733,7 +1941,8 @@ def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, fl
                    "level": INFO if running else OK,
                    "detail": f"{len(running)} 个 running / 共 {len(rows)} 个 attempt",
                    "hint": "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else ""})
-    return checks, {"upstreams": ups, "recent": rows[:6], "running": running}, age
+    return checks, {"upstreams": extra["upstreams"], "bundles": extra.get("bundles"),
+                    "recent": rows[:6], "running": running}, age
 
 
 def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
@@ -1744,13 +1953,17 @@ def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
         checks, extra, health_age = doctor_cached(health_ttl, force_health)
     else:
         checks, extra = doctor()
-    st = status(ups=extra["upstreams"])          # 远端只读一次（rule 4）
+    st = status(ups=extra["upstreams"], bs=extra.get("bundles"),   # 一屏只跑一次副本发现 / 台账读取 / 远端探测
+                attempts=extra.get("recent"))
     # 灯必须常亮：shim/proxy 两条流始终解析给心跳用，不受 --src / --level 过滤影响，
     # 否则「只看 main」会让 shim 灯变成「没证据」，看起来像挂了。
     files = sources(sorted(set(("shim", "proxy")) | set(want)))
     since_ts = since_iso(since)
-    hb_evs = parse_events([f for k in ("shim", "proxy") for f in files.get(k, [])], since_ts)
-    all_evs = parse_events([f for k in want for f in files.get(k, [])], since_ts)
+    # 每个源只解析一遍：shim/proxy 既供心跳又进时间线，解析两遍等于每 tick 多读多解一遍日志尾部
+    parsed = {k: parse_events(files.get(k, []), since_ts) for k in files}
+    key = lambda e: (e.get("_t", 0.0), e.get("seq", 0))
+    hb_evs = sorted([e for k in ("shim", "proxy") for e in parsed.get(k, [])], key=key)
+    all_evs = sorted([e for k in want for e in parsed.get(k, [])], key=key)
     window_err = sum(1 for e in all_evs if str(e.get("lvl")) == "error")
     window_warn = sum(1 for e in all_evs if str(e.get("lvl")) == "warn")
     evs = all_evs
@@ -1786,15 +1999,88 @@ def view_health(s: dict, design_only: bool) -> tuple[int, int, int, int]:
     return err, warn, ltv_err, ltv_warn
 
 
+def check_line(c: dict, w: int, pad_to: int = 30) -> list[str]:
+    """一条体检判定（+ hint 另起一行）。摘要页与明细页共用，别写出两种文案。"""
+    out = [cut(f" {MARK[c['level']]} {pad(c['name'], pad_to)} {c['detail']}", w)]
+    if c.get("hint"):
+        out.append(cut(f"   ↳ {c['hint']}", w))
+    return out
+
+
 def drill_json_lines(e: dict, width: int) -> list[str]:
     blob = json.dumps(e, ensure_ascii=False)
     return [("  ↳ " if i == 0 else "     ") + ln
             for i, ln in enumerate(wrap(blob, max(10, width)))]
 
 
+def design_block(d: dict, w: int) -> list[str]:
+    """Design 视图的状态明细：它就是那一页的「三盏灯」，所以留在主屏。"""
+    rt = d.get("routes") or {}
+    out = ["Design 通路（独立产品线；不使用 LibTV attempt 台账）"]
+    if d.get("responding"):
+        ownership = "我方反代" if d.get("managed") else "非我方托管状态"
+        out.append(cut(f" {MARK[OK if d.get('managed') else WARN]} 18188 响应正常"
+                       f" · pid {','.join(map(str, d.get('pids') or [])) or '—'} · {ownership}", w))
+    else:
+        out.append(cut(f" {MARK[INFO]} 18188 未运行 · python3 ctl.py design-up 启动"
+                       "（不随 libtv-h3 自动启动）", w))
+    out.append(cut(f" backend  {d.get('version') or '—'} / {d.get('buildId') or '—'}"
+                   f" · managedBy={d.get('managedBy') or '—'}", w))
+    out.append(cut(f" 亲和     clients={rt.get('clients', 0)} prompts={rt.get('prompts', 0)}"
+                   f" files={rt.get('files', 0)} names={rt.get('names', 0)}"
+                   f" · last={rt.get('last') or '—'}", w))
+    if rt.get("exists") and rt.get("savedAt"):
+        saved = time.strftime("%H:%M:%S", time.localtime(rt["savedAt"] / 1000))
+        route_state = f"已持久化 · 最近保存 {saved}"
+    else:
+        route_state = "尚未生成 router-routes.json（处理请求后出现）"
+    out.append(cut(f" 路由     {route_state}", w))
+    data_dir = str(d.get("dataDir") or "~/.hub/plugin-data/comfyui")
+    data_dir = data_dir.replace(os.path.expanduser("~"), "~", 1)
+    out.append(cut(f" 数据目录 {data_dir} · 日志 design-proxy.jsonl", w))
+    return out
+
+
+def ledger(s: dict, w: int) -> list[str]:
+    """通路 1 台账 + 通路 2 comfy job + 端口：两条线的明细都归明细页（d）。"""
+    st = s["status"]
+    recent = s["extra"]["recent"][:5]
+    left = [f"通路 1 台账（最近 {len(recent)} attempt）"]
+    for r in recent:
+        phase = str(r.get("phase"))
+        if r.get("delivered"):
+            pct = "100%"
+            mark = "✓"
+        elif phase == "succeeded":
+            pct = "待交付"
+            mark = "…"
+        else:
+            pct = f"{r.get('progress')}%"
+            mark = "✗" if phase in ("failed", "interrupted", "cancelled", "canceled") else "—"
+        left.append(f" #{r.get('ordinal'):<3} {phase:<10} {str(r.get('terminalReason')):<12}"
+                    f" {pad(pct, 5)} {mark}")
+    left.append(f" running: {len(s['extra']['running'])}")
+    right = ["通路 2 comfy job"]
+    for j in st["comfy_jobs"][:5]:
+        right.append(f" {str(j['status']):<10} {j['host']}:{j['port']} out={j['outputs']}")
+    col = max(46, w // 2)
+    out = []
+    for i in range(max(len(left), len(right))):
+        a = pad(left[i] if i < len(left) else "", col)
+        out.append(cut(a + (right[i] if i < len(right) else ""), w))
+    out.append(cut("端口 " + " ".join(f"{p}:{','.join(map(str, v)) or '—'}"
+                                     for p, v in st["ports"].items()), w))
+    return out
+
+
 def render(s: dict, width: int = 100, drill: int = 0,
-           drill_scroll: int = 0, drill_height: int = 0) -> list[str]:
-    """一屏。drill=N 展开第 N 条；drill_height>0 时只画该高度的可滚动窗口。"""
+           drill_scroll: int = 0, drill_height: int = 0, page: str = "ops") -> list[str]:
+    """一屏。page="ops" = 状态 + 时间线（可钻取）；page="health" = 全量体检 + 台账明细。
+
+    分两页是为了把高度让给时间线：状态区固定 ~20 行时，h=40 的终端只剩 8 条事件，
+    而时间线恰恰是排查时信息量最大的那一段。判定仍只在 screen()/doctor() 里算，
+    这里只决定「哪一页画什么」。
+    """
     checks, st, evs = s["checks"], s["status"], s["events"]
     design_only = s["want"] == ["design"]
     err, warn, ltv_err, ltv_warn = view_health(s, design_only)
@@ -1867,79 +2153,47 @@ def render(s: dict, width: int = 100, drill: int = 0,
                            f"pid {d.get('pid') or '—'} · base={d.get('base') or '?'} · {who}", w))
         else:
             out.append(cut(f" {MARK[INFO]} Design 18188  没在跑（独立产品线，ctl design-up 起）", w))
+        # 底栏计数覆盖了 doctor 的全部判定，正文只画其中几项 —— 差额必须显式列出，
+        # 否则「1 WARN」会变成一个在屏幕上无从对应的事实（判据与文案仍归 doctor）。
+        misses = undrawn_warns(checks)
+        if misses:
+            out.append(cut("体检告警（正文没画的；按 d 看全量）", w))
+            for c in misses:
+                out.extend(check_line(c, w))
 
-    out.append("─" * w)
-    if design_only:
-        rt = d.get("routes") or {}
-        out.append("Design 通路（独立产品线；不使用 LibTV attempt 台账）")
-        if d.get("responding"):
-            ownership = "我方反代" if d.get("managed") else "非我方托管状态"
-            out.append(cut(f" {MARK[OK if d.get('managed') else WARN]} 18188 响应正常"
-                           f" · pid {','.join(map(str, d.get('pids') or [])) or '—'} · {ownership}", w))
-        else:
-            out.append(cut(f" {MARK[INFO]} 18188 未运行 · python3 ctl.py design-up 启动"
-                           "（不随 libtv-h3 自动启动）", w))
-        out.append(cut(f" backend  {d.get('version') or '—'} / {d.get('buildId') or '—'}"
-                       f" · managedBy={d.get('managedBy') or '—'}", w))
-        out.append(cut(f" 亲和     clients={rt.get('clients', 0)} prompts={rt.get('prompts', 0)}"
-                       f" files={rt.get('files', 0)} names={rt.get('names', 0)}"
-                       f" · last={rt.get('last') or '—'}", w))
-        if rt.get("exists") and rt.get("savedAt"):
-            saved = time.strftime("%H:%M:%S", time.localtime(rt["savedAt"] / 1000))
-            route_state = f"已持久化 · 最近保存 {saved}"
-        else:
-            route_state = "尚未生成 router-routes.json（处理请求后出现）"
-        out.append(cut(f" 路由     {route_state}", w))
-        data_dir = str(d.get("dataDir") or "~/.hub/plugin-data/comfyui")
-        data_dir = data_dir.replace(os.path.expanduser("~"), "~", 1)
-        out.append(cut(f" 数据目录 {data_dir} · 日志 design-proxy.jsonl", w))
-    else:
-        recent = s["extra"]["recent"][:5]
-        left = [f"通路 1 台账（最近 {len(recent)} attempt）"]
-        for r in recent:
-            phase = str(r.get("phase"))
-            if r.get("delivered"):
-                pct = "100%"
-                mark = "✓"
-            elif phase == "succeeded":
-                pct = "待交付"
-                mark = "…"
-            else:
-                pct = f"{r.get('progress')}%"
-                mark = "✗" if phase in ("failed", "interrupted", "cancelled", "canceled") else "—"
-            left.append(f" #{r.get('ordinal'):<3} {phase:<10} {str(r.get('terminalReason')):<12}"
-                        f" {pad(pct, 5)} {mark}")
-        left.append(f" running: {len(s['extra']['running'])}")
-        right = ["通路 2 comfy job"]
-        for j in st["comfy_jobs"][:5]:
-            right.append(f" {str(j['status']):<10} {j['host']}:{j['port']} out={j['outputs']}")
-        col = max(46, w // 2)
-        for i in range(max(len(left), len(right))):
-            a = pad(left[i] if i < len(left) else "", col)
-            out.append(cut(a + (right[i] if i < len(right) else ""), w))
-        out.append(cut("端口 " + " ".join(f"{p}:{','.join(map(str, v)) or '—'}"
-                                         for p, v in st["ports"].items()), w))
+    # 明细页（d）：全量体检 + 台账/端口。主屏不放这些，把高度让给时间线。
+    if page == "health":
+        out.append("─" * w)
+        out.append(cut(f"体检全部判定（{len(checks)} 项 · 与页脚计数同源；判据只在 doctor）", w))
+        for c in checks:
+            out.extend(check_line(c, w))
+        out.append("─" * w)
+        out.extend(ledger(s, w))
+    elif design_only:
+        out.append("─" * w)
+        out.extend(design_block(d, w))
 
-    tl = evs[-s["ev_max"]:][::-1]
-    out.append("─" * w)
-    title = (f"时间线（{s['since']} · {'+'.join(s['want'])}"
-             f"{' · ≥' + s['level'] if s['level'] else ''}")
-    if s.get("hidden_noise"):
-        title += f" · 折叠高频/连接 {s['hidden_noise']}"
-    out.append(cut(title + f" · 可见 {len(evs)} / 显示 {len(tl)}）", w))
-    for i, e in enumerate(tl, 1):
-        out.append(cut(f" {i:>2} {fmt_event(e, width=max(24, w - 6))}", w))
-    if drill and 1 <= drill <= len(tl):
-        dlines = drill_json_lines(tl[drill - 1], max(10, w - 6))
-        if drill_height > 0:
-            viewport = max(1, drill_height - 1)
-            start = max(0, min(drill_scroll, max(0, len(dlines) - viewport)))
-            end = min(len(dlines), start + viewport)
-            out.append(cut(f"  ↳ #{drill} JSON {start + 1}-{end}/{len(dlines)}"
-                           " · ↑↓/jk 滚动 · Esc 收起", w))
-            dlines = dlines[start:end]
-        for ln in dlines:
-            out.append(cut(ln, w))
+    if page != "health":
+        tl = evs[-s["ev_max"]:][::-1]
+        out.append("─" * w)
+        title = (f"时间线（{s['since']} · {'+'.join(s['want'])}"
+                 f"{' · ≥' + s['level'] if s['level'] else ''}")
+        if s.get("hidden_noise"):
+            title += f" · 折叠高频/连接 {s['hidden_noise']}"
+        out.append(cut(title + f" · 可见 {len(evs)} / 显示 {len(tl)}）", w))
+        for i, e in enumerate(tl, 1):
+            out.append(cut(f" {i:>2} {fmt_event(e, width=max(24, w - 6))}", w))
+        if drill and 1 <= drill <= len(tl):
+            dlines = drill_json_lines(tl[drill - 1], max(10, w - 6))
+            if drill_height > 0:
+                viewport = max(1, drill_height - 1)
+                start = max(0, min(drill_scroll, max(0, len(dlines) - viewport)))
+                end = min(len(dlines), start + viewport)
+                out.append(cut(f"  ↳ #{drill} JSON {start + 1}-{end}/{len(dlines)}"
+                               " · ↑↓/jk 滚动 · Esc 收起", w))
+                dlines = dlines[start:end]
+            for ln in dlines:
+                out.append(cut(ln, w))
     out.append("─" * w)
     if design_only:
         foot = "Design 独立产品线 · 不使用 LibTV attempt 台账"
@@ -1985,10 +2239,11 @@ def do_tui(args) -> int:
     want = re.split(r"[,\s]+", args.src)
     ev_max, level, noise = args.events, args.level, bool(getattr(args, "noise", False))
     drill = drill_scroll = 0
+    page, top = "ops", 0                    # ops = 状态 + 时间线；health = 全量体检 + 台账明细
     order = [["shim", "proxy", "main"], ["design"], ["shim"], ["proxy"], ["main"]]
 
     def loop(stdscr):
-        nonlocal want, ev_max, level, drill, drill_scroll, noise
+        nonlocal want, ev_max, level, drill, drill_scroll, noise, page, top
         stdscr.keypad(True)
         try:
             curses.curs_set(0)               # 有些 pty（`script`、TERM=dumb）不支持隐藏光标
@@ -2021,54 +2276,87 @@ def do_tui(args) -> int:
                 return curses.color_pair(1)
             return 0
 
+        # 取数搬进后台线程：一屏要读 30 MB 日志尾部、还要跑体检（实测 0.9–8.2 s，远端不可达
+        # 时更久）。同步做就是把画面按在那里、按键只进缓冲 —— 那正是「数据显示得慢」。
+        # 现在主线程只画最近一份快照，取数按 refresh 节奏自己跑，按键（r/f/w/n）直接把它叫醒。
+        refresh_every = max(2, args.refresh)
+        lock = threading.Lock()
+        # want/level/noise/ev_max 走闭包（取数时现读）；这里只放「连体检缓存也作废」的请求
+        ui = {"force_health": True}
+        latest: dict = {"s": None, "busy": True, "err": ""}
+        stop, wake = threading.Event(), threading.Event()
+
+        def fetch_once() -> None:
+            with lock:
+                force_health = ui["force_health"]
+                ui["force_health"] = False
+                latest["busy"] = True          # 别只让第一帧知道自己还在取数
+            try:
+                snap = screen(args.since, tuple(want), ev_max, level, noise,
+                              health_ttl=float(refresh_every), force_health=force_health)
+            except Exception as exc:                       # noqa: BLE001 - 取数崩了别把界面带走
+                with lock:
+                    latest.update(busy=False, err=f"取数失败：{type(exc).__name__}: {exc}")
+                return
+            with lock:
+                latest.update(s=snap, busy=False, err="")
+
+        def worker() -> None:
+            while not stop.is_set():
+                fetch_once()
+                if wake.wait(refresh_every):               # 到点，或被按键提前叫醒
+                    wake.clear()
+
+        threading.Thread(target=worker, name="h3-tui-fetch", daemon=True).start()
+
         s = None
-        force = True
-        force_health = False
-        last_refresh = 0.0
         while True:
             h, wd = stdscr.getmaxyx()
-            refresh_every = max(2, args.refresh)
-            now = time.monotonic()
-            if force or s is None or now - last_refresh >= refresh_every:
-                # 取数可能要几秒：先把「刷新中」放到右下角，别让人以为按键失灵
+            with lock:
+                s, busy, fetch_err = latest["s"], latest["busy"], latest["err"]
+            if s is None:                                  # 第一屏还在取数：别画半屏空白
+                stdscr.erase()
                 try:
-                    notice = cut("刷新中…", wd - 1)
-                    x = max(0, wd - 1 - cells(notice))
-                    stdscr.addstr(h - 1, x, notice, curses.A_REVERSE)
-                    stdscr.refresh()
+                    stdscr.addstr(0, 0, cut("取数中…（体检 + 日志尾部；按 q 退出）", wd - 1))
+                    if fetch_err:
+                        stdscr.addstr(1, 0, cut(fetch_err, wd - 1), attr_for("✗"))
                 except curses.error:
                     pass
-                s = screen(args.since, tuple(want), ev_max, level, noise,
-                           health_ttl=15.0, force_health=force_health)
-                last_refresh = time.monotonic()
-                force = force_health = False
+                stdscr.timeout(200)
+                if stdscr.getch() in (ord("q"), 27):
+                    stop.set()
+                    wake.set()
+                    return 0
+                continue
 
             # 屏幕不够高就先少画时间线；钻取 JSON 使用剩余高度，并在窗口内滚动。
+            # 先给时间线让路（状态区行数固定，事件才是排查时要看的东西）；
+            # ev_max 砍到底还装不下就整段可滚 —— 页脚常驻，不静默截断。
             body_h = max(1, h - 2)
             s["ev_max"] = ev_max
             for _ in range(6):
-                base = render(s, wd - 1, 0)
-                if len(base) <= body_h or s["ev_max"] <= 2:
+                base = render(s, wd - 1, 0, 0, 0, page)
+                if page != "ops" or len(base) <= body_h or s["ev_max"] <= 2:
                     break
                 s["ev_max"] = max(2, s["ev_max"] - (len(base) - body_h))
-            show_drill, drill_height = drill, 0
-            if drill:
-                available = body_h - len(base)
-                if available > 0:
-                    drill_height = available
-                else:
-                    drill = drill_scroll = 0
-                    show_drill = 0
+
+            # 钻取窗口优先占位：原先「没有剩余高度就把钻取丢掉」在短终端里表现为
+            # 按 1-0 没反应。现在正文保底 MIN_BODY 行，其余给钻取，正文不够就滚。
+            show_drill = drill if page == "ops" else 0
+            drill_height = 0
             if show_drill:
                 tl = s["events"][-s["ev_max"]:][::-1]
                 if not 1 <= drill <= len(tl):
                     drill = drill_scroll = 0
                     show_drill = 0
                 else:
-                    raw = drill_json_lines(tl[drill - 1], max(10, wd - 7))
-                    viewport = max(1, drill_height - 1)
-                    drill_scroll = max(0, min(drill_scroll, max(0, len(raw) - viewport)))
-            lines = render(s, wd - 1, show_drill, drill_scroll, drill_height)
+                    drill_height = max(4, min(DRILL_H, body_h - MIN_BODY))
+            lines = render(s, wd - 1, show_drill, drill_scroll, drill_height, page)
+            head, foot = lines[:len(lines) - FOOT], lines[len(lines) - FOOT:]
+            room = max(1, body_h - len(foot))
+            top_max = max(0, len(head) - room)
+            top = max(0, min(top, top_max))
+            lines = head[top:top + room] + foot
 
             stdscr.erase()
             for y, ln in enumerate(lines[:body_h]):
@@ -2076,15 +2364,24 @@ def do_tui(args) -> int:
                     stdscr.addstr(y, 0, cut(ln, wd - 1), attr_for(ln))
                 except curses.error:
                     pass
-            if drill:
-                hint1 = " ↑/↓ j/k 滚动    PgUp/PgDn 翻页    1-0 切换    Esc 收起    q 退出"
+            # 只在真的放不下时才提滚动，别把「↑↓ 能按」做成常驻噪音
+            tag = (f" ↕ {top + 1}-{min(top + room, len(head))}/{len(head)} ↑↓"
+                   if top_max else "")
+            if page == "health":
+                hint1 = f"{tag}    ↑/↓ j/k 滚动    Home/End 顶/底    d 回主屏    q 退出"
+            elif drill:
+                hint1 = (f"{tag}    ↑/↓ j/k {'正文滚动' if top_max else 'JSON 滚动'}"
+                         "    PgUp/PgDn JSON 翻页    1-0 切换    Esc 收起    d 明细    q 退出")
             else:
-                hint1 = (f" r 刷新    f 切源    w 告警    n 全部:{'开' if noise else '关'}"
-                         "    +/- 条数    1-0 钻取    q 退出")
+                hint1 = (f"{tag}    r 刷新    f 切源    w 事件级别    n 全部:{'开' if noise else '关'}"
+                         "    +/- 条数    1-0 钻取    d 明细    q 退出")
             age = s.get("health_age") or 0.0
             health = "刚刚" if age < 1 else f"{int(age)}s 前"
-            hint2 = (f" 当前  {'+'.join(want)}    ·    级别 {level or '全部'}"
-                      f"    ·    体检 {health}    ·    每 {refresh_every}s 自动刷新")
+            data_age = max(0.0, time.time() - (s.get("ts") or 0.0))
+            hint2 = (f" 当前 {'+'.join(want)} · 级别 {level or '全部'} · 体检 {health}"
+                     f" · 数据 {int(data_age)}s 前 · 每 {refresh_every}s"
+                     + (" · 取数中…" if busy else "")
+                     + (f" · {cut(fetch_err, 30)}" if fetch_err else ""))
             for y, hint in ((max(0, h - 2), hint1), (max(0, h - 1), hint2)):
                 try:
                     stdscr.addstr(y, 0, pad(cut(hint, wd - 1), wd - 1), curses.A_REVERSE)
@@ -2092,44 +2389,73 @@ def do_tui(args) -> int:
                     pass
             stdscr.refresh()
 
-            remaining = max(0.1, refresh_every - (time.monotonic() - last_refresh))
-            stdscr.timeout(max(50, int(remaining * 1000)))
+            # 画面与取数解耦：短超时轮询按键，取数线程到点或被叫醒才重算
+            stdscr.timeout(250)
             k = stdscr.getch()
             if k == -1:
                 continue
             if k == curses.KEY_RESIZE:
                 continue
             if k == ord("q"):
+                stop.set()
+                wake.set()
                 err, _, _, _ = view_health(s, s["want"] == ["design"])
                 return 1 if err else 0
             if k == 27:
+                if page == "health":
+                    page, top = "ops", 0
+                    continue
                 if drill:
                     drill = drill_scroll = 0
                     continue
+                stop.set()
+                wake.set()
                 err, _, _, _ = view_health(s, s["want"] == ["design"])
                 return 1 if err else 0
-            if drill and k in (curses.KEY_UP, ord("k")):
-                drill_scroll = max(0, drill_scroll - 1)
-            elif drill and k in (curses.KEY_DOWN, ord("j")):
-                drill_scroll += 1
-            elif drill and k == curses.KEY_PPAGE:
-                drill_scroll = max(0, drill_scroll - max(3, drill_height - 1))
-            elif drill and k == curses.KEY_NPAGE:
-                drill_scroll += max(3, drill_height - 1)
+            if k in (curses.KEY_UP, ord("k")):
+                if drill and not top_max:      # 页面装得下时，箭头仍归钻取窗口（老手感不变）
+                    drill_scroll = max(0, drill_scroll - 1)
+                else:
+                    top -= 1
+            elif k in (curses.KEY_DOWN, ord("j")):
+                if drill and not top_max:
+                    drill_scroll += 1
+                else:
+                    top += 1
+            elif k == curses.KEY_PPAGE:
+                if drill:
+                    drill_scroll = max(0, drill_scroll - max(3, drill_height - 1))
+                else:
+                    top -= max(1, room - 1)
+            elif k == curses.KEY_NPAGE:
+                if drill:
+                    drill_scroll += max(3, drill_height - 1)
+                else:
+                    top += max(1, room - 1)
+            elif k == curses.KEY_HOME:
+                top = 0
+            elif k == curses.KEY_END:
+                top = top_max
+            elif k == ord("d"):
+                # 主屏（状态 + 时间线）⇄ 明细页（全量体检 + 台账/comfy job/端口）
+                page, top = ("ops" if page == "health" else "health"), 0
+                drill = drill_scroll = 0
             elif k == ord("r"):
-                force = force_health = True
+                with lock:
+                    ui["force_health"] = True        # 连锚点指纹与远端退避一起作废
+                wake.set()
             elif k == ord("f"):
                 want = order[(order.index(want) + 1) % len(order)] if want in order else order[0]
                 drill = drill_scroll = 0
-                force = True
+                wake.set()
             elif k == ord("w"):
                 level = "" if level == "warn" else "warn"
                 drill = drill_scroll = 0
-                force = True
+                wake.set()
             elif k == ord("n"):
                 noise = not noise
                 drill = drill_scroll = 0
-                force = True
+                wake.set()
             elif k in (ord("+"), ord("=")):
                 ev_max = min(40, ev_max + 5)
                 drill = drill_scroll = 0
@@ -2603,7 +2929,8 @@ def design_summary() -> dict:
                        "files": len(files) if isinstance(files, list) else 0,
                        "names": len(routes.get("names") or {}),
                        "last": last_upstream, "savedAt": routes.get("savedAt")},
-            "service": design_service_info()}
+            "service": design_service_info(),
+            "bundle": design_bundle_state(data_dir)}
 
 
 # Design 线要常驻就同样撞 TCC：launchd 起的后台进程没有「文稿文件夹」授权，直接指仓库里的
@@ -2622,6 +2949,44 @@ def design_service_drift() -> list:
 
 def deploy_design_service_files() -> list:
     return deploy_files(DESIGN_SERVICE_DIR, DESIGN_SERVICE_FILES)
+
+
+def design_bundle_state(data_dir: str = "", plugin_dir: str = "", target: str = "") -> dict:
+    """app 里 `hub/backend-bundle.json` 的 (version, target, buildId) 对比状态根
+    `backend/current.json` 的三元组 —— 判据必须和 `design_proxy.prepare_state()` 的拒绝闸一致：
+    那边比的是 manifest 的 **target 键**，不是 bundle 内层的 target 字段。
+
+    升级 Design 客户端后这一发最先撞：不比对就会把「伪装后端还在 18188 应答」当成健康，
+    而安装态其实还钉在旧 bundle 上，`design-up` 会直接拒绝接管。"""
+    data_dir = os.path.abspath(os.path.expanduser(data_dir or DESIGN_DATA_DIR))
+    plugin_dir = plugin_dir or design_proxy.DEFAULT_PLUGIN_DIR
+    target = target or design_proxy.default_target()
+    out = {"target": target, "bundle": None, "current": None, "managedBy": "", "drift": False, "note": ""}
+    try:
+        b = design_proxy.bundle_identity(plugin_dir, target)
+        out["bundle"] = (str(b["version"]), target, str(b["buildId"]))
+    except Exception as exc:                       # 客户端没装 / 换了路径 / manifest 形状变了
+        out["note"] = f"读不到 bundle（{plugin_dir}）：{exc}"
+        return out
+    cur_path = os.path.join(data_dir, "backend", "current.json")
+    if not os.path.isfile(cur_path):
+        out["note"] = "状态根还没有安装态，design-up 会按当前 bundle 预置"
+        return out
+    try:
+        with open(cur_path, encoding="utf-8") as fh:
+            cur = json.load(fh)
+    except Exception as exc:
+        out["note"] = f"读不到 {cur_path}：{exc}"
+        return out
+    out["current"] = (str(cur.get("version")), str(cur.get("target", "legacy")),
+                      str(cur.get("buildId", "legacy")))
+    out["managedBy"] = str(cur.get("managedBy") or "")
+    if out["current"] != out["bundle"]:
+        out["drift"] = True
+        out["note"] = (f"bundle={out['bundle']} ≠ 安装态={out['current']} —— 客户端升级过；"
+                       "design-down --purge-state（只删我方预置）后 design-up 重新预置，"
+                       "再 design-models status-all 看 28 个 pin 漂没漂")
+    return out
 
 
 def design_service_plist() -> dict:
@@ -2870,6 +3235,7 @@ def do_design_status(args) -> int:
         "current": current, "backendState": state,
         "managedByProxy": state.get("managedBy") == design_proxy.MARKER,
         "service": design_service_info(),
+        "bundle": design_bundle_state(data_dir, getattr(args, "plugin_dir", "")),
     }
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2883,6 +3249,9 @@ def do_design_status(args) -> int:
     print(f"installDir: {install_dir}")
     print(f"current: {current.get('version') or '缺失'} / {current.get('buildId') or '-'}"
           f" / managedBy={current.get('managedBy') or 'real-or-unknown'}")
+    bund = result["bundle"]
+    if bund["drift"] or bund["bundle"] is None:
+        print(f"⚠️ app bundle ↔ 安装态: {bund['note']}")
     print(f"backend-state: pid={state.get('pid')} port={state.get('port')}"
           f" managedBy={state.get('managedBy') or 'real-or-unknown'}")
     if argv:
@@ -3372,12 +3741,16 @@ def do_rollback(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(prog="ctl", description="LibTV 本地代理统一入口（当前为只读体检与可观测）")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    # 只读观察类命令共用：缓存旁路（TUI/CI 里想让每一屏都是现跑的就加它）
+    obs = argparse.ArgumentParser(add_help=False)
+    obs.add_argument("--no-cache", dest="no_cache", action="store_true",
+                     help="绕过锚点 / 远端退避 / 日志游标缓存，全部现跑（等价 H3_CTL_NO_CACHE=1）")
     for name, help_txt in [("doctor", "体检：补丁 / 产物一致性 / proxy / 远端 / 台账"),
                            ("status", "现场：进程 / 端口 / 任务 / 日志")]:
-        p = sub.add_parser(name, help=help_txt)
+        p = sub.add_parser(name, help=help_txt, parents=[obs])
         p.add_argument("--json", action="store_true")
 
-    t = sub.add_parser("tail", help="合流读事件流（shim / proxy / 主进程白名单）")
+    t = sub.add_parser("tail", help="合流读事件流（shim / proxy / 主进程白名单）", parents=[obs])
     t.add_argument("--src", default="shim,proxy,main", help="逗号分隔：shim,proxy,main,design")
     t.add_argument("--since", default="30m", help="90s / 15m / 2h / 3d")
     t.add_argument("--level", choices=["debug", "info", "warn", "error"])
@@ -3388,11 +3761,11 @@ def main() -> int:
     t.add_argument("--follow", action="store_true")
     t.add_argument("--json", action="store_true")
 
-    x = sub.add_parser("explain", help="事件流 × 台账 × 失效表 → 根因候选（给 AI 用）")
+    x = sub.add_parser("explain", help="事件流 × 台账 × 失效表 → 根因候选（给 AI 用）", parents=[obs])
     x.add_argument("--since", default="60m")
     x.add_argument("--json", action="store_true")
 
-    sn = sub.add_parser("snapshot", help="一屏只读快照：三盏灯 + 远端 + 台账 + 合流时间线")
+    sn = sub.add_parser("snapshot", help="一屏只读快照：三盏灯 + 远端 + 台账 + 合流时间线", parents=[obs])
     sn.add_argument("--src", default="shim,proxy,main", help="逗号分隔：shim,proxy,main,design")
     sn.add_argument("--since", default="30m")
     sn.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
@@ -3404,19 +3777,20 @@ def main() -> int:
     sn.add_argument("--json", action="store_true")
 
     sm = sub.add_parser("smoke", help="真跑之后的冒烟判定（只读）：契约事件链 + 失败码缺席 "
-                                      "+ 台账终态 + 产物不变量 + 成片回流")
+                                      "+ 台账终态 + 产物不变量 + 成片回流", parents=[obs])
     sm.add_argument("--since", default="3h")
     sm.add_argument("--attempt", type=int, default=0, help="判定指定 ordinal（默认 = 窗口内最新）")
     sm.add_argument("--limit", type=int, default=30, help="读台账的条数上限")
     sm.add_argument("--json", action="store_true")
 
-    tu = sub.add_parser("tui", help="curses 实时版 snapshot（同一份取数，不另造展示协议）")
+    tu = sub.add_parser("tui", help="curses 实时版 snapshot（同一份取数，不另造展示协议）", parents=[obs])
     tu.add_argument("--src", default="shim,proxy,main", help="逗号分隔：shim,proxy,main,design")
     tu.add_argument("--since", default="30m")
     tu.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
     tu.add_argument("--events", type=int, default=10)
     tu.add_argument("--refresh", type=int, default=10,
-                    help="刷新间隔秒：一屏要跑 verify_patch + 远端只读，约 2 s，别设太小")
+                    help="刷新间隔秒：取数在后台线程跑，界面不阻塞；锚点按内容指纹缓存、"
+                         "远端失败按退避，r 键全部作废重跑")
     tu.add_argument("--noise", action="store_true",
                     help="时间线不折叠 proxy 连接级事件（TUI 里 n 键随时切换）")
 
@@ -3488,6 +3862,7 @@ def main() -> int:
     ds = sub.add_parser("design-status", help="查看 Design 18188 反代与状态文件")
     ds.add_argument("--data-dir", default=design_proxy.DEFAULT_DATA_DIR)
     ds.add_argument("--install-dir", default="")
+    ds.add_argument("--plugin-dir", default=design_proxy.DEFAULT_PLUGIN_DIR)
     ds.add_argument("--port", type=int, default=18188)
     ds.add_argument("--json", action="store_true")
 
@@ -3531,7 +3906,7 @@ def main() -> int:
     la.add_argument("--json", action="store_true")
 
     stp = sub.add_parser("start", help="一键启动：补齐通路 2 转发器（副本过期自动同步重启）+ 补丁副本，"
-                                      "然后进 TUI（幂等）")
+                                      "然后进 TUI（幂等）", parents=[obs])
     stp.add_argument("--no-proxy", dest="no_proxy", action="store_true", help="只保证通路 1（不起 proxy）")
     stp.add_argument("--no-app", dest="no_app", action="store_true", help="只保证通路 2（不启动补丁副本）")
     stp.add_argument("--bundle", help="指定补丁副本（默认 = 正在跑的 / 最新的）")
@@ -3543,7 +3918,7 @@ def main() -> int:
     stp.add_argument("--since", default="30m")
     stp.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
     stp.add_argument("--events", type=int, default=10)
-    stp.add_argument("--refresh", type=int, default=10)
+    stp.add_argument("--refresh", type=int, default=10, help="进 TUI 后的刷新间隔秒")
     stp.add_argument("--dry-run", dest="dry_run", action="store_true")
 
     d = sub.add_parser("down", help="停 proxy；重载 shim 需显式 --shim 且 0 running")
@@ -3563,6 +3938,9 @@ def main() -> int:
     r.add_argument("--json", action="store_true")
 
     args = ap.parse_args()
+    if getattr(args, "no_cache", False):          # 只读观察类命令的缓存旁路
+        global _NO_CACHE
+        _NO_CACHE = True
 
     if args.cmd == "tail":
         return do_tail(args)
@@ -3599,7 +3977,7 @@ def main() -> int:
             return 1
 
     if args.cmd == "doctor":
-        checks, extra = doctor()
+        checks, extra = doctor(force=True)      # 命令行体检：锚点与远端都现跑，不吃缓存
         if args.json:
             print(json.dumps({"checks": checks, **extra}, indent=2, ensure_ascii=False))
             return 1 if any(c["level"] == ERR for c in checks) else 0

@@ -1544,7 +1544,16 @@ def main() -> int:
     ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
     upstreams = [parse_addr(value) for value in (args.upstream or DEFAULT_UPSTREAMS)]
     router = Router(upstreams, args.data_dir)
-    server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)
+    try:
+        server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)
+    except OSError as exc:
+        # 绑不上端口必须落一条 error 事件：LaunchAgent 的 KeepAlive 会每 15 s 重试，
+        # 只往 stderr 打的话事件流一片空白，看起来像「服务还活着」。客户端升级后
+        # 真有可能是它自己装的托管后端抢走了 18188。
+        ev("bind_failed", {"port": args.port, "error": str(exc),
+                           "hint": "谁在听 18188：lsof -nP -iTCP:%d -sTCP:LISTEN" % args.port}, "error")
+        print(f"❌ 127.0.0.1:{args.port} 绑不上（已被占用）：{exc}", file=sys.stderr)
+        return 1
     write_backend_state(info, os.getpid(), args.port)
     ev("start", {"pid": os.getpid(), "port": args.port,
                  "upstreams": [f"{h}:{p}" for h, p in upstreams],

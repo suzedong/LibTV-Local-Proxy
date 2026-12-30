@@ -772,6 +772,102 @@ def test_design_proxy_pids_sees_managed_copy_too():
         proc.wait()
 
 
+def _write_bundle(plugin_dir: str, target: str, version: str, build_id: str) -> None:
+    hub = os.path.join(plugin_dir, "hub")
+    os.makedirs(hub, exist_ok=True)
+    with open(os.path.join(hub, "backend-bundle.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "targets": {target: {
+            "bundle": {"version": version, "buildId": build_id, "target": target}}}}, fh)
+
+
+def test_design_bundle_state_judges_upgrade_like_prepare_state():
+    """`doctor`/`design-status` 的 bundle↔安装态判据必须和 `prepare_state()` 的拒绝闸一致：
+    升级客户端后 18188 照样应答，只有这一发能看出安装态还钉在旧 bundle 上。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    root = tempfile.mkdtemp(prefix="h3_design_bundle_")
+    plugin, data = os.path.join(root, "app"), os.path.join(root, "data")
+    _write_bundle(plugin, "darwin-arm64", "0.1.15", "build-20261113085225")
+    info = C.design_proxy.prepare_state(data, "", plugin, "darwin-arm64")
+    st = C.design_bundle_state(data, plugin, "darwin-arm64")
+    assert st["drift"] is False and st["bundle"] == ("0.1.15", "darwin-arm64", "build-20261113085225")
+    assert st["current"] == st["bundle"] and st["managedBy"] == C.design_proxy.MARKER
+    assert info["directory"] == C.design_proxy.backend_directory("0.1.15", "build-20261113085225",
+                                                                "darwin-arm64")
+
+    # 客户端升级：bundle 三元组变了，安装态还是旧的
+    _write_bundle(plugin, "darwin-arm64", "0.2.0", "build-20270101000000")
+    st = C.design_bundle_state(data, plugin, "darwin-arm64")
+    assert st["drift"] is True and st["bundle"][0] == "0.2.0"
+    assert "purge-state" in st["note"] and "status-all" in st["note"]
+    try:                                    # 两边必须同时说「不行」，不能一边 WARN 一边放行
+        C.design_proxy.prepare_state(data, "", plugin, "darwin-arm64")
+        raise AssertionError("prepare_state 应在 bundle 漂移时拒绝接管")
+    except C.design_proxy.DesignError as exc:
+        assert "拒绝覆盖" in str(exc)
+
+
+def test_design_bundle_state_survives_missing_bundle():
+    """客户端没装/换了路径：bundle 读不到要报出来（doctor 转 WARN），但不能抛异常。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    root = tempfile.mkdtemp(prefix="h3_design_nobundle_")
+    st = C.design_bundle_state(os.path.join(root, "data"), os.path.join(root, "gone"), "darwin-arm64")
+    assert st["bundle"] is None and st["drift"] is False and "gone" in st["note"]
+
+
+def test_design_proxy_bind_failure_is_an_error_event():
+    """端口被占必须落 error 事件：LaunchAgent 会每 15 s 重试，只打 stderr 就等于静默失败。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import ctl as C
+    import socket
+    import subprocess
+    probe = tempfile.mkdtemp(prefix="h3_design_bind_")
+    squat = socket.socket()
+    squat.bind(("127.0.0.1", 0))
+    squat.listen(1)
+    port = squat.getsockname()[1]
+    proc = subprocess.run([sys.executable, C.DESIGN_PROXY_SRC, "serve", "--port", str(port),
+                           "--data-dir", probe], capture_output=True, text=True, timeout=60)
+    try:
+        assert proc.returncode == 1, proc.stderr[-400:]
+        assert "绑不上" in proc.stderr
+        log = os.path.join(probe, "design-proxy.jsonl")
+        rows = [json.loads(line) for line in open(log, encoding="utf-8")] if os.path.isfile(log) else []
+        bad = [r for r in rows if r.get("msg") == "bind_failed"]
+        assert len(bad) == 1 and bad[0]["lvl"] == "error" and bad[0]["data"]["port"] == port
+        assert not [r for r in rows if r.get("msg") == "start"]     # 没绑上就别装作起来了
+    finally:
+        squat.close()
+
+
+def test_design_status_reports_bundle_drift_without_crashing():
+    """`design-status` 的两条视图（--json 与文本）都要带上 bundle↔安装态：
+    升级客户端后 18188 照常应答，只有这一发能说清安装态是旧的。"""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    import argparse
+    import contextlib
+    import io
+    import ctl as C
+    root = tempfile.mkdtemp(prefix="h3_design_status_")
+    plugin, data = os.path.join(root, "app"), os.path.join(root, "data")
+    _write_bundle(plugin, "darwin-arm64", "9.9.9", "build-19700101000000")
+    C.design_proxy.prepare_state(data, "", plugin, "darwin-arm64")
+    _write_bundle(plugin, "darwin-arm64", "9.9.10", "build-19700102000000")   # 客户端升级
+    args = argparse.Namespace(data_dir=data, install_dir="", plugin_dir=plugin, port=1, json=True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert C.do_design_status(args) == 0
+    got = json.loads(buf.getvalue())
+    assert got["bundle"]["drift"] is True and got["bundle"]["bundle"][0] == "9.9.10"
+    assert got["bundle"]["current"][0] == "9.9.9"
+    args.json = False
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        assert C.do_design_status(args) == 0
+    assert "app bundle ↔ 安装态" in text.getvalue()
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

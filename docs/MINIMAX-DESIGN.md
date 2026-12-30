@@ -1,6 +1,7 @@
 # MiniMax Design（第三条线）设计与运维
 
-> 日期：2026-12-28（12-29 复检，见 §5/§7） · 状态：L1 反代与 L2 安装链已落地；18188 上已有
+> 日期：2026-12-28（12-29 复检与服务化，见 §2/§5/§7） · 状态：L1 反代与 L2 安装链已落地，
+> L1 反代自 12-29 16:32 起由 LaunchAgent `com.libtv.design-proxy` 常驻；18188 上已有
 > 两次完整 `/prompt`→`/view`，但触发入口未确证，画布卡片 `/run` 的 ack 断链仍未收口
 > 适用版本：MiniMax Design 4.0.24 / 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 > 前置阅读：`MINIMAX-DESIGN-RESEARCH.md` §1（兼容调研与取证，本文不重复推导）；画布 `/run` 断链现场见同文 §2
@@ -14,6 +15,7 @@
 Design 与 LibTV 两条通路（`LibTV-DESIGN.md` §2.1）互不相干：不同的运行体（`runtime/design_proxy.py`）、
 不同的状态根（`~/.hub/plugin-data/comfyui/`）、不同的门禁（安装态 `.ready`、`managedBy` marker、
 桌面依赖预检）。它不做 guardian 协议、不做 history 归一化、不做产物回写、不碰云 API。
+三条线放在一起的总览图见 `docs/libtv-technical-architecture.svg`（改结构或入口时同步它的标签）。
 
 **唯一交点：三条线共用同一批 4090 与远端权重池** —— Design 提交会占掉 `shim.py` 选路时看到的
 `queued`/`vram_free`（`LibTV-DESIGN.md` §11.1），反之亦然。
@@ -47,7 +49,7 @@ HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只
 python3 ctl.py design-up [--prepare-only] [--upstream H:PORT ...]
 python3 ctl.py design-install-service [--force] [--dry-run|--json]
 python3 ctl.py design-uninstall-service [--dry-run|--json]
-python3 ctl.py design-status [--json]
+python3 ctl.py design-status [--json] [--plugin-dir DIR]
 python3 ctl.py design-models status-all [--json]
 python3 ctl.py design-models enable-all [--dry-run|--json]
 python3 ctl.py design-models disable-all [--dry-run|--json]
@@ -79,6 +81,22 @@ KeepAlive 拉回）。改了 `runtime/design_proxy.py` 或 `runtime/shim.py` 必
 `design-uninstall-service` 只删 plist，`service/` 副本与 `design-proxy.jsonl` 保留。
 进程判据是 `script_pids()`（`ps -axo` + argv[1] 完整路径前缀匹配），**不能用 `pgrep -f`**：
 pgrep 用 POSIX ERE，`(?:a|b)` 会 `repetition-operator operand invalid` 编译失败 → 判据恒空。
+
+**客户端升级时（顺序不能换）**：新版 app 的 `hub/backend-bundle.json` 三元组一变，我方预置的
+`current.json` 就成了旧 bundle 的安装态 —— `doctor` 的「Design 安装态 == app bundle」转 WARN，
+`design-status` 打同一行；判据与 `prepare_state()` 的拒绝闸一致（比的是 manifest 的 **target 键**，
+不是 bundle 内层的 target 字段）。**升级完先别开 Design 客户端**：它对不上 bundle 就会自己去装那个
+889 MB 真后端，而真后端要绑的正是 18188，跟常驻服务撞上后两边都不健康。顺序是
+`design-down --purge-state`（只删 `managedBy=libtv-local-proxy` 的 `current.json/.ready`，
+官方安装态一律不碰）→ `design-up`（按新 bundle 重新预置）→ `design-models status-all` 看 28 个
+pins 漂没漂（漂了就是要从新包重取 graph SHA，`enable-all` 对未知官方图哈希是拒绝覆盖）→
+`design-install-service --force` → 7 套件 + `doctor`。升级前先存基线：
+`vendor/design-4.0.24/`（app 的 `backend-bundle.json` + 状态根的
+`backend_current / backend-state / featured-workflow-installs / model-paths / router-routes`
++ `SHA256SUMS`；`vendor/` 已 gitignore，不进仓库）。`design-status --plugin-dir` 可以指向另一份
+app 的 `bundled-plugins/comfyui`，不装也能先把三元组读出来比一遍。
+端口真被抢也不会静默：`design_proxy.py` 绑不上 18188 会落一条 `bind_failed` **error** 事件再退出，
+launchd 每 15 s 重试 → `ctl tail --src design --level warn` 一眼可见（只往 stderr 打就等于假装活着）。
 
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
 client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
@@ -124,7 +142,8 @@ H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va
 
 **2026-12-29 复检**：`design-models status-all` 仍为 **28/28** mapped、mappingValid、
 graphMatches、installed、selectable、ready，桌面预检 `configured=True missing=0`；
-反代常驻 PID 7832（`design-up` 于 14:19 起，`spawn_detached()` 独立会话），18188 `responding=true`，
+反代当时是手工 `design-up`（14:19 起，`spawn_detached()` 独立会话，PID 7832；16:32 起改由
+LaunchAgent 持有，见下），18188 `responding=true`，
 `current=0.1.15 / build-20261113085225 / managedBy=libtv-local-proxy`，`system.argv` 的
 `--base-directory` 指向 `…/comfyui/userdata`。当日 `/system_stats` 3758 次全 200（`statsCache`
 以 `stale` 为主），12-28 那批 `upstream.error` 在 14:19 之后为 0。14:30 与 14:35 各有一次经
@@ -134,11 +153,32 @@ graphMatches、installed、selectable、ready，桌面预检 `configured=True mi
 未从 gateway/ack 侧确证**，逐次证据与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
 远端权重缺口沿用 12-28 的核对结论（未复核）：见下段与 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
 
-**16:32 起第三条线也常驻**：`design-install-service` 装好 `com.libtv.design-proxy`，跑
-`~/.hub/plugin-data/comfyui/service/{design_proxy,shim}.py` 副本，18188 的 `base-directory`
-校验通过。实测：`kill` 掉服务 pid 后 20 s 内 launchd 拉起新 pid、18188 恢复应答且只有一个进程；
-往副本里追加一行 → `doctor` 的「常驻 design 副本 == 工作区」转 WARN → `design-install-service
---force` 消除；`design-up` 在服务已加载时只报「由 LaunchAgent 常驻」，不再另起第二个进程。
+**16:32 起第三条线也常驻**（17:07 快照，17:2x 复核）：LaunchAgent `com.libtv.design-proxy` 已加载，
+pid 链 7832 → 53183 → 53286 → 53496 → **72255**（17:2x 因 `runtime/design_proxy.py` 改了绑定失败处理
+而 `--force` 重刷副本），跑 `~/.hub/plugin-data/comfyui/service/{design_proxy,shim}.py`
+副本，`design-status --json` 的 `service.drift=[]`、`pids=[<服务 pid>]`、`responding=true`，
+18188 的 `base-directory` 校验通过；`doctor` 的两条 Design 检查均 ✅、exit 0。
+同时刻安装链未漂移：28/28 `mapped/mappingValid/graphMatches/workflowExists`、
+28/28 `selectable=True`、28/28 `readiness=ready`，预检 `configured=True missing=0`
+（26 个 marker `state=ours`）。实测行为：`kill` 掉服务 pid 后 20 s 内 launchd 拉起新 pid、
+18188 恢复应答且只有一个进程；往副本里追加一行 → `doctor` 的「常驻 design 副本 == 工作区」转
+WARN → `design-install-service --force` 消除；`design-up` 在服务已加载时只报「由 LaunchAgent
+常驻」，不再另起第二个进程。让位没打断桌面：交接窗口 08:30Z→09:07Z 的 201 条事件**全 info**、
+`start`/`stop` 各 3 次（正好三次交接），主体是 Design 自己的 `http.request` 轮询。
+逐次数据与判定见 `MINIMAX-DESIGN-RESEARCH.md` §2。
+
+**4.0.25 上注册表与一次生成的复检**（12-29 18:24 拉取 / 18:30 生成）：客户端升到
+**4.0.25 / 4.0.25.189**，`hub/backend-bundle.json` 与 4.0.24 基线逐字节一致 → 后端三元组未变、
+安装态与常驻服务原地不动。注册表总数的判据是客户端缓存
+`~/.hub/plugin-data/comfyui/local-models-config-cache-v3.json`（**不是 asar**，asar 里不内嵌这些 id）：
+现值 29 条 = 28 个官方变体 + 1 条测试模板 `hub-sd15-text-to-image`「文生图最简（测试）」
+（11-26 那份缓存里就有，UI 的「本地模型」页不展示它）→ **官方 template 仍是 28 个**；
+与 11-26(25 条) 按 `workflow_id` 对齐 diff：共有 25 条 sha/name/profile/capability **零漂移**，
+新增 4 条即 12-12 那批 `image_minimax_h3_image_*`，我方 28 条 pins 全部命中注册表 —— §3 的版本表不用动。
+注意注册表的 `template_sha256` 与我方 `officialSha256` **不是同一坐标系**（前者 = CDN 模板文件本体），
+别拿它们做漂移判定。18:29:43 起画布驱动的 Qwen Turbo 文生图：`POST /prompt` 200 → 8002、
+`prompt_id 4bd099b1-…`、`/history` 200 轮询 15 次、`GET /view` 200，56 s 交付 1024×1024 PNG
+（sha `026f63f8…`）到项目 `assets/` 与 `store/`（同 inode），内容与提示词一致。
 
 2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
 但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
@@ -157,6 +197,14 @@ gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读
 H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
 **7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体仍缺 5 个文件。
 不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
+**12-29 按安装图重新核对后台**（判据 = 图里 `widgets_values` 的派生 loader 名）：初跑 **22/28 齐全、
+缺 4 文件 ≈81.95 GiB**；当晚经授权分两批从 ModelScope 补齐 `qwen_image_2.1_bf16`、
+`qwen_image_2.1_turbo_bf16`（各 14,230,280,616 B → `diffusion_models/`）与
+`minimax_h3_image_pruned_bf16`（40,234,657,162 B → `diffusion_models/`）、
+`qwen3.5_9b_bf16`（19,306,312,328 B → `text_encoders/`），四个 sha256 均与各自钉 revision 的官方
+lfs oid 逐字节一致，放入共享目录后**三台免重启**即可见，复跑为 **28/28 三台齐全**
+（代价：C: 盘 191.7 → 130.7 GB free）。别拿图里的 `properties.models[].name` + HF url
+核对后台：那是官方原始 BF16 名与桌面下载元数据，不是提交给上游的名字。
 
 ---
 
@@ -180,13 +228,32 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
 证据，没对上 gateway 的 requestId/ack 与 workflow `/run`，**不能据此判画布箭头验收通过**。
 逐次台账与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
 
+**2026-12-29 18:29:43，触发入口第一次由我方自己钉死**：在 4.0.25 的 GUI 里走
+「本地模型 → 使用 → 新建创作页并使用」建了 `image_qwen_image_2_1_turbo_t2i` 工作区，
+在画布提示卡上点提交箭头，代理侧随即 `POST /prompt` 200 → 8002 → `/history`×15 → `/view` 200，
+56 s 后 1024×1024 PNG 落进项目 `assets/` 与 `store/`。这条链不必再靠 gateway 的
+requestId/ack 反推 —— 提交动作是我方做的，**画布提交路径可达 `/prompt` 已确证**（仅限
+4.0.25 的图片模板；视频、LoRA、I2V/R2V 仍未验证）。
+代价是这条路**没有可重放入口**：Design 画布区不导出 AX（输入条与按钮都不在 UI 树里），
+只能 grounding 取点，且画布输入条里 Return 是换行、不是提交 —— `ctl.py generate` 那套
+AppleScript/AX 驱动对第三条线不适用，别指望它能替 Design 点画布。
+
+**2026-12-29 19:58，BF16 满血版 T2I 也跑通**：`image_qwen_image_2_1_t2i_bf16` 新工作区，
+`POST /prompt` 200 → 8001（`518541fe-f18b-47d6-a924-1ad4a64f942c`），约 79 s 后
+`GET /view` 200，1024×1024 PNG（1,718,166 B，sha256 `cb6614fa…b1abadda`）落入项目
+`assets/0-Local_H3_00003.png` 与 `store/ver_7a501cf852f1.png`（同 inode）。上游图确认用的是
+`qwen_image_2.1_bf16` UNET + `qwen3vl_8b_bf16` CLIP + BF16 VAE，25 steps / cfg 1.0，
+证明新补的权重可采样，不只是 `/object_info` 可见。该模板的提交键是**文本节点聚焦后
+Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo BF16 已部署且三台可见，
+但尚未单独跑。
+
 ---
 
 ## 7. 判据与测试（原 `LibTV-DESIGN.md` §9 表的 Design 行）
 
 **自动化与实测**
 
-- `test_design_proxy.py` ✅ **22 项**（2026-12-29 服务化后复跑全绿）：安装态预置匹配清单且幂等、
+- `test_design_proxy.py` ✅ **26 项**（2026-12-29 服务化 + 升级闸门后复跑全绿）：安装态预置匹配清单且幂等、
   版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）；
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
@@ -196,7 +263,13 @@ ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 
   未知官方图与用户改过的文件拒绝覆盖、`ref2va` 派生与 int8 保持不变、
   预检 marker 只删自有文件；服务化 3 项（plist 指状态根副本而非仓库路径、RunAtLoad/KeepAlive/
   ThrottleInterval 与 `HUB_PLUGIN_DATA_DIR` 形状、副本内容漂移可判可刷、
-  进程判据同时认仓库与 `service/` 副本并钉死 `pgrep` ERE 那个坑）。
+  进程判据同时认仓库与 `service/` 副本并钉死 `pgrep` ERE 那个坑；升级闸门 4 项
+  （bundle↔安装态与 `prepare_state()` 的拒绝闸**同判**、bundle 读不到只 WARN 不抛、
+  端口被占落 `bind_failed` error 事件且不写 `start`、`design-status` 两条视图带漂移且不打挂））。
+- 门禁：这轮（12-29 服务化）7 个套件 + `ctl doctor` + `smoke --since 20h` 全绿，逐次计数在
+  `MINIMAX-DESIGN-RESEARCH.md` §2。改了 `runtime/design_proxy.py` 或它 `import` 的 `shim.py`
+  必须 `design-install-service --force`（服务跑状态根副本，见 §2），否则 `doctor` 的
+  「常驻 design 副本 == 工作区」会 WARN。
 - 安装链：28 变体版本表（15 视频 + 12 图片 + 1 音频）、H3 loader 替换与媒体图原样安装、
   双哈希/幂等/拒绝覆盖/只删自有映射；26 个唯一依赖的预检 marker、幂等与只删自有文件。
 - 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、

@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""ctl.py 观察层的回归：日志游标、锚点指纹缓存、远端退避、体检 TTL、一屏取数的 parse-once。
+
+自己造小 JSONL fixture 到临时目录并改 `ctl.LOGS`，绝不写生产日志目录；也不伪造 ComfyUI 契约
+fixture —— 那是 /tmp/h3_probe 的领域（LibTV-DESIGN §9）。
+判据：游标（增量读）结果必须与「此刻冷读」逐事件相等，并且与改动前那套 read_tail+parse 复刻相等。
+
+跑法：H3_LOG_DIR=/tmp/h3_test_logs python3 tests/test_ctl_observability.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+# 本文件既要测「缓存命中」也要测「旁路后一定现跑」，所以缓存开关只在用例里显式翻转，
+# 不吃外部环境变量（门禁可以默认 export H3_CTL_NO_CACHE=1，这里必须能覆盖它）。
+os.environ.pop("H3_CTL_NO_CACHE", None)
+import ctl  # noqa: E402
+
+_TMP: list[str] = []
+
+
+def tmpdir(tag: str) -> str:
+    d = tempfile.mkdtemp(prefix=f"h3_obs_{tag}_")
+    _TMP.append(d)
+    return d
+
+
+def stamp(t: float) -> str:
+    """事件流里那种 UTC + Z 的 ts（ctl._epoch 认这个形态）。"""
+    ms = int(round((t % 1) * 1000)) % 1000
+    return f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t))}.{ms:03d}Z"
+
+
+def line(src: str, msg: str, t: float, seq: int, lvl: str = "info",
+         data: dict | None = None, scope: str = "") -> str:
+    d = {"ts": stamp(t), "src": src, "lvl": lvl, "msg": msg, "seq": seq, "pid": 4242,
+         "data": data if data is not None else {"k": msg}}
+    if scope:
+        d["scope"] = scope
+    return json.dumps(d, ensure_ascii=False) + "\n"
+
+
+def write(path: str, text: str, mtime: float | None = None) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+
+
+def append(path: str, text: str) -> None:
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def sig(evs: list[dict]) -> list[tuple]:
+    """事件签名：判「逐事件相等」比这个，别比 dict（多带 _t/_file 会永远不等）。"""
+    return [(e.get("ts"), e.get("src"), e.get("msg"), e.get("lvl"), e.get("seq")) for e in evs]
+
+
+def legacy_lines(path: str, max_bytes: int = 3_000_000) -> list[str]:
+    """改动前 read_tail 的逐字复刻。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        return lines[1:] if size > max_bytes else lines
+    except OSError:
+        return []
+
+
+def legacy_parse(files: list[str], cutoff: str = "") -> list[dict]:
+    """改动前 parse_events 的逐字复刻（游标重写不许改变它的语义）。"""
+    evs, cut = [], ctl._epoch(cutoff) if cutoff else 0.0
+    for f in files:
+        for ln in legacy_lines(f):
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            t = ctl._epoch(d.get("ts"))
+            if cut and t < cut:
+                continue
+            if d.get("src") == "main":
+                s, m = str(d.get("scope", "")), str(d.get("msg", ""))
+                if not any(s.startswith(p) for p in ctl.MAIN_SCOPES) \
+                        and not any(k in m for k in ctl.MAIN_MSGS):
+                    continue
+            d["_file"] = os.path.basename(f)
+            d["_t"] = t
+            evs.append(d)
+    evs.sort(key=lambda d: (d["_t"], d.get("seq", 0)))
+    return evs
+
+
+def log_dir(tag: str = "logs") -> str:
+    """把 ctl.LOGS 指到临时目录（source_glob 每次现读这个全局），并作废所有缓存。"""
+    d = tmpdir(tag)
+    ctl.LOGS = d
+    ctl.clear_caches()
+    return d
+
+
+class fake:
+    """临时替换 ctl 上的一个名字，退出时还原（含异常路径）。"""
+
+    def __init__(self, **kw):
+        self.kw = kw
+
+    def __enter__(self):
+        self.saved = {k: getattr(ctl, k) for k in self.kw}
+        for k, v in self.kw.items():
+            setattr(ctl, k, v)
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            setattr(ctl, k, v)
+        return False
+
+
+# --------------------------------------------------------------------------- 日志游标
+
+def test_cursor_equals_cold_read_and_legacy():
+    """增量游标必须与「此刻冷读」以及旧实现逐事件相等，含尾部窗口边界与半行。"""
+    now = time.time()
+    d = log_dir()
+    p = os.path.join(d, "h3-shim.log")
+    write(p, "".join(line("shim", "heartbeat", now - 60 - i, i) for i in range(300)))
+
+    cold = ctl.parse_events([p], "")
+    assert len(cold) == 300
+    assert sig(cold) == sig(legacy_parse([p], "")), "冷读先要等于旧实现，否则增量比对没意义"
+
+    # 追加：第二次取数只读新增字节，结果必须等于「此刻冷读」
+    append(p, "".join(line("shim", "heartbeat", now - i / 10.0, 1000 + i) for i in range(50)))
+    warm = sig(ctl.parse_events([p], ""))
+    ctl.clear_caches()
+    assert warm == sig(ctl.parse_events([p], "")), "追加后游标结果 != 冷读结果"
+    assert warm == sig(legacy_parse([p], "")), "追加后游标结果 != 旧实现"
+    assert len(warm) == 350
+
+    # 没换行结尾的那行先不算一行，补完只算一次
+    raw = line("shim", "halfline", now, 7)
+    append(p, raw[:-1])
+    mid = ctl.parse_events([p], "")
+    assert all(e["msg"] != "halfline" for e in mid), "未结束的半行不该被当成一行"
+    append(p, raw[-1:])
+    done = ctl.parse_events([p], "")
+    assert sum(1 for e in done if e["msg"] == "halfline") == 1, "补完的半行必须只解析一次"
+    assert sig(done) == sig(legacy_parse([p], "")), "补完后仍要与旧实现相等"
+
+    # 窗口小到只剩尾部：seek 边界必须与旧实现落在同一条线上
+    small = os.path.getsize(p) // 3
+    expect = []
+    for ln in legacy_lines(p, small):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            d2 = json.loads(ln)
+            expect.append((d2["ts"], d2["src"], d2["msg"], d2["lvl"], d2["seq"]))
+    assert expect and sig(ctl.tail_events(p, max_bytes=small)) == expect, "尾部窗口边界不一致"
+    # 再来一次增量 + 一次冷读，仍要相等
+    append(p, line("shim", "heartbeat", now + 1, 2000))
+    got = sig(ctl.tail_events(p, max_bytes=small))
+    ctl.clear_caches()
+    assert got == sig(ctl.tail_events(p, max_bytes=small))
+
+    # 窗口 >= 文件大小时第一行必须留（旧实现 seek 0 → 不丢行）
+    size = os.path.getsize(p)
+    assert len(ctl.tail_events(p, max_bytes=size)) == len(ctl.tail_events(p, max_bytes=size + 1))
+
+
+def test_cursor_rotation_and_truncate():
+    """日志是编号轮转的：换 inode / 被换小 / 被删都必须退回冷读，不许吐旧缓存。"""
+    now = time.time()
+    d = log_dir()
+    p = os.path.join(d, "main.log")
+    write(p, "".join(line("main", "reconcile", now - 30 - i, i, scope="host.local-h3")
+                     for i in range(20)))
+    assert len(ctl.parse_events([p], "")) == 20
+
+    # 轮转：同名不同 inode（老文件被换走，新文件顶上）
+    other = os.path.join(d, "incoming.log")
+    write(other, "".join(line("main", "root claim", now - i, i, scope="host.local-h3")
+                         for i in range(5)))
+    os.replace(other, p)
+    warm = ctl.parse_events([p], "")
+    assert len(warm) == 5, f"换 inode 后还留着旧 inode 的事件：{len(warm)}"
+    assert sig(warm) == sig(legacy_parse([p], "")), "轮转后结果不对"
+
+    # 截断：同 inode 但更短（游标已经越过文件末尾）
+    write(p, line("main", "runtime-crashed", now, 1, scope="host.local-h3"))
+    warm = ctl.parse_events([p], "")
+    assert len(warm) == 1 and warm[0]["msg"] == "runtime-crashed"
+
+    # 非 JSON 行（stderr 兜底）与空文件都不能把游标带崩
+    append(p, "not json at all\n\n")
+    assert len(ctl.parse_events([p], "")) == 1
+    os.remove(p)
+    assert ctl.parse_events([p], "") == []
+    assert p not in ctl._TAIL_CACHE, "文件被删就该把游标丢掉"
+
+
+def test_main_whitelist_and_since_window():
+    """主进程白名单、--since 过滤与 _t/_file 注入都不许被游标改变。"""
+    now = time.time()
+    d = log_dir()
+    files = {
+        "main.log": "".join([
+            line("main", "product.business", now - 10, 1, scope="product.business"),   # 白名单外，必须丢
+            line("main", "h3-observation-failed", now - 10, 2, lvl="warn", scope="host.local-h3"),
+            line("main", "runtime-start-timeout", now - 4000, 3, lvl="error", scope="x.y"),
+        ]),
+        "h3-shim.log": line("shim", "start", now - 5000, 4) + line("shim", "heartbeat", now - 5, 5),
+        "h3-proxy.log": line("proxy", "connect", now - 5, 6),
+    }
+    for i, (name, body) in enumerate(sorted(files.items())):
+        write(os.path.join(d, name), body, mtime=now - i)      # mtime 要不同，sources() 按它排序
+
+    srcs = ctl.sources(["shim", "proxy", "main"])
+    assert set(srcs) == {"shim", "proxy", "main"}
+    assert [os.path.basename(f) for f in srcs["main"]] == ["main.log"]
+    everything = [f for fs in srcs.values() for f in fs]
+    got = ctl.parse_events(everything, "")
+    assert sig(got) == sig(legacy_parse(everything, ""))
+    assert "product.business" not in [e["msg"] for e in got], "主进程白名单失效"
+    assert {e["_file"] for e in got} == {"main.log", "h3-shim.log", "h3-proxy.log"}
+
+    win = ctl.parse_events(everything, ctl.since_iso("30m"))
+    assert sorted(e["msg"] for e in win) == sorted(["h3-observation-failed", "heartbeat", "connect"]), \
+        [e["msg"] for e in win]
+
+    # 每个源 × 每个窗口 × 折叠/级别过滤：与旧实现逐组相等（3×4 组 × 3 个过滤）
+    keeps = (lambda e: True,
+             lambda e: not ctl.is_noise_event(e),
+             lambda e: ctl.LVL_ORDER.get(str(e.get("lvl")), 1) >= ctl.LVL_ORDER["warn"])
+    for want in ("shim", "proxy", "main"):
+        fs = srcs[want] + srcs["shim"] + srcs["proxy"] + srcs["main"]
+        for cut in ("", ctl.since_iso("30m"), ctl.since_iso("24h")):
+            new, old = ctl.parse_events(fs, cut), legacy_parse(fs, cut)
+            assert sig(new) == sig(old), f"{want} since={cut!r} 游标结果与旧实现不等"
+            for keep in keeps:
+                assert sig([e for e in new if keep(e)]) == sig([e for e in old if keep(e)])
+
+
+def test_no_cache_bypasses_cursor():
+    """--no-cache / H3_CTL_NO_CACHE=1：日志游标既不沿用也不写入。"""
+    now = time.time()
+    d = log_dir()
+    p = os.path.join(d, "h3-shim.log")
+    write(p, line("shim", "heartbeat", now, 1))
+    ctl._NO_CACHE = True
+    try:
+        assert len(ctl.parse_events([p], "")) == 1
+        assert ctl._TAIL_CACHE == {}, "旁路时不许写游标缓存"
+        append(p, line("shim", "heartbeat", now, 2))
+        assert len(ctl.parse_events([p], "")) == 2
+    finally:
+        ctl._NO_CACHE = False
+    assert len(ctl.parse_events([p], "")) == 2 and ctl._TAIL_CACHE, "旁路关掉后要重新起游标"
+
+
+# --------------------------------------------------------------------------- 锚点缓存
+
+def ar_report(bad: bool = False) -> dict:
+    return {"targets": {"/asar/a": {"anchors": {
+        "锚点 1": "DRIFT" if bad else "PATCHED",
+        "锚点 2": "PATCHED",
+        "受管 python.exe (runtime/shim.py)": "STALE" if bad else "OK",
+    }}}}
+
+
+def test_anchor_cache_keyed_by_content():
+    d = tmpdir("anchor")
+    exe = os.path.join(d, "runtime", "r1", "python_embeded", "python.exe")
+    os.makedirs(os.path.dirname(exe))
+    write(exe, "#!/usr/bin/python3\n")
+    calls = {"n": 0}
+
+    def report(targets):
+        calls["n"] += 1
+        return ar_report(bad=calls["n"] > 1)
+
+    bs = [{"path": "/app/A", "asar": "/asar/a", "sha": "abc", "pids": [], "mtime": 0}]
+    with fake(MANAGED_EXE=os.path.join(d, "runtime", "*", "python_embeded", "python.exe"),
+              anchors_report=report):
+        first = ctl.anchor_checks(bs)
+        assert calls["n"] == 1
+        names = [r["name"] for r in first]
+        assert "补丁锚点 :: 副本 A" in names, names
+        assert "受管 shim == runtime/shim.py" in names, "这行 verify_patch 里根本没有，得自己补"
+        assert not any("cached_s" in r for r in first), "第一次判定不许标成缓存"
+
+        again = ctl.anchor_checks(bs)
+        assert calls["n"] == 1, "内容指纹没变却重跑了 verify_patch"
+        assert all("cached_s" in r for r in again), "沿用缓存必须标出来（TUI 底栏要显示体检年龄）"
+
+        os.utime(exe, (time.time() + 10, time.time() + 10))   # 受管副本变 → 指纹变
+        ctl.anchor_checks(bs)
+        assert calls["n"] == 2, "受管 python.exe 变了必须重跑锚点"
+
+        n = calls["n"]
+        ctl.anchor_checks(bs, force=True)
+        ctl._NO_CACHE = True
+        try:
+            ctl.anchor_checks(bs)
+        finally:
+            ctl._NO_CACHE = False
+        assert calls["n"] == n + 2, "force 与旁路都要绕过锚点缓存"
+
+        bad = [r for r in ctl.anchor_checks(bs, force=True) if r["level"] == ctl.ERR]
+        assert sorted(r["name"] for r in bad) == ["受管 shim == runtime/shim.py", "补丁锚点 :: 副本 A"], \
+            "漂移要落到级别上"
+
+        # verify_patch 偶发跑挂：错误态不许进缓存，否则一次失败会糊掉后面 5 分钟
+        boom = {"n": 0}
+
+        def broken(targets):
+            boom["n"] += 1
+            return {"error": "verify_patch boom"} if boom["n"] == 1 else ar_report()
+
+        ctl.clear_caches()
+        with fake(anchors_report=broken):
+            r1 = ctl.anchor_checks(bs)
+            assert r1[0]["name"] == "补丁锚点" and r1[0]["level"] == ctl.ERR, r1
+            r2 = ctl.anchor_checks(bs)
+            assert boom["n"] == 2, "错误态被缓存了：第二次没现跑"
+            assert r2[0]["name"].startswith("补丁锚点 ::")
+
+
+# --------------------------------------------------------------------------- 远端退避
+
+def test_remote_backoff_only_for_failures():
+    base = {"host": "h", "up": True, "version": "v", "os": "linux",
+            "gpus": [{"name": "RTX 4090", "vram_free_gb": 20.0, "vram_total_gb": 24.0}]}
+    state = {"down": False, "n": []}
+
+    def stats(host, port, timeout=4.0):
+        state["n"].append(port)
+        if state["down"]:
+            return dict(base, host=host, port=port, up=False, error="boom")
+        return dict(base, host=host, port=port)
+
+    with fake(system_stats=stats, REMOTE_BACKOFF=(0.3, 0.6, 1.2, 2.4, 4.8)):
+        ctl.clear_caches()
+        ups = ctl.remote_probe()
+        assert state["n"] == [8000, 8001, 8002]
+        assert all(u["up"] and "cached_s" not in u for u in ups), "成功态不该带 cached_s"
+        assert ctl._REMOTE_CACHE["fail"] == {8000: 0, 8001: 0, 8002: 0}, "成功必须清零退避计数"
+
+        state["down"] = True
+        ups = ctl.remote_probe()
+        assert len(state["n"]) == 6 and all(not u["up"] for u in ups)
+        state["n"].clear()
+        ups = ctl.remote_probe()
+        assert state["n"] == [], "退避期间还在打远端"
+        assert all("cached_s" in u and u["retry_in"] > 0 for u in ups)
+
+        ctl.remote_probe(force=True)
+        assert len(state["n"]) == 3, "force 要绕过退避"
+        state["n"].clear()
+        ctl._NO_CACHE = True
+        try:
+            ctl.remote_probe()
+        finally:
+            ctl._NO_CACHE = False
+        assert len(state["n"]) == 3, "旁路时退避必须失效"
+
+        # 恢复后退避计数清零：下次再失败从最短一档开始，不会一路滚到 60 s
+        state["down"] = False
+        ctl.remote_probe(force=True)
+        assert ctl._REMOTE_CACHE["fail"] == {8000: 0, 8001: 0, 8002: 0}
+        state["n"].clear()
+        state["down"] = True
+        ctl.remote_probe()
+        assert max(ctl._REMOTE_CACHE["fail"].values()) == 1
+        state["n"].clear()
+        time.sleep(0.35)                               # 退避到点就重试
+        ctl.remote_probe()
+        assert len(state["n"]) == 3, "退避到期后没重试"
+
+
+# --------------------------------------------------------------------------- 体检缓存
+
+def test_health_cache_ttl_force_and_isolation():
+    calls = {"n": 0}
+
+    def stub(force=False, probe_timeout=4.0):
+        calls["n"] += 1
+        return ([{"name": "补丁副本", "level": ctl.OK, "detail": "x", "hint": ""},
+                 {"name": "正在生成的任务", "level": ctl.INFO, "detail": "stale", "hint": ""}],
+                {"upstreams": [{"port": 8000, "up": True}], "recent": [], "running": [],
+                 "bundles": []})
+
+    with fake(doctor=stub):
+        ctl.clear_caches()
+        c1, e1, a1 = ctl.doctor_cached(ttl=60.0)
+        c2, e2, a2 = ctl.doctor_cached(ttl=60.0)
+        assert calls["n"] == 1, "ttl 内重跑体检"
+        assert a1 == 0.0 and a2 > 0.0, "底栏的「体检 Ns 前」要能区分现跑与沿用"
+        assert [c["name"] for c in c2].count("正在生成的任务") == 1, "缓存里的旧 running 行漏进来了"
+        assert c1 is not c2, "沿用缓存时必须复制列表，别让调用方改到缓存本体"
+        assert e2["upstreams"][0]["up"] is True and "bundles" in e2
+
+        ctl.doctor_cached(ttl=0.0)
+        assert calls["n"] == 2, "ttl 过期后没重跑"
+        ctl.doctor_cached(ttl=60.0, force=True)
+        assert calls["n"] == 3
+        ctl._NO_CACHE = True
+        try:
+            ctl.doctor_cached(ttl=60.0)
+        finally:
+            ctl._NO_CACHE = False
+        assert calls["n"] == 4, "旁路时体检必须现跑"
+
+        # clear_caches 写错键 = 旧 extra 静默留着（不报错，但旁路只抹掉一半）
+        ctl.clear_caches()
+        assert set(ctl._HEALTH_CACHE) == {"ts", "checks", "extra"}, "clear_caches 写到了不存在的键"
+        assert ctl._HEALTH_CACHE["checks"] == [] and ctl._HEALTH_CACHE["extra"] == {}
+        assert ctl._TAIL_CACHE == {} and ctl._ANCHOR_CACHE["key"] is None
+        ctl.doctor_cached(ttl=60.0)
+        assert calls["n"] == 5, "clear_caches 后没现跑"
+
+
+def test_screen_reads_each_file_once():
+    """一屏只解析一遍每个源；折叠/级别只作用于时间线，心跳不受 --src 影响（那三盏灯是安全闸门）。"""
+    now = time.time()
+    d = log_dir()
+    write(os.path.join(d, "h3-shim.log"),
+          line("shim", "start", now - 25, 1, data={"host_spawned": True})
+          + line("shim", "heartbeat", now - 21, 2)
+          + line("shim", "heartbeat", now - 1, 3), mtime=now)
+    write(os.path.join(d, "h3-proxy.log"),
+          line("proxy", "connection.opened", now - 3, 4) + line("proxy", "heartbeat", now - 2, 5),
+          mtime=now - 1)
+    write(os.path.join(d, "main.log"),
+          line("main", "h3-observation-failed", now - 20, 6, lvl="error", scope="host.local-h3"),
+          mtime=now - 2)
+
+    seen: list[tuple] = []
+    real_scan = ctl._scan_tail
+
+    def counting(path, size, max_bytes, from_off):
+        seen.append((os.path.basename(path), size, from_off))
+        return real_scan(path, size, max_bytes, from_off)
+
+    canned = {"procs": {}, "bundles": [], "ports": {}, "attempts": [], "comfy_jobs": {},
+              "logs": {}, "upstreams": [{"port": 8000, "up": True, "gpus": []}],
+              "design": {"responding": False, "managed": False}}
+
+    def stub_doctor_cached(ttl, force=False):
+        return ([{"name": "补丁副本", "level": ctl.OK, "detail": "x", "hint": ""}],
+                {"upstreams": canned["upstreams"], "recent": [], "running": [], "bundles": []}, 1.0)
+
+    allw = ("main", "shim", "proxy")
+    with fake(_scan_tail=counting, doctor_cached=stub_doctor_cached,
+              status=lambda ups=None, bs=None, attempts=None: canned):
+        s = ctl.screen(since="30m", want=("main",), ev_max=10, level="", noise=False,
+                       health_ttl=10.0, force_health=False)
+        # 冷读：每个文件扫一次（parse-once），游标此后只读新增字节
+        assert [(n, off is None) for n, _, off in sorted(seen)] == \
+            [("h3-proxy.log", True), ("h3-shim.log", True), ("main.log", True)], seen
+        assert [e["msg"] for e in s["events"]] == ["h3-observation-failed"], "时间线要守 --src"
+        assert len(s["hb"]) == 5, f"三盏灯要 shim+proxy 两条流：{len(s['hb'])}"
+        assert (s["window_err"], s["window_warn"]) == (1, 0)
+        assert s["hidden_noise"] == 0
+
+        seen.clear()
+        s2 = ctl.screen(since="30m", want=allw, ev_max=10, level="", noise=True,
+                        health_ttl=10.0)
+        assert seen == [], "内容没变就不该再读盘（游标）"
+        assert [e["msg"] for e in s2["events"]] == ["start", "heartbeat", "h3-observation-failed",
+                                                    "connection.opened", "heartbeat", "heartbeat"], \
+            [e["msg"] for e in s2["events"]]
+        assert s2["hidden_noise"] == 0, "n 展开折叠时不该报「折叠掉 N 条」"
+
+        s3 = ctl.screen(since="30m", want=allw, ev_max=10, level="", noise=False, health_ttl=10.0)
+        assert [e["msg"] for e in s3["events"]] == ["start", "h3-observation-failed"]
+        assert s3["hidden_noise"] == 4, "折叠掉的必须说明，否则分不清「没发生」还是「被滤掉」"
+
+        s4 = ctl.screen(since="30m", want=allw, ev_max=10, level="error", noise=False,
+                        health_ttl=10.0)
+        assert [e["msg"] for e in s4["events"]] == ["h3-observation-failed"]
+        assert s4["hidden_noise"] == 0 and len(s4["hb"]) == 5, "级别过滤不能关掉三盏灯"
+
+        # 新增一行：只有那个文件被增量扫一次，from_off 是游标（不是 None=冷读）
+        append(os.path.join(d, "h3-shim.log"), line("shim", "artifact.saved", now, 9))
+        seen.clear()
+        s5 = ctl.screen(since="30m", want=allw, ev_max=10, level="", noise=True, health_ttl=10.0)
+        assert [n for n, _, _ in seen] == ["h3-shim.log"] and seen[0][2] is not None, seen
+        assert s5["events"][-1]["msg"] == "artifact.saved"
+
+        s6 = ctl.screen(since="5s", want=("main",), ev_max=10, level="", noise=False,
+                        health_ttl=10.0)
+        assert s6["events"] == [], "窗口外的事件不该进时间线"
+        assert len(s6["hb"]) == 4, "窗口内只剩那 4 条 shim/proxy 事件（含刚追加的 artifact.saved）"
+
+
+# --------------------------------------------------------------------------- 一屏渲染
+def view(checks: list, want: tuple = ("shim", "proxy", "main")) -> dict:
+    """只喂 render() 需要的字段：体检项现造，别为了渲染用例去跑真远端 / 真台账。"""
+    return {"ts": time.time(), "since": "30m", "ev_max": 5, "want": list(want), "level": "",
+            "checks": checks, "hb": [], "events": [], "noise": False, "hidden_noise": 0,
+            "window_err": 0, "window_warn": 0, "health_age": 0.0,
+            "extra": {"upstreams": [{"port": 8000, "up": True, "version": "0.49.3",
+                                     "gpus": [{"vram_free_gb": 1.4, "vram_total_gb": 24.0}]}],
+                      "running": [], "recent": [], "bundles": []},
+            "status": {"procs": {"shim(主程序子进程)": [], "proxy.py": [7]}, "ports": {},
+                       "comfy_jobs": [], "design": {"responding": False}}}
+
+
+def ck(name: str, level: str, detail: str = "d", hint: str = "") -> dict:
+    return {"name": name, "level": level, "detail": detail, "hint": hint}
+
+
+def test_render_hidden_warn_summary():
+    """底栏统计全部判定，正文只画其中几项：差额必须补成摘要行，画过的别重复。"""
+    checks = [ck("远端 8000", ctl.WARN, "0.49.3 · 1.4/24.0 GB free", "显存吃紧：会互相排队"),
+              ck("常驻 proxy 副本 == 工作区", ctl.WARN, "副本 sha 不同", "install-service --force"),
+              ck("vendor 基线 == 已安装原版", ctl.OK)]
+    lines = ctl.render(view(checks), 100, 0)
+    assert sum(1 for ln in lines if "体检告警（正文没画的" in ln) == 1, lines
+    hit = [ln for ln in lines if "常驻 proxy 副本" in ln]
+    assert len(hit) == 1 and hit[0].lstrip().startswith("⚠"), hit
+    assert any("install-service --force" in ln for ln in lines), "hint 要跟着落一行"
+    # 「远端 」族已在显存条里（⚠ 吃紧），摘要不能再把它抄一遍
+    assert sum(1 for ln in lines if "1.4/24.0 GB" in ln) == 1, lines
+    assert any("体检 0 ERR / 2 WARN" in ln for ln in lines), lines
+    # 底栏数全部判定（远端那条也算），摘要只补「正文画过」之外的那一条
+    assert sum(1 for ln in lines if ln.startswith(" ⚠ ") and "副本 sha" in ln) == 1, lines
+
+    bad = ctl.render(view(checks + [ck("正在生成的任务", ctl.ERR, "2 个 running")]), 100, 0)
+    assert any(ln.lstrip().startswith("✗ 正在生成的任务") for ln in bad), bad
+    assert any("体检 1 ERR / 2 WARN" in ln for ln in bad), bad
+
+    # 全 OK：一节都不该出现（别为「没有问题」占屏）
+    assert not any("体检告警" in ln for ln in ctl.render(view([ck("vendor 基线 == 已安装原版", ctl.OK)]), 100, 0))
+    # Design 视图有意只看远端 + 18188，LibTV 的告警不在那里铺开
+    d = ctl.render(view(checks, want=("design",)), 100, 0)
+    assert not any("体检告警（正文没画的" in ln for ln in d), d
+    assert any("按 f 切回 LibTV" in ln for ln in d), "Design 视图仍要把 LibTV 收成一行全局摘要"
+
+
+def test_render_two_pages():
+    """主屏只留状态 + 时间线；台账/端口与全量体检归明细页，两页合起来不许漏判定。"""
+    checks = [ck("远端 8000", ctl.OK, "0.49.3 · 22.4/24.0 GB free"),
+              ck("正在生成的任务", ctl.OK, "0 个 running / 共 28 个 attempt"),
+              ck("补丁锚点 :: 副本", ctl.INFO, "11 针在位"),
+              ck("comfy-cli background 键", ctl.WARN, "background 键丢失", "应为 (10.203.3.52, 8000, 1)")]
+    s = view(checks)
+    s["extra"]["recent"] = [{"ordinal": 28, "phase": "succeeded", "terminalReason": None,
+                             "progress": None, "delivered": True}]
+    s["status"]["comfy_jobs"] = [{"status": "completed", "host": "10.203.3.52",
+                                  "port": 8000, "outputs": 3}]
+    ops = ctl.render(s, 100, page="ops")
+    det = ctl.render(s, 100, page="health")
+    assert not any("通路 1 台账" in ln for ln in ops), "台账已挪到明细页，主屏要给时间线让高度"
+    assert any("通路 1 台账" in ln for ln in det) and any("#28" in ln for ln in det), det
+    assert any("通路 2 comfy job" in ln for ln in det) and any(
+        "completed" in ln and "out=3" in ln for ln in det), det
+    assert not any("时间线（" in ln for ln in det), "明细页不画时间线"
+    assert sum(1 for ln in det if "体检全部判定（4 项" in ln) == 1, det
+    # 页脚（含体检计数）在两页都在 —— 换页不该改变「能不能安全重部署」那句话
+    assert sum(1 for ln in det if "体检 0 ERR / 1 WARN" in ln) == 1, det[-4:]
+    assert any("体检 0 ERR / 1 WARN" in ln for ln in ops), ops[-4:]
+    # 不变量：doctor 的每一项都能在某一页上找到（否则计数就成了无源之数）
+    for c in checks:
+        assert any(c["name"] in ln for ln in ops + det), c["name"]
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    try:
+        for fn in fns:
+            fn()
+            print(f"✅ {fn.__name__}")
+        print(f"\n{len(fns)} 项通过（ctl 观察层）")
+    finally:
+        for p in _TMP:
+            shutil.rmtree(p, ignore_errors=True)

@@ -692,7 +692,7 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ---
 
-## 7. 验收时间线（真实生成台账，#16–#26）
+## 7. 验收时间线（真实生成台账，#16–#28）
 
 原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
@@ -712,15 +712,147 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 | 24 | 3m35s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N5 流式回写首跑 | 3,678,246 / `9cb8c7ef` | `视频_15.mp4` |
 | 25 | 2m35s | 1 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；1.1.22 首跑 | 3,357,126 / `a7c4d419` | `视频_16.mp4` |
 | 26 | 2m38s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N6a 节点缓存首跑 | 4,404,068 / `58ac74f9` | `视频_17.mp4` |
+| 27 | 3m09s | 1 | `route.selected{reason:"graph", sig:"349682e890e45108"}` → `:8001`；N6a 缓存**命中**（`nodes.cache_hit{age_s:55774.4}`） | 3,990,741 / `e533ef6a` | `视频_18.mp4` |
+| 28 | 5m32s | 2 | sidecar 钉死 `:8001` + `policy=fixed`；**full 权重首跑**（台账 `edition=full`，仍挂 Turbo） | 4,020,812 / `f0dd2c20` | `视频_19.mp4` |
 
-十一次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十一次均跑过 `ctl smoke`；
-#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，#24–#26 为 0 提醒。
+十三次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十三次均跑过 `ctl smoke`；
+#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，#24–#28 为 0 提醒。
 #26 启动时没有旧缓存，`nodes.fetched{source:"upstream",count:1403}`，bootstrap→nodes.fetched 约 2.29 s，
-随后写入 0600 的 `shim-nodes.json`；本次没有缓存命中，不能据此计算 spawn 提速。
+随后写入 0600 的 `shim-nodes.json`；那次没有命中，算不出提速。
+2026-12-30 补齐三次连续 spawn 的对照（同一 `LibTV-P.app`、同一项目「试验项目」，`ts` 一律 UTC）：
+- **命中**（#27 的 shim，pid 51536）：`nodes.cache_hit{count:1403, age_s:55774.4, ttl_s:86400}` →
+  `nodes.fetched{source:"cache"}`；shim `start 22:53:02.253` → `attestation.sent 22:53:02.266` = **13 ms**；
+  主进程 `Process Runtime lifecycle` 的 `spawned 22:53:02.129` → `ready 22:53:02.774` = **0.645 s**。
+- **回源**（#26 的 shim，pid 50171）：`start 07:23:25.603` → `attestation.sent 07:23:27.898` = **2.295 s**；
+  `spawned 07:23:25.480` → `ready 07:23:28.496` = **3.016 s**。
+- **反向对照**（#28 的 shim，pid 53424）：sidecar 把集群改成单台 → `nodes.cache_invalid{reason:"fingerprint"}` →
+  `nodes.fetched{source:"upstream",count:1404}`（2.26 s），`spawned 22:58:32.253` → `ready 22:58:34.842` = **2.589 s**；
+  换集群不借旧列表，指纹判据成立。
+`attestation.built` 在 #26/#27 都是 31,201 B / 1403 节点（#28 是 31,222 B / 1404，远端自己多了一个节点）
+⇒ 缓存不改变凭证内容。省下的只有 `/object_info` 那一趟：这两次它 2.3 s，历史最慢 25.7 s，
+所以「3.0 s → 0.65 s」是这一对的实测差，不是稳定收益。
+同日补查确认 #26 本身就是 Turbo 真跑，无需新增 attempt：台账 `request.turbo=true`，从 `:8001` 的
+`/history/35dac5c7-23e8-48e7-931a-4857624516f0` 读回原始 graph，`140:139 PrimitiveBoolean=true`
+同时选择模型与步数两个开关；`140:134` 挂载
+`minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`（strength=1.0），
+`140:136` 的 true 分支为 `140:138 PrimitiveInt=8`（false 分支 `140:137=20`），
+`BasicScheduler.steps` 接 `140:136`。界面上未见独立 Turbo 开关，但 Agent 提交路径确实携带该字段；
+补查后复跑 `smoke --attempt 26 --since 4h` 仍为 0 提醒。
 严格豁免落地后，#22/#23 以 `smoke --attempt N --since 30d` 复跑均为 exit 0，仅主进程检查保留 1 项 WARN；
 口径见 `LibTV-DESIGN.md` §7、§9 与 §12 的已收口结论。
 
-**能从这张表读出来的**：
+full 最小权重下载（不是生成 attempt）：2026-12-29 17:08–18:34 经专用密钥 SSH 到 `lenovo@10.203.3.52`，
+直接在远端共享模型目录运行 `curl -C -`，两个文件并行下载到 `.part`，随后 `Get-FileHash` 全量校验并同卷改名。
+fl2va 为 66,280,487,368 B，SHA-256 `907d4add438438ec1544f5240c3b38532ed934fe6be75677a6bbda2a6fdd6182`；
+BF16 文本编码器为 51,506,295,256 B，SHA-256
+`600d567f6a9629c8574e8e7041b199bdd9c59a986afa7906910a81919610607d`，均与 LibTV artifact catalog 一致。
+完成后三台 `/object_info` 均在 `UNETLoader`/`DiffusionModelSelector`/`DiffusionModelLoaderKJ` 看到 fl2va，
+在 `CLIPLoader`/`DualCLIPLoader`/`TripleCLIPLoader` 等看到文本编码器；没有重启远端进程。
+坑：较长的 PowerShell `-EncodedCommand` 被远端以「命令行太长」拒绝，多行脚本经 stdin 又只执行了开头；
+改成 ssh 传一条直接调用 `curl.exe` 的短命令后正常，等待进程退出再校验的脚本可正常执行。
+
+full 第三件 `minimax_h3_ref2va_bf16.safetensors`（同样不是生成 attempt）：单连接 `curl -C -` 被**按连接限速**
+（实测约 2.5 MiB/s），跑到 20:22:14 停在 19,063,414,784 B 后连接以 `curl_exit 255` 断开。保留该前缀，
+把剩余 47,217,072,584 B 切成 8 段（每段 5,902,134,073 B，绝对 range 起点 19063414784 / 24965548857 /
+30867682930 / 36769817003 / 42671951076 / 48574085149 / 54476219222 / 60378353295，末段止于 66280487367），
+用 `curl -r <from>-<to>` 并行下到同目录的 `_ref2va_segN.bin`；`download.liblib.art` 对 range 请求回 206，
+分段可行。20:45–20:46 八段全部 exit 0、长度精确，合并任务按序 append 到 `.part` → 核对总长 → 改名 → 删分段，
+20:53:50 落定 `minimax_h3_ref2va_bf16.safetensors` = 66,280,487,368 B。
+SHA-256 由**合并之后独立再跑一次** `Get-FileHash` 得到
+`e32c54c1a7b4f5f397f195cea267ccb18806303bb665678c4bee60953bdf3026`，与 catalog 一致（不拿脚本自证当结论）。
+三台 `/models/diffusion_models` 与 `/object_info/UNETLoader` 都能枚举该文件，`minimax_h3_fl2va_bf16` 同时在列；
+仍然没有重启远端。清理后 C: 空闲 191,158,206,464 B（178.0 GiB）。
+
+### full 档位首次真跑（2026-12-30，#28）
+
+做法：`local-h3/shim-upstream.json` 写
+`{"upstreams":[{"host":"10.203.3.52","port":8001}],"policy":"fixed","debug_dir":"/tmp/h3_probe_full"}`
+（把 full 钉在一张卡上，顺带把上游 dump 开到一个**新目录**，别覆盖 `/tmp/h3_probe` 的契约 fixture），
+`python3 ctl.py down --shim` 重载（0 running 才放行），再 `ctl generate`，提示词里写死「档位=full（quality 传 full）」。
+新的 shim（pid 53424）在 `start` 事件里回显 `upstreams=["10.203.3.52:8001"] policy=fixed`，
+`bootstrap generation=2` —— 主进程在 pkill 后自己重 spawn，generation 递增，符合 §3.1。
+
+档位判据两条独立来源，都指到 full：
+- 台账 `request`：`edition=full`、`capability=t2v`、`turbo=true`；
+- 上游 history 的原始 graph（`/tmp/h3_probe_full/history-*.json` 的 `prompt` 元组，与 `prompt.json` 一致）：
+  `140:127 UNETLoader=minimax_h3_fl2va_bf16.safetensors`、`140:128 CLIPLoader=qwen3vl_32b_minimax_h3_bf16.safetensors`，
+  VAE 仍是 `minimax_h3_video_vae_fp16.safetensors` / `minimax_h3_audio_vae_fp32.safetensors`；
+  Turbo 分支仍开着（`140:139 PrimitiveBoolean=true` → `140:134 LoraLoaderModelOnly=…turbo_8step…` + `140:136=8` 步）。
+  ⇒ 这一跑是 **full 权重 + Turbo 8 步 t2v**，不是「非 Turbo 的 full」。
+
+结果：跨度 5m32s（同日 lite #27 是 3m09s），1312×736 / 124 帧 / 24 fps，产物 4,020,812 B
+（`sha256[:8]=f0dd2c20`，0600 / nlink=1 / 命名空间目录内唯一），回流 `视频_19.mp4` 同 sha；
+`smoke --attempt 28 --since 4h` 九项全 ✅、0 提醒。`:8001` 提交前 22.4 GB free、跑完再探仍 22.4 GB
+（full 三件换入换出，跟 #21 那次「低 free ≠ 不可用」是同一现象的另一面）。
+24 GB 的 4090 跑 full 没 OOM，但**只跑了一次**，别据此说「full 在 4090 上稳」。
+
+仍未跑到的矩阵格子：full × 非 Turbo（20 步）、full × r2v（真正吃 `minimax_h3_ref2va_bf16` 的那条）、
+以及 `140:138/137` 两条步数分支各自一次；Lite 与 full 的画质对比也没做。
+sidecar 跑完已删除，下一次 spawn 会因指纹不符再回源一次，属预期。
+
+并发实测的坑（下次直接照做）：
+- 聚合吞吐**波动很大**：同一批 8 段，两次 60 s/10 min 采样分别折算 34.7 MiB/s 与 ~9 MiB/s，
+  所以「并行能加速」成立、「多少分钟下完」不能承诺；限速在 CDN 每连接上，不是本机带宽。
+- 分段文件放模型目录里不会被 ComfyUI 枚举（按扩展名过滤），但**必须确认删除**，否则留下 47 GB 垃圾。
+- 包装 ssh 的 Python 脚本若用文本模式 `subprocess.run`，PowerShell 的中文报错是 GBK，
+  会在 `stderr` 解码时抛 `UnicodeDecodeError: 0xd5`（合并脚本因此在最后一步 exit 1，**合并本身已成功**）；
+  取输出要用 bytes 或 `errors="replace"`，或者干脆 ssh 单条命令直出。
+- stdout 不是 tty 时 Python 的 `print` 全缓冲，脚本崩溃即**丢掉全部进度输出**（日志只剩 traceback）；
+  长流程要 `flush=True`，否则事后无法判断走到哪一步。
+
+### full 档位在 LibTV 里到底可不可达（2026-12-29 静态判定，未提交任何 full attempt）
+
+问的是「graph 会不会引用 full 文件名」——不改 graph 是红线，我们不能自己造名字。做法：
+从 `vendor/app.asar.orig` 归档里**按 asar header 直接取文件**（别去 Read/Grep `.unpacked` 符号链接，TCC），
+落到 `/tmp/h3_probe/asar/` 再查。header 解析：`uint32@4` = header pickle 长度、`uint32@12` = JSON 字符串长度、
+JSON 从偏移 16 起、数据基址 `base = 8 + uint32@4`（首次按 8/12 猜偏移会 `JSONDecodeError`）。
+
+读出来的事实（判据已进 DESIGN §3.9 / §11.10）：
+
+- artifact 组是**六组**而非四组：`h3-{lite,full}-{frame,reference,text-encoder}` + `h3-common-vaes` +
+  `h3-turbo-{frame,reference}`；full 三件的 size/sha256 与 12-29 下载校验值逐字节一致。
+- 选档函数 `Gs(edition, capability, turbo)`：`unet = r2v ? reference : frame`，VAE 恒定，只有 turbo 为真才挂 LoRA
+  ⇒ 档位只换三件模型组。
+- 提交 schema `edition: Z._enum(["lite","full"])`；画布 Agent 工具入参名是 **`quality`**，
+  `node_key` 与 `quality` 同时省略时 `Yb()` 会按两档 stage 排名（`ready:3 / starting:2 / installed-stopped:1`）
+  **自动改档** → 真跑必须在指令里写死档位，别默认自己选的就是它。
+- 闸：`queryEnvironment` 的 stage 取决于 `runtime.ready && models.ready`，而 `inspectModels(selection)`
+  **按档位感知**；stage 不在 `{ready, starting, installed-stopped}` 就直接 `throw new Error(stage)`。
+  我方靠补丁 `G4 Ue runtime inspect -> ready` / `G4 De model inspect -> ready` 绕过 —— 这也是受管 `models/`
+  空目录却能跑通 lite 的原因，full 同理不会被要求先下载 171 GiB。
+- 顺带确认 vendor 侧漂移：当前归档是 **1.1.22-1350**（12-29 14:24 抓），chunk 名已是
+  `model-license-consent-store-BfLebLoa.js` / `local-h3-startup-dependencies-C6dzYXlj.js`（另见下文「本轮踩到的坑」#9），
+  `python3 patch/verify_patch.py` 对 `build/app.asar.patched` 11 针全 PATCHED、无漂移。
+
+### 上游入口对比：局域网口 vs 公网口（2026-12-30 实测）
+
+只读探测 `/system_stats`、`/queue`、`/object_info`，**交替采样**避免时段偏置（脚本 `/tmp/h3_probe/bench.py`）。
+
+先确认「两个地址是不是同一实例」：`vram_free=1,486,963,144`、`torch_vram_free=16,859,592`、
+`/system_stats` 1837 B、`/object_info` 3,419,116 B **四项完全一致** ⇒ 同一台 Windows 宿主的两个入口。
+
+| 指标 | `10.203.3.52:8000` | `121.17.49.99:8000` |
+| --- | --- | --- |
+| TCP 连接 ×6 | 72–133 ms，0 失败 | 70–111 ms，0 失败 |
+| ICMP | 通，avg 81.6 ms（σ 15.3） | **100% 丢包**（端口仍可用） |
+| `/system_stats` ×30 | p50 159 / p95 239 / max 284 ms，CV 0.179 | p50 176 / p95 226 / max 235 ms，CV 0.128 |
+| `/queue` ×12 | p50 151 ms，0 失败 | p50 182 ms，0 失败 |
+| **`/object_info` 3.26 MiB ×3** | 2.05 / 2.53 / 2.60 s ⇒ **1.25–1.59 MiB/s** | 4.63 / 5.30 / 6.45 s ⇒ 0.51–0.70 MiB/s |
+
+判读（结论已进 DESIGN §8.3）：
+
+- **唯一可复现的差异在大响应**：三轮交替无一交叉，内网口快 2.4 倍。小请求那 30 个样本里公网 CV 反而更低，
+  属噪声——别拿它翻案（同一天早一轮里内网口还出过一次 464 ms 长尾，两边都只是抖动）。
+- 60 次采样两边都 0 失败，稳定性没有可判别的差别。
+- **测量前提要写清**：当时本机到 `10.203.3.52` 的 RTT 是 80 ms，说明机器**不在同一局域网**（真局域网应 <5 ms）。
+  这轮比的是「同一实例两个入口在眼下这条路径上」，不是严格的局域网 vs 公网；回到局域网内内网口只会更占优。
+- ICMP 被过滤是防火墙/NAT 常见策略，`ping` 不通不代表服务不可用；我方链路（shim / proxy / `ctl`）全走 TCP，
+  从不 `ping`，所以它既不是故障证据也不是优势证据。
+- 公网口 = 无认证 ComfyUI 暴露在公网（`/prompt`、`/free`、`/upload`、`/history` 全开放）。这是**不用它当默认**的
+  主要理由，性能只是次要理由。
+
+**能从这张表读出来的**（指上面的 attempt 台账，不是上面那两节）：
+
 - 显存不是可用性判据。#21 提交前 `:8001` 只剩 1.06 GB free，照样跑通；跑完再探变成 22.38 GB（那 22.9 GB 是上一次模型的驻留，会被换出）。
 - #22→#23 是**同流同卡**的直接证据：`vram_free` 排序本会把第二次挪去刚空出来的 `:8000`，实际按工作流签名留在了 `:8001`。
 - **速度收益判不了**。跨度在 2m36s–3m47s 之间晃，#23 比 #22 只快 9 s，比 #21 还慢 6 s。
@@ -740,3 +872,5 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 7. #24 前的 AX 快速 walk 漏了画布发送按钮，`entire contents` 能找到；整窗回退路径用 `e<N>`。发送按钮恰好是最后一个元素时，空 `value` 的尾 tab 被 `.strip()` 删掉会让第 9 列丢失 → 输出只去 `\r\n`。
 8. 首次粘贴返回 `paste_missing val=`，此时尚无新 attempt；用 Computer Use 真实点击一次编辑器后重跑即成功。AX `focused=yes` 不等于 React 已拿到原生粘贴焦点。
 9. #25 前的 1.1.22 升级中，更新器先在 13:05 `staging-failed`，后于 14:23 以 `update-install` 正常退出并把 `/Applications` 升到 1.1.22；实测 `/tmp/LibTV-P.app` 的补丁 asar 未被覆盖。新版主 chunk 改名为 `model-license-consent-store-BfLebLoa.js` / `local-h3-startup-dependencies-C6dzYXlj.js`；Web 门禁的 `nM` 已变成仅 `win32`，macOS 允许列表是 `nP`，不能只认旧 NEW 文本。
+10. 首页的项目卡片**点不开**：卡片是 React 鼠标事件，AX 只暴露 `AXShowMenu` / `AXScrollToVisible`，没有 `AXPress`；System Events 的 `click at {x,y}`（含双击）与侧栏 `pop up button` 的 `AXPress` 都不产生跳转。⇒ 画布必须由人点开（`ctl generate` 的前置条件），别再花时间试坐标点击；`pick_composers` 找不到「输入 @ 引用节点」就是首页态，不是工具坏了。
+11. `ctl down --shim` 顺手把通路 2 的 LaunchAgent 也 `bootout` 了（8188/8189/8190 一起释放）。重载 shim 之后要 `launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.libtv.h3-proxy.plist` 恢复常驻；只跑 `ctl up` 会让端口在听但服务仍是 booted-out 状态，重启机器就丢。
