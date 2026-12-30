@@ -9,10 +9,10 @@
 
 @answer scope="文档快照：2026-12-28 · LibTV 1.1.21 · Design 4.0.24 · 远端 ComfyUI 0.49.3 × 3"
 @meta locale=zh-CN style=editorial
-@source design title="LibTV Local Proxy 设计与 as-built 规格" path=docs/LibTV-DESIGN.md lines=1:1130
-@source research title="LibTV 逆向、实测与 attempt 台账" path=docs/LibTV-RESEARCH.md lines=1:734
-@source design-spec title="MiniMax Design 第三条线设计与运维" path=docs/MINIMAX-DESIGN.md lines=1:173
-@source design-research title="MiniMax Design 调研与画布会话调试" path=docs/MINIMAX-DESIGN-RESEARCH.md lines=1:547
+@source design title="LibTV Local Proxy 设计与 as-built 规格" path=docs/LibTV-DESIGN.md lines=1:1333
+@source research title="LibTV 逆向、实测与 attempt 台账" path=docs/LibTV-RESEARCH.md lines=1:1017
+@source design-spec title="MiniMax Design 第三条线设计与运维" path=docs/MINIMAX-DESIGN.md lines=1:305
+@source design-research title="MiniMax Design 调研与画布会话调试" path=docs/MINIMAX-DESIGN-RESEARCH.md lines=1:808
 
 ## 先分清三条接入线 {#three-lines}
 
@@ -291,6 +291,22 @@ background = (10.203.3.52, 8000, 1)
 ```
 
 第三项 pid=1 在 macOS 上恒存活，因此 background 键不会因进程检查被清除；远端服务是否可用仍由 HTTP 检查决定。models 族不读这个键，而是硬编码回落 `127.0.0.1:8188`，所以 `proxy.py --multi` 同时映射 8188、8189、8190 到 8000、8001、8002，HTTP 与 WebSocket 均可通过。
+
+@sequence id=comfy-mcp-flow title="通路 2：同一个 local 目标的两种解析"
+| actor agent | Canda Agent · comfy-mcp | frontend |
+| actor cli | comfy-cli 1.12.0 | backend |
+| actor proxy | proxy.py --multi | security |
+| actor upstream | 远端实例 :8000–8002 | cloud |
+| actor out | 项目 comfy_out | database |
+| agent | cli | 35 个工具，每个只是 _run_comfy(...) |
+| cli | upstream | run 与 jobs 族：读 background 键 | emphasis |
+| upstream | cli | job completed | return |
+| cli | out | fetch_outputs 写 comfy_out/jobId_NNN.ext | emphasis |
+| agent | cli | search_models 与 check_models |
+| cli | proxy | models 族：硬回落 127.0.0.1:8188 | emphasis |
+| proxy | upstream | 纯 TCP 1:1 → 8000 / 8001 / 8002 |
+| upstream | proxy | 模型清单与 /object_info | return |
+| proxy | cli | 原样透传，不改远端 /system_stats | return |
 
 workflow 有两个来源：画布导出的 UI workflow，或 comfy-cli 模板库。远端 `/object_info` 有节点只说明代码存在；提交前还要确认 loader 中的权重文件实装。`comfy model download` 主要写本机文件系统，给远端共享池加模型应放到 Windows 宿主的共享模型目录，并按要求校验。
 

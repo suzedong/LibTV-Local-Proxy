@@ -16,6 +16,9 @@ __pycache__/
 .archify/**/*.finalize-summary.json
 .archify/**/*.browser-check.json
 
+# 同上：explainer 直接生成到 docs/ 时，交付回执写在产物旁边，不进仓库
+docs/*.delivery.json
+
 # HTML 交付物的 zip 分享包（由上面的 html 导出，纯缓存）
 .trae-html-share-packages/
 

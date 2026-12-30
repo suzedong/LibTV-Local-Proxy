@@ -15,8 +15,15 @@
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
   `docs/MINIMAX-DESIGN-RESEARCH.md`（§1 调研 / §2 会话绑定）。
 - `docs/LibTV-RESEARCH.md` — 逆向与实测过程（结论的出处，本文不重复推导）
-- `docs/libtv-technical-architecture.svg` — 三条通路的总览图（唯一进 git 的那份；改结构/入口后同步它的标签，
+- `docs/libtv-technical-architecture.svg` — 三条通路的拓扑总览图（改结构/入口后同步它的标签，
   源数据在 `.archify/architecture-libtv-technical-20261228-232315/candidate.json`）
+- `docs/LibTV-GUIDE.html` — 人读版全链路指南，内嵌三张交互图（三条线拓扑、通路 1 生成时序、
+  通路 2 `run/jobs` 直连与 `models` 经 8188 的时序）。**它是生成物，别手改 HTML**：唯一可编辑源是
+  `.archify/explainer-libtv-human-guide-20261228-234927/candidate.archify.md`（图用 `@sequence`/`@architecture`
+  管道行 DSL 写在对应 `##` 面板里；`.gitignore` 只忽略 `.archify/**` 下的产物与回执，
+  两份 `candidate*` 规格是进仓库的，改图就改它们并同一次提交），重生成 = `node <archify>/bin/archify.mjs finalize explainer <那份 md> docs/LibTV-GUIDE.html --json`。
+  「来源」区带不带提交钉 permalink 取决于生成时的仓库状态：旧页面钉在 `46d65af`（已推送的提交），
+  本次 HEAD 尚未推送 → 只列 `docs/xxx.md:1–N`，页内来源链接不再是 GitHub permalink。
 
 ## 两条通路（只有两条）
 
