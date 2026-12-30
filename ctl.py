@@ -1729,11 +1729,13 @@ function run(argv) {
 '''
 
 
-def composer_probe() -> tuple[list[dict], str]:
+def composer_probe(allow_fallback: bool = True) -> tuple[list[dict], str]:
     """一轮枚举：快速遍历 → 无候选再整窗回退。返回 (候选, 不可重试的硬错误)。
 
     硬错误只有一种：快速遍历本身失败（没授权 / System Events 起不来）—— 重试也不会变。
     整窗回退失败不是硬错误，只说明这轮没看到候选。
+    allow_fallback=False 用于窗口快用完时：`entire contents` 要 19–36 s（实测更深可到 100 s+），
+    别在只剩几秒时再启动一趟整窗枚举。
     """
     rc, out = run_osascript(AX_DUMP)
     if rc:
@@ -1741,6 +1743,8 @@ def composer_probe() -> tuple[list[dict], str]:
     cands = pick_composers(ax_rows(out))
     if cands:
         return cands, ""
+    if not allow_fallback:
+        return [], ""
     rc2, out2 = run_osascript(AX_DUMP_ALL, timeout=240.0)
     if rc2:
         print(f"↳ 整窗枚举回退失败（exit {rc2}）：{out2[:200]}")
@@ -1748,24 +1752,49 @@ def composer_probe() -> tuple[list[dict], str]:
     return pick_composers(ax_rows(out2)), ""
 
 
+def pick_tab_hit(rows: list[list[str]], token: str) -> tuple[list[str] | None, list[str]]:
+    """从标签区候选里挑真正要点的那个，返回 (选中, 被排掉的候选)。
+
+    标签条上还有「关闭 X」「新建项目」—— 点错就是关掉项目或弹菜单，必须先排掉；
+    剩下的里优先完全同名，其次 button（group 是整条标签栏的容器，只作兜底）。
+    """
+    skip = ("关闭", "新建")
+    keep, dropped = [], []
+    for r in rows:
+        desc = r[5] if len(r) >= 6 else ""
+        if len(r) >= 6 and not any(p in desc for p in skip):
+            keep.append(r)
+        else:
+            dropped.append(r)
+    tok = (token or "").strip()
+    for want in ((lambda r: r[5].strip() == tok), (lambda r: "button" in r[0])):
+        hit = next((r for r in keep if want(r)), None)
+        if hit:
+            return hit, dropped
+    return (keep[0], dropped) if keep else (None, dropped)
+
+
 def click_tab(token: str) -> str:
     """按名字找顶部标签页元素，并用 HID tap 真点它一次（切到项目画布用）。"""
     with open(AX_TAB, "w", encoding="utf-8") as fh:
         fh.write(ax_src(AX_TAB_SRC))
-    rc, out = run_osascript(AX_TAB, [token], timeout=120.0)
+    rc, out = run_osascript(AX_TAB, [token], timeout=180.0)
     if rc:
         return f"标签页定位失败（exit {rc}）：{out[:200]}"
-    hits = [ln.split("\t") for ln in out.splitlines() if ln.strip()]
-    if not hits:
-        return f"顶部标签区（y<260）没有含「{token}」的元素"
-    cls, x, y, w, h = hits[0][0], int(hits[0][1]), int(hits[0][2]), int(hits[0][3]), int(hits[0][4])
+    rows = [ln.split("\t") for ln in out.splitlines() if ln.strip()]
+    hit, dropped = pick_tab_hit(rows, token)
+    if hit is None:
+        return (f"顶部标签区（y<260）没有可点的「{token}」标签"
+                + (f"（含「{token}」的 {len(rows)} 个候选都被排掉：关闭/新建类控件）" if rows else ""))
+    cls, x, y, w, h = hit[0], int(hit[1]), int(hit[2]), int(hit[3]), int(hit[4])
     cx, cy = x + w // 2, y + h // 2
     with open(AX_CLICK, "w", encoding="utf-8") as fh:
         fh.write(AX_CLICK_SRC)
     rc2, out2 = run_osascript(AX_CLICK, [str(cx), str(cy)], js=True, timeout=60.0)
     if rc2:
         return f"点击失败（exit {rc2}）：{out2[:200]}"
-    return f"已点标签 {cls} 中心 {cx},{cy}（含「{token}」的候选 {len(hits)} 个，取第一个）"
+    note = f"，排掉 {len(dropped)} 个（关闭/新建类）" if dropped else ""
+    return f"已点标签 {cls}「{hit[5]}」中心 {cx},{cy}{note}"
 
 
 def discover_composers(timeout: float = 0.0, baseline: int = 0,
@@ -1778,7 +1807,8 @@ def discover_composers(timeout: float = 0.0, baseline: int = 0,
     deadline = time.monotonic() + max(0.0, float(timeout))
     rnd = 1
     while True:
-        cands, hard = composer_probe()
+        # 首轮一定允许整窗回退（快速 walk 漏节点是实测过的）；后面几轮只剩几秒就别再启动一趟慢枚举
+        cands, hard = composer_probe(rnd == 1 or deadline - time.monotonic() > 30)
         if hard:
             raise Refused(f"{hard}\nosascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
         if cands:
@@ -1824,7 +1854,8 @@ def gen_outcome(row: dict | None, timed_out: bool) -> tuple[int, str, str]:
     """提交之后的判定（exit, 结论, 下一步）。契约级的判定在 `ctl smoke`，这里只管「这次点出去了吗」。"""
     if row is None:
         return 1, "提交后台账里没有新 attempt", \
-            "画布 Agent 可能在反问，或提示词没落到生成入口；看截图，再 `ctl tail --src main --follow`"
+            "画布 Agent 可能在反问或拒绝（要新建节点、参考素材不在画布上），不是慢；" \
+            "看截图 + `ctl tail --src main --follow`，**别直接重跑**（先 `ctl status` 认 ordinal）"
     o, ph = row.get("ordinal"), row.get("phase")
     if timed_out and ph not in TERMINAL:
         return 1, f"attempt #{o} 到 --wait 窗口结束仍是 {ph}（{row.get('stage')} {row.get('progress')}%）", \
@@ -1872,11 +1903,18 @@ def do_generate(args) -> int:
     submit_tmpl = (f"/usr/bin/osascript {AX_SUBMIT} <path> <class> <x> <y> <w> <h> "
                    f"{AX_PROMPT} <send path>")
     if args.dry_run or args.json:
-        plan = [{"cmd": dump_cmd, "why": "快速枚举画布窗口的输入框与按钮（只读，实测 5–14 s）"},
-                {"cmd": dump_all_cmd, "why": "仅快速枚举无候选时执行；entire contents 整窗回退（e<N> 路径）"},
-                {"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return"},
-                {"cmd": f"轮询 {TASKS}/*.json 取 ordinal > {baseline}",
-                 "why": "新 attempt 的权威信号是台账，不是截图"}]
+        plan = [{"cmd": dump_cmd, "why": f"枚举画布窗口的输入框与按钮（只读，实测 5–14 s）；"
+                                         f"无候选时最多重试 {args.find_timeout} s（--find-timeout），"
+                                         f"每轮重试前先确认台账没有 > #{baseline} 的 attempt"},
+                {"cmd": dump_all_cmd, "why": "仅快速枚举无候选时执行；entire contents 整窗回退（e<N> 路径）"}]
+        if args.tab:
+            plan.append({"cmd": f"/usr/bin/osascript {AX_TAB} {shlex.quote(args.tab)} && "
+                                f"/usr/bin/osascript -l JavaScript {AX_CLICK} <cx> <cy>",
+                         "why": "枚举不到时按名字找顶部标签页并用 CGEvent 真点一次"
+                                "（标签是 React 组件，AXPress/AXPick/AXSelected 都不生效）"})
+        plan += [{"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return"},
+                 {"cmd": f"轮询 {TASKS}/*.json 取 ordinal > {baseline}",
+                  "why": "新 attempt 的权威信号是台账，不是截图"}]
         return run_plan(plan, bool(args.dry_run), args.json)
 
     with open(AX_DUMP, "w", encoding="utf-8") as fh:
@@ -1925,7 +1963,11 @@ def do_generate(args) -> int:
         subprocess.run(["screencapture", "-x",
                         f"-R{c['x'] - 40},{c['y'] - 60},{c['w'] + 80},{c['h'] + 160}", shot],
                        capture_output=True)
-        print(f"❌ {args.appear} s 内台账没出现 > #{baseline} 的 attempt；输入框区域截图 → {shot}",
+        print(f"❌ {args.appear} s 内台账没出现 > #{baseline} 的 attempt；输入框区域截图 → {shot}\n"
+              f"   多半是画布 Agent 在反问或拒绝（比如要新建节点、说参考素材不在画布上）——"
+              "它没提交，不是慢。\n"
+              f"   别直接重跑：先 `ctl status` 认 ordinal（> {baseline} 才算这次），"
+              "再决定改提示词还是让它新建节点",
               file=sys.stderr)
         return 1
     print(f"新 attempt #{subj.get('ordinal')} phase={subj.get('phase')} "
@@ -3930,6 +3972,10 @@ def main() -> int:
     gen.add_argument("--require", default=GENERATE_TOKEN,
                      help="提示词里必须出现的令牌，防误走云端链路；置空关闭该闸")
     gen.add_argument("--appear", type=int, default=180, help="等台账出现新 attempt 的秒数")
+    gen.add_argument("--find-timeout", dest="find_timeout", type=int, default=90,
+                     help="枚举不到提交对时的重试窗口（默认 90 s；每轮重试前先确认台账没有新 attempt）")
+    gen.add_argument("--tab", default="",
+                     help="枚举不到时按这个名字用 CGEvent 真点顶部标签页再重试（标签是 React，AXPress 无效）")
     gen.add_argument("--wait", type=int, default=600, help="等新 attempt 落终态的秒数")
     gen.add_argument("--no-wait", dest="no_wait", action="store_true",
                      help="确认新 attempt 出现就返回（后面交给 ctl smoke 判定）")

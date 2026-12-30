@@ -120,7 +120,8 @@ def test_gen_outcome_matrix():
 
 def _args(**kw):
     d = dict(prompt=ctl.DEFAULT_PROMPT, require=ctl.GENERATE_TOKEN, appear=2, wait=2,
-             no_wait=False, dry_run=False, allow_parallel=False, json=False)
+             no_wait=False, dry_run=False, allow_parallel=False, json=False,
+             find_timeout=0, tab="")
     d.update(kw)
     return types.SimpleNamespace(**d)
 
@@ -317,7 +318,7 @@ def test_discover_composers_uses_entire_contents_fallback():
         "button\te202\t1574\t921\t24\t24\t0\t发送\t",
     ])
 
-    def fake_os(path, argv=None, timeout=180.0):
+    def fake_os(path, argv=None, timeout=180.0, js=False):
         calls.append(path)
         if path == ctl.AX_DUMP:
             return 0, ""
@@ -327,12 +328,163 @@ def test_discover_composers_uses_entire_contents_fallback():
 
     ctl.run_osascript = fake_os
     try:
-        hits = ctl.discover_composers()
+        hits = ctl.discover_composers(baseline=99)
     finally:
         ctl.run_osascript = old
     assert calls == [ctl.AX_DUMP, ctl.AX_DUMP_ALL]
     assert len(hits) == 1 and hits[0]["path"] == "e101"
     assert hits[0]["send"] == "e202" and hits[0]["send_enabled"] is False
+
+
+ENTIRE_TSV = "\n".join([
+    "text area\te101\t1039\t845\t561\t64\t1\t输入 @ 引用节点，或指定模型完成任务\t ",
+    "button\te202\t1574\t921\t24\t24\t0\t发送\t",
+])
+
+
+def test_hard_ax_error_does_not_retry():
+    """快速遍历本身失败（没授权 / System Events 起不来）→ 重试也不会变，立刻拒绝。"""
+    old = ctl.run_osascript
+    calls = []
+
+    def fake_os(path, argv=None, timeout=180.0, js=False):
+        calls.append(path)
+        return 1, "Not authorized for assistive access"
+
+    ctl.run_osascript = fake_os
+    try:
+        ctl.discover_composers(timeout=30, baseline=99, interval=0.05)
+        raise AssertionError("枚举失败应拒绝")
+    except ctl.Refused as exc:
+        assert "辅助功能" in str(exc)
+    finally:
+        ctl.run_osascript = old
+    assert calls == [ctl.AX_DUMP], f"硬错误不该重试，也不该走回退：{calls}"
+
+
+def test_empty_enumeration_retries_then_finds():
+    """画布 DOM 只在项目页被激活后才挂上：一轮空不等于没有，要在窗口内再枚举。"""
+    old = ctl.run_osascript
+    calls = []
+
+    def fake_os(path, argv=None, timeout=180.0, js=False):
+        calls.append(path)
+        if path == ctl.AX_DUMP:
+            return (0, "") if calls.count(ctl.AX_DUMP) < 2 else (0, ENTIRE_TSV)
+        if path == ctl.AX_DUMP_ALL:
+            return 0, ""
+        raise AssertionError(f"不该执行脚本：{path}")
+
+    ctl.run_osascript = fake_os
+    try:
+        hits = ctl.discover_composers(timeout=10, baseline=99, interval=0.05)
+    finally:
+        ctl.run_osascript = old
+    assert len(hits) == 1 and hits[0]["path"] == "e101"
+    assert calls.count(ctl.AX_DUMP) == 2, f"第二轮才命中：{calls}"
+
+
+def test_late_rounds_skip_the_slow_entire_contents_fallback():
+    """窗口只剩几秒时别再启动 `entire contents`（19–36 s，深树实测能到 100 s+）。"""
+    old = {k: getattr(ctl, k) for k in ("run_osascript", "task_rows")}
+    calls = []
+    ctl.run_osascript = lambda path, argv=None, timeout=180.0, js=False: (calls.append(path) or (0, ""))
+    ctl.task_rows = lambda limit=6: []
+    try:
+        ctl.discover_composers(timeout=1.0, baseline=0, interval=0.3)
+        raise AssertionError("窗口到点应拒绝")
+    except ctl.Refused:
+        pass
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+    assert calls.count(ctl.AX_DUMP_ALL) == 1, f"只有首轮该走整窗回退：{calls}"
+    assert calls.count(ctl.AX_DUMP) >= 3, f"窗口内应多枚举几轮：{calls}"
+
+
+def test_retry_gate_aborts_when_ledger_already_moved():
+    """#29→#30 的教训：枚举不到但台账已有新 attempt = 上次提交只是落地慢。
+
+    这时再点一次「发送」= 同参数白跑一张卡，所以必须**拒绝并停止**，而不是继续重试。
+    """
+    old = {k: getattr(ctl, k) for k in ("run_osascript", "task_rows")}
+    calls = []
+    ctl.run_osascript = lambda path, argv=None, timeout=180.0, js=False: (
+        calls.append(path) or (0, ""))
+    ctl.task_rows = lambda limit=6: [row(ordinal=30, phase="running", delivered=False)]
+    try:
+        ctl.discover_composers(timeout=600, baseline=29, interval=0.05)
+        raise AssertionError("台账已前进时不该继续重试")
+    except ctl.Refused as exc:
+        assert "别再重试" in str(exc) and "#30" in str(exc), f"要说清是谁已经落地：{exc}"
+        assert "smoke --attempt 30" in str(exc), "要给下一步，而不是让人再点一次"
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+    assert calls == [ctl.AX_DUMP, ctl.AX_DUMP_ALL], f"只该枚举一轮：{calls}"
+
+
+def test_timeout_message_says_what_to_do():
+    old = {k: getattr(ctl, k) for k in ("run_osascript", "task_rows")}
+    ctl.run_osascript = lambda path, argv=None, timeout=180.0, js=False: (0, "")
+    ctl.task_rows = lambda limit=6: [row(ordinal=29)]
+    try:
+        ctl.discover_composers(timeout=0.2, baseline=29, interval=0.05)
+        raise AssertionError("窗口到点应拒绝")
+    except ctl.Refused as exc:
+        assert "输入 @ 引用节点" in str(exc) and "--tab" in str(exc) and "ordinal" in str(exc)
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+
+
+def test_pick_tab_hit_skips_close_and_new():
+    """标签条实测（token=项目）：容器 group + 当前标签 button + 「关闭试验项目」+「新建项目」。
+
+    后两个必须排掉 —— 点错就是关掉项目或弹菜单，而不是切视图。
+    """
+    rows = [["group", "256", "112", "240", "32", "项目标签页"],
+            ["button", "262", "112", "208", "32", "试验项目"],
+            ["button", "470", "118", "20", "20", "关闭试验项目"],
+            ["pop up button", "500", "112", "32", "32", "新建项目"]]
+    hit, dropped = ctl.pick_tab_hit(rows, "项目")
+    assert hit == rows[1], f"应点当前标签按钮，实得 {hit}"
+    assert dropped == [rows[2], rows[3]], "关闭 / 新建类控件要排掉并说明"
+    # 完全同名优先于「任意 button」
+    assert ctl.pick_tab_hit(rows, "试验项目")[0] == rows[1]
+    assert ctl.pick_tab_hit([], "项目") == (None, [])
+    # 只剩被排掉的控件 → 宁可不点
+    assert ctl.pick_tab_hit([rows[2], rows[3]], "项目")[0] is None
+
+
+def test_tab_click_is_a_real_hid_tap_not_axpress():
+    """标签页是 React 组件：AXPress / AXPick / 写 AXSelected 都不切视图，只有 CGEvent 真点有效。"""
+    tab_src = ctl.AX_TAB_SRC.replace("@PROC@", ctl.AX_PROC)
+    click_src = ctl.AX_CLICK_SRC
+    assert "@PROC@" not in tab_src and ctl.AX_PROC in tab_src
+    assert "CGEventPost" in click_src and "kCGHIDEventTap" in click_src
+    assert "kCGEventLeftMouseDown" in click_src and "kCGEventLeftMouseUp" in click_src
+    assert "NSThread.sleepForTimeInterval" in click_src and "$.USleep" not in click_src, \
+        "ObjC.bind() 里没有 USleep，会报 $.$ is not a function"
+    assert "AXPress" not in click_src and "AXSelected" not in click_src
+
+    old = ctl.run_osascript
+    seen = []
+
+    def fake_os(path, argv=None, timeout=180.0, js=False):
+        seen.append((path, list(argv or []), js))
+        if path.endswith("tab.applescript"):
+            return 0, "button\t100\t100\t120\t28\tP1 试验项目"
+        return 0, "click (160, 114)"
+
+    ctl.run_osascript = fake_os
+    try:
+        ctl.click_tab("试验项目")
+    finally:
+        ctl.run_osascript = old
+    assert seen[0][0] == ctl.AX_TAB and seen[0][1] == ["试验项目"]
+    assert seen[1] == (ctl.AX_CLICK, ["160", "114"], True), "点的是元素中心（整数坐标），且走 JXA"
+    assert os.path.isfile(ctl.AX_CLICK), "JXA 脚本要落盘才能被 osascript -l JavaScript 执行"
 
 
 def test_applescript_sources_are_embedded_and_named():
