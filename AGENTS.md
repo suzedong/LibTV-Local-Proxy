@@ -9,6 +9,7 @@
   **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 LibTV-RESEARCH §7**，别两处都写。
   §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 是还能做的；当前未收口的是
   §11.2（GUI 无并发入口）与 §11.4/11.6；§11.10 的 full 四格已于 2026-12-30 跑齐 ✅。
+  （§11.7 整体 ✅，但里面「官方更新后自动重放补丁」那半步仍未做——做的话是 `ctl` 侧的新入口，不是新契约。）
 - `docs/MINIMAX-DESIGN.md` — **MiniMax Design 是第三条线，不属于下面两条通路**：18188 反代、28 个 template
   安装链、桌面依赖预检、自己的状态根 `~/.hub/plugin-data/comfyui/` 与清理闸门。改 `runtime/design_proxy.py`、
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
@@ -71,10 +72,14 @@ python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + Design 1
 python3 ctl.py smoke [--since 3h --attempt N --json]  # --since 默认 3h；要覆盖最近 4h 可显式传 4h
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
                        #   产物不变量 / 成片同 sha 回流；不驱动 GUI，判定别靠回忆（有 FAIL 则 exit 1）
-python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--allow-parallel] [--json]
+python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--find-timeout 90 --tab 项目名]
+                       [--no-wait] [--dry-run] [--allow-parallel] [--json]
                        # 可重放的「点画布」：AppleScript 走辅助功能 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」
                        #   几何配对；保存并还原剪贴板，粘贴后按 Return（AX 点发送不触发 React onClick）；
                        #   提示词必须含 GENERATE_TOKEN，否则可能落云端链路；attempt 只按台账 ordinal 认，不靠时间戳。
+                       #   枚举不到提交对时在 --find-timeout 窗口内重试（画布 DOM 只在项目页被激活后才挂进 AX 树）；
+                       #   **每轮重试前先查台账**：ordinal 已前进 = 上次提交只是落地慢，直接 Refused 而不是再点一次；
+                       #   --tab 用 CGEvent 真点顶部标签页（标签是 React 组件，AXPress/AXPick/AXSelected 都不生效）。
                        #   画布上一个 attempt 在飞时「发送」会变「处理中」→ 没有并发入口（§11.2）；
                        #   --allow-parallel 只松我方 assert_no_running，别指望真能并行。
                        #   它只触发 + 追终态，契约判定仍是 smoke —— 闭环就是 generate → smoke
@@ -202,7 +207,9 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   —— 那 22.9 GB 是上次跑过模型留下的权重，新任务会把它换出。`_pick` 按 `vram_free` 排序只是偏好，**别加显存地板**（会把可用卡误剔）；
   两条通路共用同一批 4090。
 - `shim-upstream.json` 只在 shim 启动时读一次（`_apply_upstream_config()` 由 `main()` 调）→ 改或删 sidecar 之后
-  必须 `ctl down --shim`（0 running 才允许）重载才生效，别指望运行中的 shim 重新读配置。
+  必须 `ctl down --shim`（0 running 才允许）重载才生效，别指望运行中的 shim 重新读配置。`ctl down --shim` 会顺带
+  bootout 通路 2 的 LaunchAgent，恢复用 `ctl install-service --force`；删掉 sidecar = 回到内置三实例（`policy=vram_free`）。
+  `policy=fixed` 时 shim **不发** `route.selected`，在台账时间窗里查不到选路事件不是丢日志（#28–#32 就是这样）。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
 - `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配；outputs 允许集对 `LoadVideo`/`GetVideoComponents` 的放行还会让它们额外产生输出项（LibTV-DESIGN §3.6）。
 - `ctl up` **不能**用 `nohup … &`：那只挡 SIGHUP，proxy 仍在调用方进程组里，AI 的 Shell 一收尾就被整组杀掉
@@ -225,8 +232,11 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   （`vram_free`、`/object_info` 字节数完全一致），ICMP 被过滤（`ping` 100% 丢包）而 HTTP/WS 正常 ——
   我方 shim/proxy/`ctl` 从不 `ping`，别把「ping 不通」当故障，也别把小请求的抖动当快慢结论；
   入口快慢只看 MiB 级响应（`/object_info`、`/view`）的吞吐（LibTV-DESIGN §8.3、RESEARCH §7）。
-- `ctl generate` 报「没找到画布 Agent 输入框」**不等于没提交**：#29→#30 就是因为第一次报错后重试，
-  同一提示词被提交两遍（多跑一次满血、白占一次卡）。判有没有提交只认台账 `ordinal`。
+- `ctl generate` 的「没找到画布 Agent 输入框」是**枚举阶段**的 Refused → 必然没提交（`submit` 还没跑、没按 Return）。
+  多跑一次卡（#30 = #29 的重复采样）来自**把已经提交成功的命令重跑一遍**，不是「报错后重试」。
+  判提交过没有只认台账 `ordinal`；这套判断已固化在 `discover_composers()`：窗口内重试、每轮重试前查台账
+  （ordinal 已前进 → Refused 并给出 `tail --attempt` / `smoke --attempt` 的下一步）、`--tab` 用 CGEvent 切页，
+  别在命令外面自己搓重试。
   画布停在首页时，画布那块 DOM 也不会挂进辅助功能树 —— 要先用真指针事件（CoreGraphics）切到项目标签页。
 - **档位是节点属性**：lite 建的节点不能就地跑 full（画布 Agent 会拒），要新档位就让它新建节点。
   r2v 只要 **1 张**参考，且参考可以是画布上现存的素材节点（不必手工「上传 → 本地上传」）；

@@ -374,6 +374,9 @@ Python 标准库足够（HTTP/WS 隧道/HMAC/struct），零依赖 → 无需 pi
 
 graph 的 `filename_prefix="<outputNamespace>/video"` 已经是命名空间化的，
 `Ar(prompt[2])===graphDigest` 与完成凭证都锚定原图。
+产物名分两段，**两段都不是我方决定的**：受管目录里的 `video_00001_.mp4` 由 ComfyUI 按 `filename_prefix` +
+它自有的 `%05d` 生成（shim 原样落盘、不改名 —— 完成凭证绑的就是这个名字）；项目 `resources/` 里的名字由
+**主进程**按画布节点标题生成（`<节点标题>[_N].mp4`，`_N` 是同名冲突计数，与 attempt 序号无关）。
 ⇒ 只要不碰 graph，digest 与凭证链自动成立。**任何「智能改图」（换采样器、换模型、注入 LoRA）都必须重算 digest**，
 那是另一条风险线，当前明确不做（见 D9）。
 
@@ -745,10 +748,14 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 `--json` 只输出计划、不执行。`start` 默认进入 TUI，目前没有 `--json`）：
 
 ```
-python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]
+python3 ctl.py generate [--prompt TEXT] [--appear 180 --wait 600] [--find-timeout 90 --tab NAME]
+                      [--no-wait] [--dry-run] [--allow-parallel] [--json]
                       # 可重放的「点画布」（§9）：辅助功能枚举窗口 → 认画布 Agent 输入框（描述含「输入 @ 引用节点」
                       #   + 右下「发送」几何配对）→ 聚焦 → 剪贴板粘贴 → Return；闸：令牌、无 running 任务、
                       #   有在跑的补丁副本、class+坐标二次校验、粘贴读回、「发送」贴完变亮。
+                      #   枚举不到提交对时在 --find-timeout 内再枚举（画布 DOM 要项目页被真指针事件激活才挂进 AX 树；
+                      #   --tab 用 CGEvent 点顶部标签页，标签是 React 组件 —— AXPress/AXPick/写 AXSelected 都不切视图）；
+                      #   **每轮重试前先查台账**：ordinal 已前进 = 上次提交只是落地慢，再点一次就是同参数白跑一张卡。
                       #   之后按台账 ordinal 追新 attempt 到终态；契约判定仍交给 smoke。会创建真实任务
 python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
                        [--orig ORIG.asar] [--seed-from APP]
@@ -824,10 +831,12 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
 | 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 28 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
-| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次 **#26**（N6a 缓存首跑，`route.selected{reason:"graph"}` → `:8001`，2m38s）smoke 0 提醒；**#25** 为 1.1.22 首跑；#22/#23 的收尾单次观测超时已按 §9 的严格豁免复跑为 exit 0、1 项 WARN | 无 full 档位、无 Turbo 关闭；**多 attempt 并行在画布路径上做不到**（§11.2）。逐次台账、产物 sha、跨度与「速度收益判不了」的理由见 `LibTV-RESEARCH.md` §7 |
+| 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次真跑的台账（序号、跨度、产物 sha、回流名）**只登记在 `LibTV-RESEARCH.md` §7**，本行不复制 | **只剩多 attempt 并行在画布路径上做不到**（§11.2）；档位矩阵 lite/full × t2v/i2v/r2v/flf2v × Turbo 已于 2026-12-30 跑齐（§11.10） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| 观察层 | `test_ctl_observability.py` ✅ 8 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode |
+| 观察层 | `test_ctl_observability.py` ✅ 10 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode |
+| 生成的单测 | `test_generate.py` 26 项 ✅ | `ctl generate` 的提交对配对（几何 + 文本）、`discover_composers()` 的枚举窗口重试与**每轮重试前的台账 `ordinal` 闸**（已前进 → Refused，不再点一次）、慢枚举（`entire contents` 回退）只给前 30 s 预算、`--tab` 标签定位排掉「关闭 X」「新建项目」并走 CGEvent 真点击、剪贴板保存/还原、`--dry-run` 计划与拒绝文案 | 不驱动真 GUI（真按钮链路只在真跑时验证，判定归 `ctl smoke`）；辅助功能授权本身不可测 |
+
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
@@ -870,12 +879,23 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    负例：`--attempt 11 --since 30d`（产物已被 §12#2 的手工清理删掉）→ 5 项 FAIL、exit 1，证明它不是橡皮章。
    **它不驱动 GUI**：触发那一步是下面 3 的 `ctl generate`；smoke 只把判定从回忆里拿出来。
    逐次实测结果与产物 sha 见 `LibTV-RESEARCH.md` §7。
-3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--no-wait] [--dry-run] [--json]`
-   （`tests/test_generate.py` 19 项，含 smoke 豁免边界）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
+3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--find-timeout 90 --tab NAME]
+   [--no-wait] [--dry-run] [--allow-parallel] [--json]`
+   （`tests/test_generate.py` 26 项，含 smoke 豁免边界与重试闸）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
    （class / 路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
    只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
    `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。快速 walk 找不到提交对时，
    自动再用 `entire contents of window 1` 枚举；此时路径为 `e<N>`，submit 仍会重新定位并复核 class/几何。
+   一轮两趟都没候选 → 在 `--find-timeout`（默认 90 s）窗口内再枚举：画布那块 DOM 只在**项目标签页被真指针事件激活后**
+   才挂进辅助功能树，停在首页时永远枚举不到。`--tab <标签页名>` 时先按名字定位顶部标签元素（`y<260`），
+   再用 CoreGraphics `CGEventPost(kCGHIDEventTap, …)` 点它的中心 —— 标签页是 React 组件，
+   `AXPress` / `AXPick` / 写 `AXSelected=true` 实测全部「成功」但视图不变；定位时会排掉「关闭 X」「新建项目」
+   这类同区控件（点错就是关项目或弹菜单）。
+   **重试闸**（#29/#30 的教训，已固化在 `discover_composers()`）：每一轮重试前先读台账，
+   只要出现 `ordinal > 基线` 就直接 Refused —— 那说明上一次提交只是落地慢，再枚举再点就是同参数白跑一张卡；
+   拒绝信息里给出 `tail --attempt` / `smoke --attempt` 的下一步，而不是让人自己重跑。
+   反过来，枚举阶段的 Refused **必然没提交**（`submit` 还没执行、没按 Return），别把两件事混成一条经验。
+   整窗回退只在首轮、或窗口剩余 >30 s 时才启动（`composer_probe(allow_fallback=…)`）—— 慢枚举不能把重试窗口撑爆。
    `run_osascript()` 只去行尾换行、不 strip 空白，否则最后一个元素的空 `value` 会丢掉尾 tab 和第 9 列。
    四条实现约束（都已固化在代码里，成因见 `LibTV-RESEARCH.md` §7）：提示词必须走**剪贴板粘贴**而非 `set_value`
    （后者会把输入框里的 @节点 mention 压成纯文本）；提交必须用 `key code 36`，AX 点「发送」不触发 React `onClick`；
@@ -889,7 +909,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    `timed_out`。同源口径还有 smoke 的「心跳 `backfilled` 峰值」——周期 30 s，刚回写就读会得 0。
    并发边界（§11.2）：attempt 在飞时该位置按钮变「处理中」，而 `pick_composers` 要求描述恰为「发送」→ 第二次
    提交在**发现阶段**就被拒；这不是工具失效，是产品没有并发入口。`--allow-parallel` 只松 `assert_no_running` 一道闸。
-   `--dry-run` 列出快速枚举、整窗回退、提交与台账轮询；回退只在快速枚举无候选时执行。逐次真跑记录（判据、产物 sha、跨度）见 `LibTV-RESEARCH.md` §7。
+   `--dry-run` 列出快速枚举、整窗回退、（给了 `--tab` 时）标签页定位 + CGEvent 点击、提交与台账轮询；回退只在快速枚举无候选时执行。逐次真跑记录（判据、产物 sha、跨度）见 `LibTV-RESEARCH.md` §7。
 
 已补齐的三项（§3.6/§3.7/§3.8 三条最脆契约）用 `/tmp/h3_probe/` 的真 fixture 复检；fixture 不存在时自动跳过合成用例仍全跑。
 
@@ -967,7 +987,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 每次 `/history` 轮询、`shim-routes.json` 落表都同实例；后者验证 `reason:"graph"` 把同一个工作流留在了热卡上
 （`vram_free` 排序本会挪去刚空出来的 `:8000`）。两次 `ctl smoke` 均 0 项提醒。
 路由事件的完整字段与逐次台账见 `LibTV-RESEARCH.md` §7。
-单元侧由 `tests/test_multi_upstream_routing.py` 21 项固化（含 8 的三条：签名忽略文本/seed/命名空间、
+单元侧由 `tests/test_multi_upstream_routing.py` 28 项固化（含 8 的三条：签名忽略文本/seed/命名空间、
 热卡优先、`queued` 超阀让位）。
 
 **sticky 的收益尚未量化**：#22（冷）2m56s vs #23（热）2m47s，只差 9 s，且比 #22 之前跨实例冷跑的 #21（2m41s）
@@ -987,7 +1007,7 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
   `ctl generate --allow-parallel` 只松我方自己的闸（`assert_no_running`），松不了产品的闸，
   于是在发现阶段就拒：「没找到画布 Agent 输入框（描述含「输入 @ 引用节点」，右下方带「发送」按钮）」。
   **v1.1.21 的画布路径上「两个节点同时生成」不可达，缺口在 LibTV 侧，不在我方。**
-- 我方这一侧的并发已固化成测试（`test_multi_upstream_routing.py` 21 项里的两条）：
+- 我方这一侧的并发已固化成测试（`test_multi_upstream_routing.py` 28 项里的两条）：
   `test_two_concurrent_attempts_keep_their_own_instance` —— 两个 attempt 同时在飞时 `prompt_id`、亲和、
   产物坐标互不串，`nsA`/`nsB` 各落一份，且把 B 卡的产物字节改成可分辨值后仍各取各的（证明不是「谁显存大谁兜底」）；
   `test_concurrent_polls_backfill_the_namespace_once` —— 同一个 attempt 八个 handler 并发轮询 `/history`，
@@ -1193,8 +1213,10 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
 - 跑这两格的前置与旧结论不同（§11.3 已改）：**1 张画布素材就够 r2v**，档位则必须在**新建节点**上要
   （lite 节点不能就地换档），且**跑前要让 Agent 确认参考素材还在画布上**——旧的 `v-6gEjSr1qrj` 就是因参考素材
   被移出画布而接不上。`@` 提及弹层在辅助功能树里枚举不到（真按键 `@` 后输入框仍为空），不必再走那条路。
-- 重复采样 #30（与 #29 同参数的 t2v）是误判「没找到输入框」= 「没提交」造成的，反而给出 n=2：473 s / 472 s。
-  **`ctl generate` 报错不等于没提交，重试前先认台账 ordinal。**
+- 重复采样 #30（与 #29 同参数的 t2v）反而给出 n=2：473 s / 472 s。成因此前记错了，按当轮的 `ctl generate` 输出纠正：
+  报错的那两轮是在**枚举阶段** Refused（`submit` 没执行、没按 Return）→ 它们确实没提交；
+  #30 是**把已经提交成功的那条命令又跑了一遍**（第二次的基线已写着 `#29`）。
+  所以判据是台账 `ordinal`，不是「有没有报错」；这套重试与闸已固化进 `discover_composers()`（§9 3）。
 
 逐次证据在 LibTV-RESEARCH §7「full 档位首次真跑」「full × 非 Turbo（standard 20 步，#29）」
 「full × r2v（standard 20 步，#31）」「full × r2v × Turbo（4 步 LoRA，#32）」。

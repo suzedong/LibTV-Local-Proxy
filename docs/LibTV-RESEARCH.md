@@ -692,7 +692,7 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ---
 
-## 7. 验收时间线（真实生成台账，#16–#28）
+## 7. 验收时间线（真实生成台账，#16–#32）
 
 原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
@@ -714,9 +714,14 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 | 26 | 2m38s | 2 | `route.selected{reason:"graph", sig:"62c910c96c591421"}` → `:8001`；N6a 节点缓存首跑 | 4,404,068 / `58ac74f9` | `视频_17.mp4` |
 | 27 | 3m09s | 1 | `route.selected{reason:"graph", sig:"349682e890e45108"}` → `:8001`；N6a 缓存**命中**（`nodes.cache_hit{age_s:55774.4}`） | 3,990,741 / `e533ef6a` | `视频_18.mp4` |
 | 28 | 5m32s | 2 | sidecar 钉死 `:8001` + `policy=fixed`；**full 权重首跑**（台账 `edition=full`，仍挂 Turbo） | 4,020,812 / `f0dd2c20` | `视频_19.mp4` |
+| 29 | 7m53s | 3 | sidecar 钉死 `:8001` + `policy=fixed`（fixed 不探测 ⇒ 无 `route.selected`）；节点缓存命中 `age_s:10844` | 3,710,777 / `c5e26864` | `视频_20.mp4` |
+| 30 | 7m52s | 3 | 同上、同一 shim 进程连跑；**#29 的同参数重复采样**（成因见下节「…+ 一次重复采样（#30）」） | 4,230,238 / `a7067a71` | `视频_21.mp4` |
+| 31 | 9m23s | 4 | 同上；**full × r2v** 首跑（`minimax_h3_ref2va_bf16.safetensors` 66.28 GB 首次真加载） | 2,824,828 / `cce595fa` | `视频_22.mp4` |
+| 32 | 2m38s | 5 | 同上；**full × r2v × Turbo**（4 步 LoRA）—— 矩阵最后一格 | 2,588,455 / `74520fb9` | `视频_23.mp4` |
 
-十三次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十三次均跑过 `ctl smoke`；
-#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，#24–#28 为 0 提醒。
+十七次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十七次均跑过 `ctl smoke`；
+#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，**#24–#32 为 0 提醒**
+（#29–#32 每次九项全 ✅，判据见 `LibTV-DESIGN.md` §9）。
 #26 启动时没有旧缓存，`nodes.fetched{source:"upstream",count:1403}`，bootstrap→nodes.fetched 约 2.29 s，
 随后写入 0600 的 `shim-nodes.json`；那次没有命中，算不出提速。
 2026-12-30 补齐三次连续 spawn 的对照（同一 `LibTV-P.app`、同一项目「试验项目」，`ts` 一律 UTC）：
@@ -786,8 +791,10 @@ SHA-256 由**合并之后独立再跑一次** `Get-FileHash` 得到
 （full 三件换入换出，跟 #21 那次「低 free ≠ 不可用」是同一现象的另一面）。
 24 GB 的 4090 跑 full 没 OOM，但**只跑了一次**，别据此说「full 在 4090 上稳」。
 
-仍未跑到的矩阵格子：full × 非 Turbo（20 步）、full × r2v（真正吃 `minimax_h3_ref2va_bf16` 的那条）、
-以及 `140:138/137` 两条步数分支各自一次；Lite 与 full 的画质对比也没做。
+当时（#28 之后）列为「仍未跑到」的格子，同一天内全部补齐 ✅：full × 非 Turbo = **#29**（#30 是它的重复采样）、
+full × r2v = **#31**、full × r2v × Turbo = **#32**；`PrimitiveInt` 的 true/false 两条步数分支也各验过
+（#28 走 true → 8 步、#29/#31 走 false → 20 步、#32 走 true → 4 步，见下面三节的 graph 节点表）。
+**Lite 与 full 的画质对比仍未做**——肉眼不算判据，真要做得先定可复核的口径（`LibTV-DESIGN.md` §11.10）。
 sidecar 跑完已删除，下一次 spawn 会因指纹不符再回源一次，属预期。
 
 并发实测的坑（下次直接照做）：
@@ -839,9 +846,12 @@ VAE 仍是 video fp16 / audio fp32，**没有 `LoraLoaderModelOnly`、没有 `Co
 
 ### full × r2v（standard 20 步，2026-12-30，#31）+ 一次重复采样（#30）
 
-先记账：`#29` 之后我又跑了一次同样的提示词，得到 **#30** —— 那次不是计划内的样本，是我误判：
-第一次 `ctl generate` 报「没找到画布 Agent 输入框」（当时画布那块 DOM 没挂进辅助功能树），我以为没提交就重试，
-结果两次都提交了。**「找不到输入框」≠「没提交」，重试前只认台账 ordinal。**
+先记账：`#29` 之后**同一条 `ctl generate` 又被跑了一遍**（`h3_gen_cell1.log` 开头那行的基线已经写着 `#29`），
+于是有了 **#30** —— 那次不是计划内的样本，等于一次同参数重复采样。顺带纠正我此前写下的归因：
+当时真正报错的两轮（`h3_gen_cell2.log`）是在**枚举阶段**就 Refused（「没找到画布 Agent 输入框」），
+`submit` 那一步根本没执行 → **那两次确实没提交**。所以「找不到输入框」≠「已经提交」这个担心，
+实际落在另一处：提交返回 `OK pasted=yes send=enabled cleared=yes` 而台账没有新 attempt（见下文的 Agent 拒绝）。
+判提交过没有只认台账 `ordinal`：枚举失败必然没提交（Refused 在按 Return 之前），重跑一条**已经提交成功**的命令才会多跑一次卡。
 #30 反而成了同参数重复采样：`edition=full`、`turbo=false`、`capability=t2v`、1312×736/124 帧，
 跨度 **472 s**（#29 为 474 s），产物 4,230,238 B `sha256[:8]=a7067a71`、0600、nlink=1、目录内唯一，
 回流 `resources/视频_21.mp4`；`smoke --attempt 30 --since 60m` 九项全 ✅、0 提醒。
