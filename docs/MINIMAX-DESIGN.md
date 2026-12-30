@@ -195,7 +195,8 @@ gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读
 **28/28 mapped、mappingValid、graphMatches、installed、selectable、ready**，桌面预检 missing=0。
 但三台远端 `/object_info` 只读核对显示，新增 13 项初次只有 Music 3、Qwen Image int8 edit、
 H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
-**7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体仍缺 5 个文件。
+**7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体当时仍缺 5 个文件。
+（这句是当时的口径，不是现状：下一段 12-29 按安装图 `widgets_values` 复核为**缺 4 个文件**，已全部补齐。）
 不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
 **12-29 按安装图重新核对后台**（判据 = 图里 `widgets_values` 的派生 loader 名）：初跑 **22/28 齐全、
 缺 4 文件 ≈81.95 GiB**；当晚经授权分两批从 ModelScope 补齐 `qwen_image_2.1_bf16`、
@@ -287,7 +288,8 @@ Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo 
   所以「画布卡片 `/run` 的 ack 断链」不能改判收口。direct run 的 `/prompt`、远端 success、
   `/view`、MP4 物化和 v3 视频节点回流已验证，详见 §6 与调研文档 §2。
 - I2V/R2V/LoRA、多 client `/queue` 聚合与混合素材仍未验证。
-- 新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样；6 个 BF16 变体仍缺远端权重。
+- 新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样；6 个 BF16 变体的远端权重**已在 12-29 补齐**
+  （三台 28/28 齐全，见 §5），欠的只是采样验证。
 
 ---
 

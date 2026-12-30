@@ -800,6 +800,131 @@ sidecar 跑完已删除，下一次 spawn 会因指纹不符再回源一次，�
 - stdout 不是 tty 时 Python 的 `print` 全缓冲，脚本崩溃即**丢掉全部进度输出**（日志只剩 traceback）；
   长流程要 `flush=True`，否则事后无法判断走到哪一步。
 
+### full × 非 Turbo（standard 20 步，2026-12-30，#29）
+
+上一节的 sidecar 保留（`policy=fixed` 钉 `:8001`，本轮没开 `debug_dir`），主进程新 spawn pid 18199，
+`start` 事件回显 `cluster=["10.203.3.52:8001"] policy=fixed`、`generation=3`（递增符合 §3.1）。
+
+画布侧的前置坑（这次才暴露）：LibTV 停在**首页标签**时 `ctl generate` 直接拒——「没找到描述含
+「输入 @ 引用节点」的输入框」，因为首页那个输入框的描述是「说出你的创意…」。切标签页试了
+`perform action "AXPress"`、`AXPick`、把 `AXSelected` 写 `true`：**三种都返回成功但视图不变**
+（`AXSelected` 仍是 `false`）——Chromium 里那类 React 绑 `pointerdown` 的控件不认辅助功能合成点击。
+能用的是 CoreGraphics 真指针事件（`osascript -l JavaScript` + `CGEventPost(kCGHIDEventTap, …)`，
+`/tmp/h3_click.js`；`JXA` 里没有 `USleep`，用 `$.NSThread.sleepForTimeInterval`）。切过去后输入框
+= text area @1258,845 342×64、发送 = 24×24 按钮 @1574,921（枚举时空输入是灰的，贴上台词才亮），
+`ctl generate` 的几何配对照常工作。
+
+档位与分支的判据（**从上游运行队列直接读原始 graph**，`/queue` 的运行项 `[_, prompt_id, graph, …]`，
+比等 history 更及时）：`prompt_id=ce3850cc-7953-4644-be3e-f3ad2dd93e4d`，15 个节点，
+`UNETLoader=minimax_h3_fl2va_bf16.safetensors`、`CLIPLoader=qwen3vl_32b_minimax_h3_bf16.safetensors`、
+VAE 仍是 video fp16 / audio fp32，**没有 `LoraLoaderModelOnly`、没有 `ComfySwitchNode`、没有
+`PrimitiveBoolean`** —— Turbo 关闭时 LibTV 把整条开关分支连节点一起剪掉，`BasicScheduler.steps`
+直连 `140:137 PrimitiveInt=20`。对照 #28 的 graph（20 节点，`PrimitiveBoolean=true` →
+`140:134 LoraLoaderModelOnly=minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`、
+`140:136` → `140:138 PrimitiveInt=8`，`on_false` 挂着 20）：
+⇒ **Turbo 切的不是模型名，而是「挂不挂 LoRA + 8 步还是 20 步」，且会改变图的节点数**（15 vs 20），
+不改 graph 的红线在这两种形态下都照样成立（我们只是转发）。
+顺带更正旧写法：frame Turbo 那条是 **8 步**（LoRA 文件名里就写着 `8step`），别写成 4 步；
+4 步只属于 r2v 的 `minimax_h3_ref2v_turbo_…_4step`（#14 实证）。
+
+台账与产物：ordinal 29、`edition=full`、`turbo=false`、`capability=t2v`、`referenceNodes` 全空、
+节点 `v-JMn1KgAPoL`（画布与项目同 #28，节点是新开的），16:9 / 736p / 5s / 1312×736 / 124 帧；
+跨度 09:59:18→10:07:12 = **7m54s**（#28 Turbo 8 步为 5m32s，同日 lite #27 为 3m09s）。
+产物 `outputs/f8f23524…/video_00001_.mp4` 3,710,777 B、0600、nlink=1、命名空间目录内唯一，
+`sha256[:8]=c5e26864`，回流 `resources/视频_20.mp4` 同 sha；
+`smoke --attempt 29 --since 60m` 九项全 ✅、0 提醒（跑判前已过过一个心跳周期）。
+矩阵剩下的两格（full × r2v、full 档下的 r2v Turbo）都卡在同一个前置：要在目标视频节点上挂 ≥2 张参考图，
+而挂参考只有节点 composer 的「上传 → 本地上传」（`ctl generate` 只能贴文本，没有可重放入口）。
+**这条前置下一节被推翻了**：r2v 只要 1 张参考，且参考可以是画布上已有的素材节点。
+
+### full × r2v（standard 20 步，2026-12-30，#31）+ 一次重复采样（#30）
+
+先记账：`#29` 之后我又跑了一次同样的提示词，得到 **#30** —— 那次不是计划内的样本，是我误判：
+第一次 `ctl generate` 报「没找到画布 Agent 输入框」（当时画布那块 DOM 没挂进辅助功能树），我以为没提交就重试，
+结果两次都提交了。**「找不到输入框」≠「没提交」，重试前只认台账 ordinal。**
+#30 反而成了同参数重复采样：`edition=full`、`turbo=false`、`capability=t2v`、1312×736/124 帧，
+跨度 **472 s**（#29 为 474 s），产物 4,230,238 B `sha256[:8]=a7067a71`、0600、nlink=1、目录内唯一，
+回流 `resources/视频_21.mp4`；`smoke --attempt 30 --since 60m` 九项全 ✅、0 提醒。
+
+`@` 引用探针（只探不提交）：真按键 `@`（`keystroke "2" using shift down`）后输入框 `value` 仍是空，
+弹出层在辅助功能树里没有任何候选 —— 属于「没观察到」，不是「确认不存在」。既然画布上本来就躺着素材节点，
+这条路可以直接放弃：让**画布 Agent** 自己去接参考。
+
+两个此前记错的事实（都在这轮才掰回来）：
+
+1. 台账里参考素材的键路径是 `request.nodeSettings.referenceNodes`（不是 `request.referenceNodes`）；
+   我第一次扫错路径，把 #14/#15 读成「refs 全空」——它们其实挂着 1 图 + 1 视频。
+2. **r2v 不需要 ≥2 张参考**：#31 只有 1 张图参考就跑成 r2v。§11.3 的「2 图 → r2v/flf2v 自选」讲的是
+   两图时能力会二选一，不是 r2v 的门槛。
+
+画布状态的坑：旧节点 `v-6gEjSr1qrj`（「视频节点 1」，#14/#15 那个）现在既跑不了 full 也接不上参考——
+它的参考图与参考视频**已被从画布移除**（画布 Agent 报告，非本轮操作所为），且 **lite 档建的节点不能就地换档位**
+（Agent 明确拒绝在旧节点上跑满血）。所以满血 r2v 只能**新建节点**，参考用画布上现存的「橘猫望窗图」。
+
+判据仍从上游原始 graph 读（`GET :8001/queue` 运行项 index 2）：`prompt_id=6557250c-70da-459c-ab00-7f4ca3bc2b89`，
+**16 节点**，`UNETLoader=minimax_h3_ref2va_bf16.safetensors`（此前没人真跑过的 66.3 GB 满血 r2v 权重）、
+`CLIPLoader=qwen3vl_32b_minimax_h3_bf16.safetensors`、VAE 同前，**无 `LoraLoaderModelOnly` / 无开关分支**，
+`BasicScheduler.steps ← PrimitiveInt=20`；参考接线是
+`MiniMaxH3ReferenceToVideo.ref_images.ref_image_0 ← LoadImage h3-9780f55f-….jpg`。
+与 #29 的 graph 按 `class_type` 做差集：满血 t2v 的 `MiniMaxH3ImageToVideo` 换成
+`MiniMaxH3ReferenceToVideo` + `LoadImage`，其余 14 个节点完全一致 —— 这就是 t2v→r2v 在图上的全部差异。
+（顺带一条：`MiniMaxH3ReferenceToVideo.prompt` 里被主进程拼进了「参考素材：<Picture 1> 是橘猫望窗图，取其…」，
+这段描述是它组装的，我们没动 graph。）
+节点键的形态两次不同：#29/#28 是 `140:127` 这种带组前缀的键，#31/#32 是裸 `127` —— 抓 graph 时按
+`int(k.split(':')[-1])` 排序才不会因为一种形态抛 `ValueError`。
+
+权重占用与显存：钉死 `:8001`（`policy=fixed`）后跑动期间 `free=0.2/24.0 GB`，跑完回到 22.4 GB ——
+「`vram_free` 低≠不能用」在 66 GB 级权重上同样成立；`/upload` 的 fan-out 在 fixed 下只打 1 台（`uploads=1`）。
+
+台账与产物：ordinal 31、`edition=full`、`turbo=false`、`capability=r2v`、节点 `v-klODFxo4bv`（新建）、
+1312×736 / 124 帧；`runtimeGeneration=4`（主进程为这次生成重新 spawn，shim pid 33548；#29/#30 是 gen=3）；
+跨度 10:42:56→10:52:20 = **563 s（9m23s）**，比满血 t2v 的 7m54s 慢约 1.5 min。
+产物 `outputs/012d4735…/video_00001_.mp4` 2,824,828 B、`sha256[:8]=cce595fa`、0600、nlink=1、目录内唯一，
+回流 `resources/视频_22.mp4`；`smoke --attempt 31 --since 45m` 九项全 ✅、0 提醒。
+
+两条 `ctl explain` 的**预期噪声**（长跑满血时别当故障）：
+
+- 「attempt … 已 532s 无进度（phase=running, encoding 6%）」：台账的 `lastProgressStage/Percent` 只在远端
+  写出 history 之前推进，满血档十几分钟不变是常态。
+- 「上传素材被丢弃（asset 不完整）」：证据是 `upload.normalized {asset_dropped:["preview_url"]}`，
+  上游 `/upload` 多带的是 `preview_url`（预览字段），剥掉是正常归一化，不是参考丢失。
+
+### full × r2v × Turbo（4 步 LoRA，2026-12-30，#32）—— 矩阵最后一格
+
+同一条参考链（画布现存的橘猫望窗图）、同一个提示词族，只把 `turbo` 说成打开；画布 Agent 又新建了节点
+`v-TJWkMX3nw8`（不在旧节点上改档位，见上一节）。台账：ordinal 32、`edition=full`、`turbo=true`、
+`capability=r2v`、`runtimeGeneration=5`（主进程为这次生成再 spawn，shim pid 38627）。
+
+上游 graph（`prompt_id=ec4ad15a-0b31-40ec-82c9-1fb8a76babc5`，**21 节点**）就是 §11.3 那张开关表的满血 r2v 形态：
+
+```
+127 UNETLoader      = minimax_h3_ref2va_bf16.safetensors      ← 基座仍是满血 r2v，不被 Turbo 换名
+128 CLIPLoader      = qwen3vl_32b_minimax_h3_bf16.safetensors
+146 PrimitiveBoolean = true
+141 ComfySwitchNode  on_true=145 / on_false=127                ← 模型侧：挂 LoRA 还是裸基座
+145 LoraLoaderModelOnly = minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors, strength 1.0
+142 ComfySwitchNode  on_true=144 / on_false=143                ← 步数侧：4 或 20
+144 PrimitiveInt = 4      143 PrimitiveInt = 20
+136 MiniMaxH3ReferenceToVideo.ref_images.ref_image_0 ← 137 LoadImage h3-7001d8db-….jpg
+```
+
+对照 #31（同档位、Turbo 关，16 节点、`PrimitiveInt=20`、无 LoRA/无开关）⇒ 满血 r2v 的 Turbo 分支
+**加的正是那 5 个节点**（`141/142/145/146` + `144`），与 frame 那条（#28 20 节点 vs #29 15 节点）结构同构。
+每次 attempt 都会把同一张画布素材**重新上传**一遍（#31 是 `h3-9780f55f….jpg`、#32 是 `h3-7001d8db….jpg`），
+不是复用上一次的 input 文件 —— §3.8 的 `/upload` fan-out 与「撞名即改名」那条判据在 r2v 路径上是常态在跑的。
+注意 LoRA 名是 `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16`，而 #14（lite 档）当时记的是
+`minimax_h3_ref2v_turbo_stepsv2_4step` —— 满血图钉的是 `4step_v0.1` 这个文件名（以 graph 为准，
+覆盖范围见 §3.8 的映射表）。
+
+时间：10:57:24 受理 → 11:00:03 交付 = **158 s**（同素材同分辨率下：#31 满血 r2v 20 步 563 s、
+#30 满血 t2v 20 步 472 s）。4 步把采样砍掉的同时整条链路也短了 —— 台账 `phase=succeeded` 与
+`deliveredAtMs` 这次只差 3 s。产物 `outputs/3bf3cb69…/video_00001_.mp4` 2,588,455 B、
+`sha256[:8]=74520fb9`、0600、nlink=1、目录内唯一，回流 `resources/视频_23.mp4`；
+`smoke --attempt 32 --since 30m` 九项全 ✅、0 提醒。
+
+⇒ **§11.10 的 full 矩阵到此跑齐**（t2v×Turbo #28、t2v×standard #29 + 重复采样 #30、r2v×standard #31、
+r2v×Turbo #32），且都是在钉死 `:8001` 的单实例下跑完 66 GB 级满血权重，没有加显存地板、没有改 graph。
+
 ### full 档位在 LibTV 里到底可不可达（2026-12-29 静态判定，未提交任何 full attempt）
 
 问的是「graph 会不会引用 full 文件名」——不改 graph 是红线，我们不能自己造名字。做法：

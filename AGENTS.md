@@ -8,7 +8,7 @@
 - `docs/LibTV-DESIGN.md` — as-built 规格 + 契约（§3 是承重墙）+ 运维入口（§8）+ 测试策略（§9）+ 演进（§11）。
   **判据与设计在本文；逐次真跑的台账、产物 sha、踩坑过程都在 LibTV-RESEARCH §7**，别两处都写。
   §11 里 ✅ 是已收口（别翻旧账）、⚠️ 是实现受限、🔶 是还能做的；当前未收口的是
-  §11.2（GUI 无并发入口）、§11.4/11.6/11.10，其中 §11.10 为 ⚠️/🔶 混合。
+  §11.2（GUI 无并发入口）与 §11.4/11.6；§11.10 的 full 四格已于 2026-12-30 跑齐 ✅。
 - `docs/MINIMAX-DESIGN.md` — **MiniMax Design 是第三条线，不属于下面两条通路**：18188 反代、28 个 template
   安装链、桌面依赖预检、自己的状态根 `~/.hub/plugin-data/comfyui/` 与清理闸门。改 `runtime/design_proxy.py`、
   `ctl.py design-*` 或 `tests/test_design_proxy.py` 前先读它；调研、请求号与现场调试全文在
@@ -225,3 +225,10 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   （`vram_free`、`/object_info` 字节数完全一致），ICMP 被过滤（`ping` 100% 丢包）而 HTTP/WS 正常 ——
   我方 shim/proxy/`ctl` 从不 `ping`，别把「ping 不通」当故障，也别把小请求的抖动当快慢结论；
   入口快慢只看 MiB 级响应（`/object_info`、`/view`）的吞吐（LibTV-DESIGN §8.3、RESEARCH §7）。
+- `ctl generate` 报「没找到画布 Agent 输入框」**不等于没提交**：#29→#30 就是因为第一次报错后重试，
+  同一提示词被提交两遍（多跑一次满血、白占一次卡）。判有没有提交只认台账 `ordinal`。
+  画布停在首页时，画布那块 DOM 也不会挂进辅助功能树 —— 要先用真指针事件（CoreGraphics）切到项目标签页。
+- **档位是节点属性**：lite 建的节点不能就地跑 full（画布 Agent 会拒），要新档位就让它新建节点。
+  r2v 只要 **1 张**参考，且参考可以是画布上现存的素材节点（不必手工「上传 → 本地上传」）；
+  参考在台账里的路径是 `request.nodeSettings.referenceNodes`（**不是** `request.referenceNodes`，读错会把有参考读成没参考）。
+  画布上的参考素材可能被移走，跑前让 Agent 确认参考还在（`@` 提及弹层枚举不到，别指望它）。

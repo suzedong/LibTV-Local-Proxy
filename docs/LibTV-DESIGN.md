@@ -331,9 +331,11 @@ LibTV 编译出的 graph 直接写死权重文件名；权重清单在 `model-li
 
 早期 4 个 attempt（ordinal 1 failed `generation-failed`、2/3/4 interrupted 因任务中被 `pkill`）保留作失败样本。
 
-capability 由**画布 Agent 自行判定**，不由 LibTV 决定：1 张图必然路由到 i2v；
+capability 由**画布 Agent 自行判定**，不由 LibTV 决定：1 张图**默认**路由到 i2v，
+但指令里显式写「capability 传 r2v」就会用这张图跑 r2v（#31/#32 实证，见 RESEARCH §7）；
 2 张图会在 r2v / flf2v 之间自选 → 要跑 flf2v 必须在指令里显式写「模式=首尾帧，capability 传 flf2v，
-第一帧=X、最后一帧=Y（按此顺序）」，要跑 r2v 则写「模式=参考生视频 / capability 传 r2v」并给 ≥2 张参考图。
+第一帧=X、最后一帧=Y（按此顺序）」，要跑 r2v 则写「模式=参考生视频 / capability 传 r2v」，
+参考给 ≥1 张即可（`≥2` 是旧写法）。
 数量约束：`r2v → images>=1`；其余 `videos+audios===0 && images===(t2v?0 : i2v?1 : 2)`。
 flf2v 语义已用 PSNR 定量验证：输出末帧 vs 尾帧输入 **28.73 dB**（几乎逐像素一致），
 输出首帧 vs 第一帧输入 11.90 dB（横→竖重构图所致），对照对（错配方向）仅 8.5–8.6 dB → 接线方向正确。
@@ -1033,7 +1035,11 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
    溢出参考图、独立音频参考均已跑通，过程见 `LibTV-RESEARCH.md` §4.7。
 4. 抽帧数量由 `hn()` 定量：`min(⌊(totalFrames-1)/5⌋, images?⌈15/4⌉:0, ⌊15/minClipSec⌋)`。
 
-**遗留**：full 档位（standard/Turbo 均未跑）与 r2v Turbo 4 步分支（§11.10）。
+**遗留**：无 —— full 那一列四格已跑齐（t2v×Turbo #28、t2v×standard #29 与重复采样 #30、
+r2v×standard #31、r2v×Turbo 4 步 #32，见 §11.10）。早前记的「r2v 要 ≥2 张参考图挂在目标节点上、
+而挂参考没有可重放入口」**不成立**：`r2v` 只需 **1 张**参考，且参考可以是**画布上已有的素材节点**
+（让画布 Agent 去接，`ctl generate` 贴一句 `capability 传 r2v` 就够）。真正的约束换成两条：
+**档位是节点属性**（lite 节点不能就地跑 full，得新建节点），以及**画布上的参考素材会被移除**（跑前要让 Agent 确认参考还在）。
 
 ### 11.4 N4 伪造 `state/runtime.json`（把「补丁恒 ready」升级为自洽状态）🔶 条件触发，暂不做
 
@@ -1121,14 +1127,17 @@ history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文
 剩余缺口：通路 2 冒烟（`ctl smoke` 只覆盖通路 1 的生成链）；多实例与并发回归已由
 `test_multi_upstream_routing.py` 的 28 项覆盖（§11.1、§11.2、§11.6）。
 
-### 11.10 N10 full 已跑通一格（t2v + Turbo，#28）；Turbo 已实证；矩阵仍有洞 ⚠️/🔶
+### 11.10 N10 full 四格跑齐（t2v×Turbo #28、t2v×standard #29/#30、r2v×standard #31、r2v×Turbo #32）✅
 
 权重清单已由 `model-license-consent-store` 的 artifact 组坐实（§3.9）。2026-12-29 已只读枚举三台
 `/object_info` 与 `/models/{diffusion_models,text_encoders,loras}`，清单一致：
 
 - **Turbo 所需文件已齐且 t2v 已实证**：两个 LoRA 三台均可见。#26 台账为 `request.turbo=true`，
   上游 history 的原始 graph 同时有 `PrimitiveBoolean=true`、frame Turbo LoRA（strength=1）与 8 步分支
-  （false 为 20）；生成成功、产物同 sha 回流，复跑 smoke 0 提醒。r2v 的 4 步 LoRA 尚未单独真跑。
+  （false 为 20）；生成成功、产物同 sha 回流，复跑 smoke 0 提醒。full 档下的 r2v 4 步 LoRA 已于 #32 实证，
+  上游 graph 钉的文件名是 `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors`
+  （lite × r2v × Turbo 早在 #14 已实证，当时 graph 里是 `minimax_h3_ref2v_turbo_stepsv2_4step`，见 RESEARCH §4.7
+  —— 两档的 LoRA 文件名不同，以各自 graph 为准，别互相顶替）。
   当前画布参数区未见独立 Turbo 开关，不能把「找不到 UI」解释为 Turbo 未启用。
 - **full 档位可达，且不需要新补丁**（2026-12-29 静态判定）：提交 schema 里 `edition` 是必填枚举
   `["lite","full"]`，画布 Agent 侧的入参名叫 **`quality`**；`node_key` 与 `quality` 都省略时 LibTV 会按
@@ -1164,9 +1173,31 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
 `edition=full` 作对照，不是产物证据），没按「产物出来了」反推。
 结论边界：24 GB 的 4090 在主机 offload 下**能完成** full 权重 + Turbo 的 t2v（跨度 5m32s，同日 lite #27 为 3m09s，
 `smoke --attempt 28` 九项全 ✅、0 提醒），但 n=1 —— 不作稳定性承诺，更不作速度或画质承诺。
-还欠的格子：full × 非 Turbo（graph 里 `140:136` 的 false 分支 = 20 步）、full × r2v（真正吃
-`minimax_h3_ref2va_bf16` 的那条），以及若要补 Turbo 矩阵再跑一次 r2v 核对
-`minimax_h3_ref2v_turbo_4step_v0.1` 与 4 步分支；逐次证据在 LibTV-RESEARCH §7「full 档位首次真跑」。
+同日补上第二格 **#29 = full × 非 Turbo（standard 20 步）**，同参数 16:9/736p/5s/124 帧、同钉 `:8001`：
+台账 `turbo=false`，上游运行队列里读到的原始 graph **只有 15 个节点** —— Turbo 关时 LibTV 把
+`ComfySwitchNode` + `PrimitiveBoolean` + `LoraLoaderModelOnly` 整条分支剪掉，`BasicScheduler.steps` 直连
+`140:137 PrimitiveInt=20`；`UNETLoader`/`CLIPLoader` 仍是 full 那两件。跨度 7m54s（vs #28 Turbo 8 步 5m32s），
+`smoke --attempt 29 --since 60m` 九项全 ✅、0 提醒。⇒ 「Turbo 开关改的是图的结构与步数，不改基础模型名」坐实。
+余下两格也已于同日跑齐，判据同样是**先读上游原始 graph**（运行中读 `:8001/queue` 运行项 index 2，跑完读
+`/history/<pid>` 的 `prompt[2]`），不看产物反推：
+
+- **#31 = full × r2v × standard**：graph 16 节点，`UNETLoader=minimax_h3_ref2va_bf16.safetensors`（66.28 GB，
+  此前从没被真跑过的那件）、`CLIPLoader=qwen3vl_32b_minimax_h3_bf16`、`PrimitiveInt=20`、无 LoRA 无开关分支，
+  参考链是 `MiniMaxH3ReferenceToVideo.ref_images.ref_image_0 ← LoadImage`。与 #29 的 graph 做 `class_type` 差集，
+  t2v→r2v 的全部差异就是 `MiniMaxH3ImageToVideo` → `MiniMaxH3ReferenceToVideo` + `LoadImage`。
+  跨度 563 s，产物 2,824,828 B `cce595fa` 回流 `视频_22.mp4`，smoke 九项全 ✅。
+- **#32 = full × r2v × Turbo**：graph 21 节点（比 #31 多出的正是 `146 PrimitiveBoolean=true`、
+  `141/142 ComfySwitchNode`、`145 LoraLoaderModelOnly=minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16`、
+  `144 PrimitiveInt=4`，`on_false` 挂着 20），基座仍是满血 ref2va。跨度 **158 s**（vs #31 的 563 s），
+  产物 2,588,455 B `74520fb9` 回流 `视频_23.mp4`，smoke 九项全 ✅。
+- 跑这两格的前置与旧结论不同（§11.3 已改）：**1 张画布素材就够 r2v**，档位则必须在**新建节点**上要
+  （lite 节点不能就地换档），且**跑前要让 Agent 确认参考素材还在画布上**——旧的 `v-6gEjSr1qrj` 就是因参考素材
+  被移出画布而接不上。`@` 提及弹层在辅助功能树里枚举不到（真按键 `@` 后输入框仍为空），不必再走那条路。
+- 重复采样 #30（与 #29 同参数的 t2v）是误判「没找到输入框」= 「没提交」造成的，反而给出 n=2：473 s / 472 s。
+  **`ctl generate` 报错不等于没提交，重试前先认台账 ordinal。**
+
+逐次证据在 LibTV-RESEARCH §7「full 档位首次真跑」「full × 非 Turbo（standard 20 步，#29）」
+「full × r2v（standard 20 步，#31）」「full × r2v × Turbo（4 步 LoRA，#32）」。
 
 ⚠️ 顺带修正一处早前误记：Turbo 开关**不会**改变基础模型文件名（只切 LoRA 挂载与否），
 所以「Turbo 关闭 → 模型名变化」的推断不成立；真正的变化是采样步数与是否需要 turbo LoRA 文件。

@@ -1282,6 +1282,9 @@ AX_DUMP = os.path.join(AX_DIR, "h3_generate_dump.applescript")
 AX_DUMP_ALL = os.path.join(AX_DIR, "h3_generate_dump_all.applescript")
 AX_SUBMIT = os.path.join(AX_DIR, "h3_generate_submit.applescript")
 AX_PROMPT = os.path.join(AX_DIR, "h3_generate_prompt.txt")
+# 找不到提交对时的补救件：按名字定位顶部标签页按钮 + 真指针事件点它（AXPress 对 React 无效）
+AX_TAB = os.path.join(AX_DIR, "h3_generate_tab.applescript")
+AX_CLICK = os.path.join(AX_DIR, "h3_generate_click.js")
 
 AX_CLEAN_SRC = r'''
 on clean(s)
@@ -1604,8 +1607,8 @@ def ax_src(body: str) -> str:
 
 
 def run_osascript(path: str, argv: list[str] | None = None,
-                  timeout: float = 180.0) -> tuple[int, str]:
-    cmd = ["/usr/bin/osascript", path] + list(argv or [])
+                  timeout: float = 180.0, js: bool = False) -> tuple[int, str]:
+    cmd = ["/usr/bin/osascript"] + (["-l", "JavaScript"] if js else []) + [path] + list(argv or [])
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1658,25 +1661,151 @@ def pick_composers(rows: list[dict], token: str = COMPOSER_DESC, slack: int = 12
     return hits
 
 
-def discover_composers() -> list[dict]:
-    """快速 AX walk 找不到提交对时，用 entire contents 兜底（仍由 Python 做几何配对）。"""
+AX_TAB_SRC = r'''
+on walk(el, dep, acc, tok)
+  tell application "System Events"
+    if dep > 26 then return acc
+    try
+      set kids to UI elements of el
+    on error
+      return acc
+    end try
+    repeat with k in kids
+      try
+        set dsc to ""
+        try
+          if (description of k) is not missing value then set dsc to (description of k as text)
+        end try
+        if dsc is "" then
+          try
+            if (title of k) is not missing value then set dsc to (title of k as text)
+          end try
+        end if
+        if dsc contains tok then
+          set ps to position of k
+          set sz to size of k
+          -- 标签页只在窗口顶部；限 y 免得误命中正文里的同名文字
+          if (item 2 of ps) < 260 and (item 1 of sz) > 8 and (item 2 of sz) > 8 then
+            set end of acc to ((class of k as text) & tab & ((item 1 of ps) as text) & tab & ((item 2 of ps) as text) & tab & ((item 1 of sz) as text) & tab & ((item 2 of sz) as text) & tab & dsc)
+          end if
+        end if
+      end try
+      my walk(k, dep + 1, acc, tok)
+    end repeat
+    return acc
+  end tell
+end walk
+
+on run argv
+  set acc to {}
+  tell application "System Events"
+    tell process "@PROC@"
+      my walk(window 1, 1, acc, item 1 of argv)
+    end tell
+    set AppleScript's text item delimiters to linefeed
+    set s to acc as text
+    set AppleScript's text item delimiters to ""
+  end tell
+  return s
+end run
+'''
+
+# React 组件只认 CGEvent（AXPress / AXPick / 写 AXSelected 实测都「成功」但视图不变）
+AX_CLICK_SRC = r'''
+ObjC.import('CoreGraphics');
+ObjC.import('Foundation');
+function run(argv) {
+  var x = parseFloat(argv[0]), y = parseFloat(argv[1]);
+  var mv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(x, y), 0);
+  $.CGEventPost($.kCGHIDEventTap, mv);
+  $.NSThread.sleepForTimeInterval(0.2);
+  var dn = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
+  var up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
+  $.CGEventPost($.kCGHIDEventTap, dn);
+  $.NSThread.sleepForTimeInterval(0.15);
+  $.CGEventPost($.kCGHIDEventTap, up);
+  return "clicked " + x + "," + y;
+}
+'''
+
+
+def composer_probe() -> tuple[list[dict], str]:
+    """一轮枚举：快速遍历 → 无候选再整窗回退。返回 (候选, 不可重试的硬错误)。
+
+    硬错误只有一种：快速遍历本身失败（没授权 / System Events 起不来）—— 重试也不会变。
+    整窗回退失败不是硬错误，只说明这轮没看到候选。
+    """
     rc, out = run_osascript(AX_DUMP)
     if rc:
-        raise Refused(f"AX 枚举失败（exit {rc}）：{out}\n"
-                      "osascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
+        return [], f"AX 枚举失败（exit {rc}）：{out}"
     cands = pick_composers(ax_rows(out))
     if cands:
-        return cands
+        return cands, ""
     rc2, out2 = run_osascript(AX_DUMP_ALL, timeout=240.0)
-    if not rc2:
-        cands = pick_composers(ax_rows(out2))
+    if rc2:
+        print(f"↳ 整窗枚举回退失败（exit {rc2}）：{out2[:200]}")
+        return [], ""
+    return pick_composers(ax_rows(out2)), ""
+
+
+def click_tab(token: str) -> str:
+    """按名字找顶部标签页元素，并用 HID tap 真点它一次（切到项目画布用）。"""
+    with open(AX_TAB, "w", encoding="utf-8") as fh:
+        fh.write(ax_src(AX_TAB_SRC))
+    rc, out = run_osascript(AX_TAB, [token], timeout=120.0)
+    if rc:
+        return f"标签页定位失败（exit {rc}）：{out[:200]}"
+    hits = [ln.split("\t") for ln in out.splitlines() if ln.strip()]
+    if not hits:
+        return f"顶部标签区（y<260）没有含「{token}」的元素"
+    cls, x, y, w, h = hits[0][0], int(hits[0][1]), int(hits[0][2]), int(hits[0][3]), int(hits[0][4])
+    cx, cy = x + w // 2, y + h // 2
+    with open(AX_CLICK, "w", encoding="utf-8") as fh:
+        fh.write(AX_CLICK_SRC)
+    rc2, out2 = run_osascript(AX_CLICK, [str(cx), str(cy)], js=True, timeout=60.0)
+    if rc2:
+        return f"点击失败（exit {rc2}）：{out2[:200]}"
+    return f"已点标签 {cls} 中心 {cx},{cy}（含「{token}」的候选 {len(hits)} 个，取第一个）"
+
+
+def discover_composers(timeout: float = 0.0, baseline: int = 0,
+                       tab: str = "", interval: float = 10.0) -> list[dict]:
+    """枚举提交对；找不到就按 timeout 反复重试（画布那块 DOM 只在项目标签页被真指针事件激活后才挂进 AX 树）。
+
+    重试闸（#29/#30 的教训）：每一轮先看台账 —— 基线之后已经出现 attempt，就说明上一次提交只是落地慢，
+    不是「没找到输入框」；这时候再点一次发送 = 同参数白跑一张卡。只认 ordinal，不按时间戳。
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    rnd = 1
+    while True:
+        cands, hard = composer_probe()
+        if hard:
+            raise Refused(f"{hard}\nosascript 需要「辅助功能」授权；System Events 起不来也是这个 exit")
         if cands:
-            print(f"↳ 快速 AX 遍历漏了发送按钮；整窗枚举找到 {len(cands)} 个候选")
+            if rnd > 1:
+                print(f"↳ 第 {rnd} 轮枚举到 {len(cands)} 个提交对")
             return cands
-    extra = f"\n  整窗枚举回退也失败（exit {rc2}）：{out2[:300]}" if rc2 else ""
+        na = new_attempts(task_rows(400), baseline)
+        if na:
+            o = ordinal_of(na[-1])
+            raise Refused(f"枚举不到输入框，但台账已经出现 #{o}（{na[-1].get('phase')}）——"
+                          "上一次提交只是落地慢，**别再重试**（重试 = 同参数再点一次发送）。\n"
+                          f"  追它：python3 ctl.py tail --src shim,main --attempt {o} --follow\n"
+                          f"  判定：python3 ctl.py smoke --attempt {o} --since 30m")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        if tab:
+            print(f"↳ 第 {rnd} 轮没找到提交对；{click_tab(tab)}")
+            left -= 1.0
+        time.sleep(min(interval, max(1.0, left)))
+        rnd += 1
     raise Refused(f"没找到画布 Agent 输入框（描述含「{COMPOSER_DESC}」，右下方带「发送」按钮）"
                   "\n  多半是：项目没打开 / 当前在首页 / 画布里那个输入框被折叠了。"
-                  "打开项目画布再跑；`ctl status` 确认副本还在" + extra)
+                  "打开项目画布再跑，或给 --tab <项目标签页名> 让我用真指针事件切过去；"
+                  "`ctl status` 确认副本还在。"
+                  f"\n  重试窗口 {timeout:.0f} s（--find-timeout），共枚举 {rnd} 轮；"
+                  f"提交与否只认台账 ordinal > {baseline}")
 
 
 def ordinal_of(r: dict) -> int:
@@ -1763,7 +1892,7 @@ def do_generate(args) -> int:
     if best and best < 4.0:
         print("⚠️  三张 4090 空闲显存都 < 4 GB，这次大概会排队或 OOM（LibTV-DESIGN §7）")
 
-    cands = discover_composers()
+    cands = discover_composers(timeout=args.find_timeout, baseline=baseline, tab=args.tab)
     if len(cands) > 1:
         raise Refused("候选输入框不止一个，提交目标有歧义："
                       + "; ".join(f"{c['path']} @{c['x']},{c['y']} {c['w']}x{c['h']}" for c in cands))
