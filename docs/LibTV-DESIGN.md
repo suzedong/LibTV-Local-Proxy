@@ -526,7 +526,9 @@ shim 侧事件（`scope=local.h3.shim`）与 §7 失效表的对应关系：
 | `history.normalized`（`dropped_keys`）/ `upload.normalized`（`asset_dropped`） | **补丁在起作用的直接证据**：裁掉 `id`/`metadata`、丢弃不完整 asset → §7 第 1、3 行 |
 | `output.backfilled`（`bytes`、`sha8`）/ `output.fetch_failed` | 产物有没有落到本地 → §7 第 1、4 行 |
 | `upstream.error` | 远端不通 → §7 第 6 行 |
-| `heartbeat`（30 s） | 没有心跳就分不清「空闲」与「死了」；`data` 带累计计数与最近 promptId |
+| `heartbeat`（30 s） | 没有心跳就分不清「空闲」与「死了」；`data` 带累计计数与最近 promptId，另带远端进度 `remote_value/remote_max/remote_at/remote_node/queue_remaining`（§8.6.1） |
+| `remote.progress` / `remote.executing` / `remote.status` / `remote.error` | **③ 段（远端执行）唯一的活性证据**：shim 顺路读 ComfyUI 在 `/ws` 上推的 `progress`/`executing`/`status`/`execution_error` 帧，≥2 s 节流、单次 attempt ≤120 条；`data.via` 说明是从主进程隧道里看到的还是探针看到的 |
+| `ws.probe_open` / `ws.probe_closed` / `ws.probe_skipped` | 提交后 shim 自己向**跑这张图的那台**开的只读 `/ws` 探针（LibTV 的 `/ws` 十几秒就关，之后没人推帧）；`closed` 带收线原因 `prompt_done/max_life/idle/no_101/…`、帧数与字节 |
 
 proxy 侧：`start` / `listen` / `connection.closed`（上下行字节 + 秒数）/ `upstream.unreachable` / `heartbeat`（60 s）。
 
@@ -744,6 +746,48 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 
 判定仍全部在 `ctl.py` 观察层，不往 `runtime/` 运行体里塞（§7.1）。
 
+### 8.6.1 五段视图：屏幕上要回答的是「现在卡在哪一段」
+
+一次生成 3 分钟起步，95% 的时间落在「提交 → 远端跑完」之间，而这段时间在旧屏上只有「心跳还在」一件事可看。
+台账的 `lastProgressPercent` 也指望不上：LibTV 自己的 `/ws` 在提交后十几秒就关掉
+（#33 实测 `prompt.submitted` t+4.3s、`ws.closed` t+20.7s、job 跑到 t+196.9s），百分比从那一刻就冻结。
+所以主屏按**事件流的段边界**把一次 attempt 切成五段，判据只在 `stage_state()` 算一次 ——
+主屏、`d` 明细页、`snapshot --json` 的 `stage` 块读同一结果，不第二处判定。
+
+| 段 | 边界（起点事件 → 终点事件 / 台账字段） | 预算来源 |
+| --- | --- | --- |
+| ① 托管启动 | 台账 `createdAtMs` → `attestation.sent` / `attestation.built` | 实测 p50 2.2 s / max 3.6 s |
+| ② 选路提交 | → `prompt.submitted` | 1.0 / 4.1 s |
+| ③ 远端执行 | → `history.normalized` | **同类 cohort 现算** p50/p90/max（减 `SEG_STATIC`） |
+| ④ 产物回传 | → `output.backfilled` | 2.8 / 11.0 s |
+| ⑤ 交付入库 | → 台账 `deliveredAtMs`（边界事件在 `ctl.py` 里记为 `task.delivered`） | 1.3 / 8.0 s |
+
+- **条形是「相对预算」，不是完成度**：12 格 = 已用 ÷ 预算，`▓` 过半、`█` 满格。别把它读成进度百分比。
+- **没有起点就画 `─`，不画 0 秒**：复用已在跑的托管环境时 ① 不存在（窗口里没有 `attestation.*`），
+  此时 ② 自动从台账 `createdAt` 起算 —— 那才是这次真花掉的开销。`test_stage_unknown_start_is_a_hole_not_zero` 锁它。
+- **③ 的基准是同类，不是常量**：cohort = `edition·capability·turbo`，取同类已交付 attempt 的**全程**
+  p50/p90/max 再减静态段实测和（`SEG_STATIC` ≈ 7.3 s）。写死「3 分钟」会在 lite/full、Turbo/standard 之间立刻失真。
+- **空闲那一屏给复盘**：没有 running 时显示上一次 attempt 的全程 vs 同类（p50 与 min~max、n）和「慢/大头在哪段」，
+  否则「刚跑完 3 分钟，想知道它正不正常」的人只看到三盏灯。
+- **③ 段的责任归属是四类互斥话术**：远端在跑（采样/执行帧新鲜，`REMOTE_FRESH=45 s`）→ 远端在排队
+  （`queue_remaining>0`，卡的是别人占着这张卡）→ 我方 runtime 失联（shim 心跳 > 3 个周期）→
+  只有 LibTV 在轮询（`history_polls` 增速 > 0.2/s，只证明任务没被放弃）。
+  ⚠️ `http.request` 是主进程打到 shim 本地 `/history` 的请求，**不能**当远端活性 —— 混进去会把「远端在跑」谎报成实锤。
+- **失败码优先于活性**：`SEG_FAIL_CODES`（shim）+ `MAIN_FAIL_CODES`（主进程）命中就一条 ERR，
+  远端还在推帧也不降级为「看起来正常」。
+
+远端进度的来源是 shim 的两条**只读旁路**（都不写远端、不进亲和表、不改转写字节）：
+
+1. `Handler._ws_tunnel` 里顺路读主进程 `/ws` 隧道上的帧 → `_ws_note()`：一次 recv 里连多帧时每类只留最后一帧，
+   事件按 `REMOTE_PROGRESS_EVERY=2 s` 节流、单次 attempt 最多 `REMOTE_EV_MAX=120` 条，但计数始终写进 `STATS`（随心跳带出）。
+   归属判断必须在去重**之前** —— 集群上别人的 job 也会推 `executing:{node:null}`，先按 node 去重会把我们的收线帧吃掉。
+2. `_progress_probe()`：`POST /prompt` 成功后对**跑这张图的那台**开一条 `GET /ws?clientId=h3-probe-<pid8>`，
+   收线条件 `prompt_done`（`node:null`）/ `max_life` 900 s / `idle` 300 s / 对端关闭；并发上限 `PROBE_MAX=4`，
+   握手拿不到 `101` 就一条 warn 收工。LibTV 关掉自己的 `/ws` 之后，③ 段的活性就全靠它。
+
+**别为了「看进度」去轮询 `/queue`**：它的响应带整张 prompt 图（MiB 级），而主进程每 ~2 s 已经在打 `/history`；
+探测只许读 WS 帧 + 心跳带出的计数（契约红线：探测只读、必须带 TTL，§11.1）。
+
 已实现的**写操作**（均支持 `--dry-run`：打印的就是将要执行的同一条命令；除 `start` 外也支持
 `--json` 只输出计划、不执行。`start` 默认进入 TUI，目前没有 `--json`）：
 
@@ -829,12 +873,12 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 28 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
+| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 35 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名）；§8.6.1 ③ 段的两条只读证据：隧道旁路不改转写字节、一次 recv 连多帧时每类取最后一帧、劈帧与坏字节不抛也不产事件、≥2 s 节流但 `STATS` 计数照常、探针收线原因（`prompt_done`/`no_101`）与并发上限、**探针必须打在跑这张图的那台**（假上游把 `clientId=h3-probe` 单列计数 —— 不分开时「`/ws` 隧道到哪台」的判据会被探针污染成随机值） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次真跑的台账（序号、跨度、产物 sha、回流名）**只登记在 `LibTV-RESEARCH.md` §7**，本行不复制 | **只剩多 attempt 并行在画布路径上做不到**（§11.2）；档位矩阵 lite/full × t2v/i2v/r2v/flf2v × Turbo 已于 2026-12-30 跑齐（§11.10） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| 观察层 | `test_ctl_observability.py` ✅ 10 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode |
+| 观察层 | `test_ctl_observability.py` ✅ 15 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节）。§8.6.1 五段视图：已交付 attempt 的逐段跨度与台账一致（⑤ 的边界取 `deliveredAtMs`，全程 = 台账跨度）、同类 cohort 现算 p50/p90（不是写死常量）、③ 段四类互斥话术且**只有本地轮询时不许说「远端在跑」**、失败码优先于活性（两侧都算）、① 没有起点时画空洞而非 0 秒、噪声折叠只折轮询不折证据（`prompt.submitted` / `remote.progress` 必须留下） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode；③ 段的「远端到底推不推 `progress` 帧」只在真跑时才能证实（见下缺口） |
 | 生成的单测 | `test_generate.py` 26 项 ✅ | `ctl generate` 的提交对配对（几何 + 文本）、`discover_composers()` 的枚举窗口重试与**每轮重试前的台账 `ordinal` 闸**（已前进 → Refused，不再点一次）、慢枚举（`entire contents` 回退）只给前 30 s 预算、`--tab` 标签定位排掉「关闭 X」「新建项目」并走 CGEvent 真点击、剪贴板保存/还原、`--dry-run` 计划与拒绝文案 | 不驱动真 GUI（真按钮链路只在真跑时验证，判定归 `ctl smoke`）；辅助功能授权本身不可测 |
 
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
@@ -1253,6 +1297,16 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
 - **装不下也要吭声**：34 行终端下以前会静默截掉时间线尾部、并把钻取窗口整个丢掉（按 1-9 没反应，看着像键位坏了）→
   `MIN_BODY`/`DRILL_H` 给钻取保底、时间线先按 `ev_max` 收缩，正文仍溢出时底栏显示「↕ a-b/c」，↑↓/jk、Home/End、
   PgUp/PgDn 滚。别退回「放不下就不画且不吭声」。
+- **主屏那一屏要回答的是「卡在哪一段」**（§8.6.1）：五段边界与判定只在 `stage_state()` 一处，
+  `stage_lines()` 只排版、`stage_json()` 只序列化，所以 TUI、`d` 明细页和 `snapshot --json` 的 `stage` 块必然同结论；
+  `explain` **不**再叠第二套段判定（它已有自己的根因证据链，两处判定迟早对不上）。条形 = 已用 ÷ 预算，不是完成度。
+- **③ 段的活性只认远端推过来的帧**：`remote.progress`/`remote.executing` 新鲜 = 在跑；`remote.status` 的
+  `queue_remaining>0` = 在排队（卡的是别人占着这张卡）；两者都没有才轮到手抖的间接证据（shim 心跳失联 /
+  `history_polls` 增速）。⚠️ `http.request` 是主进程打到 shim 本地 `/history`，早期版本把它算进活性，
+  于是「远端在跑」在远端其实停住时仍然亮绿 —— 别改回去。
+- **③ 段的两条证据必须是只读旁路**（§8.6.1）：不改转写字节、不进亲和表、不碰远端队列；事件按 2 s 节流、
+  单次 attempt 封顶 120 条，计数改由 30 s 心跳带出。**别为看进度去轮询 `/queue`**（响应带整张图，MiB 级）。
+  生产第一次真跑后要认 `ws.probe_closed` 的 `why`：只有 `prompt_done` 才说明远端真的向我们推过帧，`no_101` 则说明探针没通道。
 - `launchctl bootstrap` 在受限上下文里回 `Bootstrap failed: 5`，代码退回 `load -w`；改 plist 前先 `bootout`。
 
 ---

@@ -20,6 +20,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,7 +68,10 @@ class _Upstream:
 
             def do_GET(self):
                 p = urllib.parse.urlsplit(self.path)
-                outer.hits[p.path] += 1
+                # shim 自己开的只读进度探针也走 GET /ws，但它不是「主进程的 /ws 隧道」——
+                # 分开计数，否则「隧道到哪台」的判据会被探针污染成随机值
+                key = "/ws/probe" if (p.path == "/ws" and "clientId=h3-probe" in (p.query or "")) else p.path
+                outer.hits[key] += 1
                 if p.path == "/object_info":
                     if outer.object_info_unavailable:
                         return self._json({"error": "unavailable"}, 503)
@@ -325,6 +329,12 @@ def test_ws_and_session_requests_follow_client_binding():
         status, pid = c.submit("client-9")
         assert status == 200 and [u.hits["/prompt"] for u in ups][idx] == 1
         assert c.hit("/ws")[idx] == 1 and sum(c.hit("/ws")) == 1, "/ws 隧道到了别的实例"
+        # 提交后 shim 要为这张 prompt 开一条只读进度探针，且必须打在跑它的那台
+        deadline = time.time() + 3.0
+        while time.time() < deadline and sum(c.hit("/ws/probe")) == 0:
+            time.sleep(0.05)
+        assert c.hit("/ws/probe")[idx] == 1 and sum(c.hit("/ws/probe")) == 1, \
+            "探针跑偏 = 采到的进度不是这张图的"
         c.get("/object_info?clientId=client-9")
         assert sum(c.hit("/object_info")) == 1 and c.hit("/object_info")[idx] == 1, "会话内请求跑偏"
     with_case(check)
@@ -694,6 +704,213 @@ def test_fingerprint_mismatch_never_uses_stale_nodes_from_another_cluster():
         assert nodes == sorted(shim.REQUIRED_NODES)
         assert "AExtraNode" not in nodes
     with_case(check)
+
+
+# ------------------------------------------------- ③ 段的进度来源（/ws 只读旁路与探针）
+def _frame(**kw) -> bytes:
+    """真帧形态：json.dumps 默认分隔符，冒号/逗号后带空格（写死紧凑形式永不命中）。"""
+    return json.dumps(kw).encode()
+
+
+class _WsCase:
+    """把事件流接进内存、STATS 用后还原；旁路的判定要能断言，又不能污染生产日志。"""
+
+    def __init__(self):
+        self.events: list[dict] = []
+        self.saved = dict(shim.STATS)
+        self.real_ev = shim.ev
+
+    def __enter__(self):
+        shim.ev = lambda msg, data=None, lvl="info": self.events.append(
+            {"msg": msg, "data": data or {}, "lvl": lvl})
+        return self
+
+    def __exit__(self, *a):
+        shim.ev = self.real_ev
+        shim.STATS.clear()
+        shim.STATS.update(self.saved)
+
+    def msgs(self, prefix="remote."):
+        return [e for e in self.events if e["msg"].startswith(prefix)]
+
+
+def test_ws_side_channel_throttles_events_but_keeps_counts():
+    with _WsCase() as c:
+        st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0}
+        for i in range(1, 21):
+            shim._ws_note(_frame(type="progress", data={"value": i, "max": 20, "prompt_id": "p"}), st)
+        assert len(c.msgs("remote.progress")) == 1, "20 步不该变成 20 行日志"
+        assert (shim.STATS["remote_value"], shim.STATS["remote_max"]) == (20, 20), \
+            "事件被节流，计数仍要更新（心跳顺带带出去）"
+        st["prog_at"] = 0.0                      # 模拟节流窗口已过
+        shim._ws_note(_frame(type="progress", data={"value": 20, "max": 20, "prompt_id": "p"}), st)
+        assert len(c.msgs("remote.progress")) == 2
+
+
+def test_ws_side_channel_takes_the_last_frame_in_a_burst():
+    with _WsCase() as c:
+        st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0}
+        blob = b"".join(_frame(type="progress", data={"value": v, "max": 50, "prompt_id": "p"})
+                        for v in (1, 2, 3))
+        shim._ws_note(blob, st)
+        assert shim.STATS["remote_value"] == 3, "一次 recv 里连了好几帧 → 计数取最后一帧"
+        assert c.msgs("remote.progress")[-1]["data"]["value"] == 3
+
+
+def test_ws_side_channel_survives_a_frame_split_and_bad_bytes():
+    with _WsCase() as c:
+        st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0}
+        full = _frame(type="executing", data={"node": "KSampler", "prompt_id": "p"})
+        shim._ws_note(full[:len(full) // 2], st)     # 被 recv 劈开：这一帧丢掉即可
+        shim._ws_note(full[len(full) // 2:], st)
+        assert c.msgs("remote.executing") == [], f"劈开的两半都不该产出半条事件：{c.events}"
+        for junk in (b"\x81\x02\xfe\xff", b'{"type": "progress"', b"garbage" * 40):
+            shim._ws_note(junk, st)                  # 不抛 = 转发路径不受影响
+        assert c.events == []
+
+
+def test_ws_side_channel_labels_who_is_busy_and_who_failed():
+    with _WsCase() as c:
+        st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0, "watch": "p1", "via": "probe"}
+        shim._ws_note(_frame(type="executing", data={"node": "KSampler", "prompt_id": "p1"}), st)
+        shim._ws_note(_frame(type="executing", data={"node": "KSampler", "prompt_id": "p1"}), st)
+        assert len(c.msgs("remote.executing")) == 1, "同一节点不重复发事件"
+        assert c.msgs("remote.executing")[0]["data"]["via"] == "probe"
+        shim._ws_note(_frame(type="status", data={"status": {"exec_info": {"queue_remaining": 2}},
+                                                  "sid": "s"}), st)
+        assert shim.STATS["queue_remaining"] == 2
+        # 别人 job 的收尾帧先来，不能吃掉我们这条：归属判断必须在去重之前
+        shim._ws_note(_frame(type="executing", data={"node": None, "prompt_id": "other"}), st)
+        shim._ws_note(_frame(type="executing", data={"node": None, "prompt_id": "p1"}), st)
+        assert st["done"] is True, "watched prompt 的 node:null 必须让探针收线"
+        shim._ws_note(_frame(type="execution_error", data={"node_id": "7", "node_type": "KSampler",
+                                                           "exception_type": "OOM", "prompt_id": "p1"}), st)
+        shim._ws_note(_frame(type="execution_error", data={"node_id": "7", "prompt_id": "p1"}), st)
+        errs = c.msgs("remote.error")
+        assert len(errs) == 1 and errs[0]["lvl"] == "warn", "远端失败只报一次，但必须报"
+        assert errs[0]["data"]["exception_type"] == "OOM"
+
+
+def test_ws_side_channel_stops_emitting_at_the_cap():
+    with _WsCase() as c:
+        st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0}
+        for i in range(shim.REMOTE_EV_MAX + 40):
+            st["prog_at"] = 0.0                    # 绕过节流，只测上限
+            shim._ws_note(_frame(type="progress", data={"value": i, "max": 999, "prompt_id": "p"}), st)
+        assert st["n"] == shim.REMOTE_EV_MAX
+        assert len(c.msgs()) == shim.REMOTE_EV_MAX, "观测不能把日志写爆"
+
+
+def _probe_server(handshake_ok: bool = True, frames=()) -> tuple:
+    """假 /ws：只应答握手，然后把 frames 原样推下去（测试里不做 WS 分帧，旁路按字节匹配）。"""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    log = {"conns": 0, "req": b"", "closed": False}
+
+    def serve():
+        while True:
+            try:
+                cli, _ = srv.accept()
+            except OSError:
+                return
+            log["conns"] = log.get("conns", 0) + 1
+            try:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    piece = cli.recv(4096)
+                    if not piece:
+                        break
+                    head += piece
+                log["req"] += head
+                cli.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            b"Connection: Upgrade\r\n\r\n" if handshake_ok
+                            else b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                for f in frames:
+                    cli.sendall(f)
+                cli.settimeout(3.0)
+                log["extra"] = cli.recv(1024)       # 探针应当一个字节都不发
+            except OSError:
+                pass                                # 对端已收线：正是我们要的
+            log["closed"] = True
+            try:
+                cli.close()
+            except OSError:
+                pass
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return srv, ("127.0.0.1", srv.getsockname()[1]), log
+
+
+def _settled(log: dict, until: float = 3.0) -> bool:
+    """accept 是另一个线程：探针自己收线后，服务端要把这条连接处理完才记上账。"""
+    end = time.time() + until
+    while not log.get("closed") and time.time() < end:
+        time.sleep(0.02)
+    return bool(log.get("closed"))
+
+
+def test_progress_probe_is_read_only_and_closes_when_the_prompt_ends():
+    frames = (_frame(type="status", data={"status": {"exec_info": {"queue_remaining": 0}}}),
+              _frame(type="executing", data={"node": "KSampler", "prompt_id": "pA"}),
+              _frame(type="progress", data={"value": 7, "max": 20, "prompt_id": "pA"}),
+              _frame(type="executing", data={"node": None, "prompt_id": "pA"}))
+    srv, up, log = _probe_server(frames=frames)
+    with _WsCase() as c:
+        try:
+            shim._progress_probe(up, "pA")
+            assert _settled(log), "服务端没处理完这条连接，下面的断言就没有意义"
+        finally:
+            srv.close()
+        assert log["conns"] == 1
+        assert log["extra"] == b"", "探针只读：握手之后不能往远端写一个字节"
+        req = log["req"].decode()
+        assert "GET /ws?clientId=h3-probe-" in req, req[:80]
+        msgs = [e["msg"] for e in c.events]
+        assert msgs[0] == "ws.probe_open" and msgs[-1] == "ws.probe_closed", msgs
+        # 四帧挤在同一次 recv 里：每类只留最后一帧（要的是「现在在做什么」，不是流水账）
+        assert set(msgs[1:-1]) == {"remote.progress", "remote.executing", "remote.status"}, msgs
+        assert c.msgs("remote.progress")[-1]["data"] == {"value": 7, "max": 20, "prompt_id": "pA",
+                                                         "via": "probe"}
+        assert c.msgs("remote.executing")[-1]["data"]["node"] is None
+        assert c.msgs("remote.status")[-1]["data"]["queue_remaining"] == 0
+        assert (shim.STATS["remote_value"], shim.STATS["queue_remaining"]) == (7, 0), \
+            "计数留在 STATS，30 s 心跳顺带带出去（不必再发事件）"
+        done = c.events[-1]
+        assert done["msg"] == "ws.probe_closed" and done["lvl"] == "info"
+        assert done["data"]["why"] == "prompt_done", done
+        assert shim._probes == {}, "探针表必须清空，否则并发上限会被自己吃满"
+
+
+def test_progress_probe_bounds_concurrency_and_reports_a_failed_handshake():
+    srv, up, log = _probe_server(handshake_ok=False)
+    with _WsCase() as c:
+        try:
+            shim._progress_probe(up, "pB")
+            assert _settled(log)
+        finally:
+            srv.close()
+        assert log["conns"] == 1
+        assert [e["msg"] for e in c.events] == ["ws.probe_closed"], "没升级到 101 就没有进度可看"
+        assert c.events[0]["lvl"] == "warn" and c.events[0]["data"]["why"].startswith("no_101"), c.events
+        assert shim._probes == {}
+    with _WsCase() as c2:
+        shim._probes["pD"] = True                   # 同一个 prompt 只允许一条探针
+        try:
+            shim._progress_probe(("127.0.0.1", 1), "pD")
+        finally:
+            shim._probes.pop("pD", None)
+        assert c2.events == []
+        for i in range(shim.PROBE_MAX):
+            shim._probes[f"filler{i}"] = True
+        try:
+            shim._progress_probe(("127.0.0.1", 1), "pE")
+        finally:
+            shim._probes.clear()
+        assert [e["msg"] for e in c2.events] == ["ws.probe_skipped"]
+        assert c2.events[0]["lvl"] == "warn", "探针漏了要看得见，但同样不能碰转发路径"
 
 
 if __name__ == "__main__":

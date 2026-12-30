@@ -16,6 +16,7 @@ LibTV local-H3 Guardian shim.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import http.client
@@ -884,6 +885,190 @@ def _backfill_outputs(data: bytes, u=None):
 
 
 
+# ---- /ws 只读旁路：把远端推进度变成事件 ---------------------------------------
+# 一次 H3 生成 95% 的时间落在「prompt.submitted → history.normalized」之间，而那段里原本
+# 只有每 ~2 s 一次的 /history 轮询 —— 人在 TUI 上分不清是远端在跑、在排队，还是我方链路断了。
+# ComfyUI 每个采样步都往 /ws 推 progress / executing / status 帧，而这条隧道本来就在 shim 手里
+# （up→client 方向已经在 recv→sendall），所以这里只加「每帧一次 bytes.find」，命中才解码：
+# 不新增任何上游请求（对比 /queue —— 那响应带整张 prompt 图，MiB 级）。
+# 刻意不实现 WS 分帧：recv(65536) 的切块可能把一帧劈开 —— 劈开就少一条事件，
+# 但转发的字节必须一个不改（旁路只读，不碰 graph、不碰产物、不碰转发）。
+# 实测 ComfyUI 用 json.dumps 默认分隔符：{"type": "progress", ...} 冒号后带空格，
+# 匹配必须容忍空白，写死 "type":"progress" 会永远不命中。
+_JSON = json.JSONDecoder()
+_WS_MARKS = (("progress", b'"type": "progress"'), ("executing", b'"type": "executing"'),
+             ("status", b'"type": "status"'),
+             ("execution_error", b'"type": "execution_error"'))
+REMOTE_PROGRESS_EVERY = 2.0   # 20 步的生成不该变成 20 行日志
+REMOTE_EV_MAX = 120           # 单次 WS 会话的事件上限：观测不能把日志写爆
+
+
+def _ws_note(chunk: bytes, st: dict) -> None:
+    """解码远端推的进度帧 → 事件 + STATS。
+
+    计数写进 STATS 后由 30 s 心跳顺带带出去，所以即便事件被节流、日志被截断，
+    TUI 也总能拿到「最后一次已知进度」；反过来，事件按节流发是为了 ③ 段的
+    时间线不被采样步淹没。一个块里可能连了好几帧 → 取**最后**一帧更新计数，
+    否则心跳会报出陈旧步数。解析失败一律静默 —— 这一帧丢掉，转发不受影响。
+    """
+    if st["n"] >= REMOTE_EV_MAX:
+        return
+    for name, mark in _WS_MARKS:
+        pos, obj, tries = 0, None, 0
+        while tries < 16:                       # 每帧一次 find；上限只是给畸形流量兜底
+            j = chunk.find(mark, pos)
+            if j < 0:
+                break
+            pos, tries = j + len(mark), tries + 1
+            k = chunk.rfind(b"{", 0, j)         # 含这个 "type" 的那个对象的外层 '{'
+            if k < 0:
+                continue
+            try:
+                got = _JSON.raw_decode(chunk[k:k + 2048].decode("utf-8", "ignore"))[0]
+            except ValueError:                  # 被切块劈开 / 不是合法 JSON：这一帧丢掉
+                continue
+            if isinstance(got, dict) and got.get("type") == name:
+                obj = got                       # 只留最后一个
+        if obj is None:
+            continue
+        data = obj.get("data") or {}
+        pid = data.get("prompt_id") or ""
+        now = time.time()
+        if name == "progress":
+            val, mx = data.get("value"), data.get("max")
+            STATS["remote_value"], STATS["remote_max"] = val, mx
+            STATS["remote_at"] = int(now * 1000)
+            if now - st["prog_at"] < REMOTE_PROGRESS_EVERY:
+                continue                        # 计数照更新，事件按节流发
+            st["prog_at"] = now
+            out = {"value": val, "max": mx, "prompt_id": pid, "via": st.get("via", "tunnel")}
+        elif name == "executing":
+            node = data.get("node")
+            if node is None:
+                # 收尾帧：先认归属，再谈去重 —— 集群上别人的 job 也会推 node:null，
+                # 若先按 node 去重，它那一条会把我们这条吃掉，探针就只能等 idle 上限收线
+                if st.get("watch") == pid:
+                    st["done"] = True
+                if st["node"] is None:
+                    continue
+            elif node == st["node"]:
+                continue
+            st["node"] = node
+            STATS["remote_node"] = node
+            out = {"node": node, "prompt_id": pid, "via": st.get("via", "tunnel")}
+        elif name == "status":
+            qr = ((data.get("status") or {}).get("exec_info") or {}).get("queue_remaining")
+            if qr == st["qr"]:
+                continue
+            st["qr"] = qr
+            STATS["queue_remaining"] = qr
+            out = {"queue_remaining": qr, "via": st.get("via", "tunnel")}
+            # queue_remaining > 0 = 远端在排队，不是这张卡在跑我们的图
+        else:                                   # execution_error：远端侧的失败原因，只发一次
+            if st["err"]:
+                continue
+            st["err"] = True
+            st["n"] += 1
+            ev("remote.error", {"node_id": data.get("node_id"), "node_type": data.get("node_type"),
+                                "exception_type": data.get("exception_type"), "prompt_id": pid,
+                                "via": st.get("via", "tunnel")}, "warn")
+            continue
+        st["n"] += 1
+        ev("remote." + name, out)
+
+
+# ---- 在飞 prompt 的只读 /ws 探针 ----------------------------------------------
+# 光靠隧道旁路不够：实测 LibTV 自己在提交后 ~16 s 就把 /ws 关了
+# （attempt #33：prompt.submitted 在 t+4.3 s、ws.closed 在 t+20.7 s，而 job 跑到 t+196.9 s），
+# 所以 ③ 段那三分钟我方一帧进度都收不到，台账 lastProgressPercent 也停在 6%。
+# 于是 shim 自己接一条 /ws：握手之后一个字节都不发（只读）、不进亲和表（clientId 用
+# h3-probe 前缀，永不 bind_client）、不重连、每个 prompt 至多一条、寿命与空闲都有硬上限。
+# 一条探针 = 一次握手 + 几十个百字节帧；比为了看进度去轮 /queue（响应带整张 prompt 图）便宜得多。
+PROBE_PREFIX = "h3-probe"
+PROBE_MAX_LIFE = 900.0     # 一次 H3 生成 p99 也就 6 分钟；超过就是探针自己漏了
+PROBE_IDLE = 300.0         # 连续 5 min 没帧 = 远端不会再往这条流推东西
+PROBE_MAX = 4              # 并发上限：LibTV 没有并发入口，这里只是防泄漏兜底
+_probes: dict = {}
+_probes_lock = threading.Lock()
+
+
+def _progress_probe(u, prompt_id: str) -> None:
+    """盯住一个 prompt 在远端的进度；只读，任何失败都不影响转发路径。"""
+    pid = str(prompt_id)
+    with _probes_lock:
+        if pid in _probes:
+            return
+        if len(_probes) >= PROBE_MAX:
+            ev("ws.probe_skipped", {"reason": "max_probes", "prompt_id": pid,
+                                    "live": len(_probes)}, "warn")
+            return
+        _probes[pid] = True
+    st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0,
+          "watch": pid, "done": False, "via": "probe", "seen": time.time()}
+    sock, why, t0, nbytes, frames = None, "unknown", time.time(), 0, 0
+    try:
+        sock = socket.create_connection((u[0], u[1]), timeout=15)
+        handshake = (f"GET /ws?clientId={PROBE_PREFIX}-{pid[:8]} HTTP/1.1\r\n"
+                     f"Host: {_key(u)}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n"
+                     "Sec-WebSocket-Version: 13\r\n\r\n").encode()
+        sock.sendall(handshake)
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            head += piece
+        if not head.startswith(b"HTTP/1.1 101"):
+            why = "no_101 " + head[:32].decode("utf-8", "replace").strip()
+        else:
+            ev("ws.probe_open", {"prompt_id": pid, "upstream": _key(u)})
+            rest = head.split(b"\r\n\r\n", 1)[1]      # 101 之后可能已经跟着帧
+            if rest:
+                _ws_note(rest, st)
+            sock.settimeout(5.0)                      # 每 5 s 醒一次，检查 done / 上限
+            while True:
+                if st["done"]:
+                    why = "prompt_done"
+                    break
+                now = time.time()
+                if now - t0 > PROBE_MAX_LIFE:
+                    why = "max_life"
+                    break
+                if now - st["seen"] > PROBE_IDLE:
+                    why = "idle"
+                    break
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    why = f"recv_error {type(exc).__name__}"
+                    break
+                if not data:
+                    why = "closed_by_remote"
+                    break
+                nbytes += len(data)
+                frames += 1
+                st["seen"] = time.time()
+                _ws_note(data, st)
+    except Exception as exc:                          # 探针是旁路：它自己怎么都行，别冒出去
+        why = f"probe_error {type(exc).__name__}"
+    finally:
+        with _probes_lock:
+            _probes.pop(pid, None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        quiet = ("prompt_done", "closed_by_remote", "idle", "max_life")
+        ev("ws.probe_closed", {"prompt_id": pid, "upstream": _key(u), "why": why,
+                               "bytes": nbytes, "frames": frames,
+                               "secs": round(time.time() - t0, 1)},
+           "info" if why in quiet else "warn")
+
+
 class Handler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
@@ -1083,6 +1268,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             STATS["prompts"] += 1
             STATS["last_prompt_id"] = pid
+            # 陈旧进度不能留给下一次：TUI 会把上一次采样步数当成新 attempt 的
+            for _k in ("remote_value", "remote_max", "remote_at", "remote_node"):
+                STATS.pop(_k, None)
             if status == 200 and pid:
                 bind_prompt(str(pid), u)
                 bind_client(self._cid, u)     # 之后 /ws、/history、/view 都回到这个实例
@@ -1090,6 +1278,8 @@ class Handler(BaseHTTPRequestHandler):
                     with _state_lock:
                         STATE["last_sig"] = self._fp   # 下次 /ws 先当它是同一个工作流
                     bind_graph(self._fp, u)            # 同流同卡：权重是热的
+                # ③ 段没有别的进度源（LibTV 的 /ws 十几秒就关），只读探针挂在这条 job 上
+                threading.Thread(target=_progress_probe, args=(u, str(pid)), daemon=True).start()
             ev("prompt.submitted" if status == 200 else "prompt.rejected",
                {"prompt_id": pid, "status": status, "upstream": _key(u)},
                "info" if status == 200 else "error")
@@ -1231,12 +1421,15 @@ class Handler(BaseHTTPRequestHandler):
 
         def pump(src, dst, label):
             total = 0
+            seen = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0}
             try:
                 while True:
                     data = src.recv(65536)
                     if not data:
                         break
                     dst.sendall(data)
+                    if label == "up->client":
+                        _ws_note(data, seen)   # 只读旁路；内部吞掉一切解析异常
                     total += len(data)
                     if total >= 512:
                         ev("ws.forwarded", {"label": label, "bytes": total})

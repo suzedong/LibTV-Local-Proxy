@@ -579,6 +579,175 @@ def test_render_two_pages():
         assert any(c["name"] in ln for ln in ops + det), c["name"]
 
 
+# ------------------------------------------------------------------ 五段视图（人看的「卡在哪」）
+def _row(ordinal, t0, delivered=None, **kw):
+    """台账行的最小形状（字段来自 task_rows；这里只是喂判定，不写任何生产文件）。"""
+    r = {"ordinal": ordinal, "attemptId": f"a{ordinal}", "file": f"x-{ordinal}.json",
+         "phase": "published", "terminalReason": "published", "runtimeGeneration": 6,
+         "createdAtMs": int(t0 * 1000),
+         "deliveredAtMs": None if delivered is None else int(delivered * 1000),
+         "delivered": delivered is not None, "duration": None, "resolution": None,
+         "lastProgressPercent": None, "lastProgressStage": None, "progressAtMs": None,
+         "edition": "lite", "capability": "t2v", "turbo": True}
+    r.update(kw)
+    return r
+
+
+def _ev(src, msg, t, sid=None, data=None, lvl="info"):
+    return {"src": src, "msg": msg, "sid": sid, "lvl": lvl, "data": data or {}, "_t": t,
+            "seq": int(t), "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}
+
+
+def _stage_screen(rows, evs, now, running=()):
+    return {"ts": now, "events": [], "hb": [], "all": [],
+            "extra": {"rows": rows, "running": list(running), "recent": rows[:6]},
+            "stage_evs": sorted(evs, key=lambda e: e["_t"])}
+
+
+def _attempt_evs(t0, sid="aaaa", submitted=4.3, hist=196.9, back=199.7, released=201.0):
+    return [_ev("shim", "start", t0 + 0.2), _ev("shim", "bootstrap", t0 + 0.2),
+            _ev("shim", "attestation.sent", t0 + 2.9, sid),
+            _ev("shim", "prompt.submitted", t0 + submitted, sid, {"prompt_id": "p1"}),
+            _ev("shim", "heartbeat", t0 + 33, sid,
+                {"requests": 40, "history_polls": 12, "backfilled": 0, "upstream_errors": 0}),
+            _ev("shim", "heartbeat", t0 + 63, sid,
+                {"requests": 70, "history_polls": 25, "backfilled": 1, "upstream_errors": 0,
+                 "remote_value": 12, "remote_max": 20, "remote_at": t0 + 61.0,
+                 "remote_node": "KSampler", "queue_remaining": 0}),
+            _ev("shim", "history.normalized", t0 + hist, sid),
+            _ev("shim", "output.backfilled", t0 + back, sid, {"namespace": "outputs/x"}),
+            _ev("main", "h3-runtime-memory-released", t0 + released)]
+
+
+def _live_evs(t0, sid="aaaa"):
+    """①② 已经发生、③ 还在飞的通用前缀（③ 之后三段没有边界事件）。"""
+    return [_ev("shim", "start", t0 + 0.2), _ev("shim", "bootstrap", t0 + 0.2),
+            _ev("shim", "attestation.sent", t0 + 2.9, sid),
+            _ev("shim", "prompt.submitted", t0 + 4.3, sid, {"prompt_id": "p1"})]
+
+
+def _cohort(n, end_t):
+    """n 次同类已交付 attempt，全程都 150 s（判定要现算 p50/p90，不能写死常量）。"""
+    return [_row(30 - i, end_t - 150.0 - i * 60, end_t - i * 60) for i in range(n)]
+
+
+def test_stage_finished_attempt_is_reviewable():
+    """空闲那一屏要回答「上次那 3 分钟花在哪、跟同类比正常吗」，而不是留一行空判断。"""
+    now, t0 = time.time(), time.time() - 5000
+    rows = [_row(33, t0, t0 + 201.0)] + _cohort(15, now - 8000)
+    st = ctl.stage_state(_stage_screen(rows, _attempt_evs(t0), now))
+    el = {k: st["segs"][k]["el"] for k in ctl.SEG_KEYS}
+    assert not st["na"].get("s1"), st["na"]
+    assert abs(el["s1"] - 2.9) < 0.1 and abs(el["s2"] - 1.4) < 0.1, el
+    assert abs(el["s3"] - 192.6) < 0.1 and abs(el["s4"] - 2.8) < 0.1, el
+    # ⑤ 的边界取台账 deliveredAtMs（不是主进程那条内存释放），全程 = 台账跨度
+    assert abs(el["s5"] - 1.3) < 0.1 and abs(st["total"] - 201.0) < 0.2, (el, st["total"])
+    assert st["stats"]["n"] == 16 and st["stats"]["p50"] == 150.0, st["stats"]
+    assert st["level"] == ctl.WARN and "慢在 ③ 远端执行" in st["why"], st["why"]
+    assert st["segs"]["s5"]["msg"] == "task.delivered", st["segs"]["s5"]
+    lines = ctl.stage_lines(st, 100)
+    assert sum(1 for ln in lines if ln[:1] in "①②③④⑤") == 5, lines
+    assert any("判断" in ln and "已交付" in ln for ln in lines), lines
+    det = ctl.stage_lines(st, 100, True)
+    assert any("心跳" in ln and "history_polls=25" in ln for ln in det), det
+    assert not any("remote=None" in ln for ln in det), "旧 shim 没带远端计数就别画一串 None"
+
+
+def test_stage_three_names_who_is_actually_busy():
+    """③ 段占九成时间：「远端在跑 / 在排队 / 我方失联 / 只是被轮询驱动」必须是四种不同的话。"""
+    now, t0 = time.time(), time.time() - 120
+    run = _row(34, t0, None, phase="running", terminalReason=None)
+    rows = [run] + _cohort(5, t0 - 60)
+    hb = lambda t, polls: _ev("shim", "heartbeat", t, "aaaa",
+                              {"requests": 30, "history_polls": polls, "backfilled": 0,
+                               "upstream_errors": 0})
+
+    def state(extra):
+        return ctl.stage_state(_stage_screen(rows, _live_evs(t0) + extra, now, running=[run]))
+
+    go = state([_ev("shim", "remote.progress", now - 10, "aaaa",
+                    {"value": 7, "max": 20, "prompt_id": "p1", "via": "probe"})])
+    assert go["key"] == "s3" and go["level"] == ctl.OK, (go["key"], go["level"], go["why"])
+    assert "远端在跑：采样 7/20 · 帧 10s 前" in go["why"], go["why"]
+
+    queued = state([_ev("shim", "remote.status", now - 5, "aaaa",
+                        {"queue_remaining": 3, "via": "probe"})])
+    assert queued["level"] == ctl.WARN and "远端在排队（queue_remaining=3）" in queued["why"], queued["why"]
+
+    dead = state([hb(t0 + 20, 9)])
+    assert dead["level"] == ctl.ERR and "没心跳 → 是我方 runtime 失联" in dead["why"], dead["why"]
+
+    polling = state([hb(t0 + 100, 40), hb(t0 + 115, 48)])
+    assert "LibTV 还在轮询（0.5/s）" in polling["why"], polling["why"]
+    assert polling["segs"]["s3"]["state"] == "cur" and polling["segs"]["s5"]["state"] == "wait"
+    # 只有本地轮询不算「远端在跑」：它走的是 polls_rate，不是活性帧
+    assert "远端在跑" not in polling["why"], polling["why"]
+
+
+def test_stage_unknown_start_is_a_hole_not_zero():
+    """复用已在跑的托管环境时 ① 没有起点 —— 说「复用」，别画一条 0 秒的段骗人。"""
+    now, t0 = time.time(), time.time() - 300
+    run = _row(35, t0, None, phase="running", terminalReason=None)
+    evs = [_ev("shim", "prompt.submitted", t0 + 1.0, "bb", {"prompt_id": "p2"}),
+           _ev("shim", "remote.executing", now - 10, "bb", {"node": "KSampler", "prompt_id": "p2"}),
+           _ev("shim", "heartbeat", t0 + 290, "bb", {"requests": 30, "history_polls": 60})]
+    st = ctl.stage_state(_stage_screen([run] + _cohort(4, t0 - 60), evs, now, running=[run]))
+    assert st["na"].get("s1") and st["segs"]["s1"]["el"] is None, st["segs"]["s1"]
+    # ① 没有起点，② 就从台账 createdAt 起算 —— 那才是这次真的花掉的开销
+    assert abs(st["segs"]["s2"]["el"] - 1.0) < 0.01, st["segs"]["s2"]
+    assert st["segs"]["s3"]["state"] == "cur" and st["key"] == "s3", st["segs"]["s3"]
+    assert "远端在跑" in st["why"] and "KSampler" in st["why"], st["why"]
+    line1 = [ln for ln in ctl.stage_lines(st, 100) if ln.startswith("①")][0]
+    assert "复用已在跑的 runtime" in line1, line1
+
+
+def test_stage_failure_code_from_either_side_is_err():
+    now, t0 = time.time(), time.time() - 200
+    run = _row(36, t0, None, phase="running", terminalReason=None)
+    rows, evs = [run] + _cohort(4, t0 - 60), _live_evs(t0)
+    main = ctl.stage_state(_stage_screen(
+        rows, evs + [_ev("main", "h3-observation-failed", t0 + 30, "aaaa",
+                         {"failures": 1}, "warn")], now, running=[run]))
+    assert main["level"] == ctl.ERR and "h3-observation-failed" in main["why"], main["why"]
+    shimside = ctl.stage_state(_stage_screen(
+        rows, evs + [_ev("shim", "upstream.error", t0 + 40, "aaaa",
+                         {"path": "history", "status": 502}, "error")], now, running=[run]))
+    assert shimside["level"] == ctl.ERR and "upstream.error" in shimside["why"], shimside["why"]
+    # 失败码优先于活性：远端还在推帧也不能把 ERR 降成「看起来正常」
+    both = ctl.stage_state(_stage_screen(
+        rows, evs + [_ev("shim", "remote.progress", now - 3, "aaaa", {"value": 1, "max": 20}),
+                     _ev("shim", "output.fetch_failed", t0 + 40, "aaaa", {"file": "a.mp4"})],
+        now, running=[run]))
+    assert both["level"] == ctl.ERR and "output.fetch_failed" in both["why"], both["why"]
+
+
+def test_noise_folding_folds_polls_not_evidence():
+    """折叠只为腾出时间线：③ 段的活性证据（remote.* / 探针）不许被折掉。"""
+    now = time.time()
+    evs = [_ev("shim", "ws.forwarded", now, data={"dirn": "up->client", "bytes": 512}),
+           _ev("shim", "http.request", now, data={"path": "history", "status": 200}),
+           _ev("shim", "http.request", now, data={"path": "system_stats", "status": 200}),
+           _ev("shim", "http.request", now, data={"path": "history", "status": 500}),
+           _ev("shim", "http.request", now, data={"path": "prompt", "status": 200}),
+           _ev("shim", "remote.progress", now, "aaaa", {"value": 3, "max": 20}),
+           _ev("shim", "ws.probe_open", now, "aaaa", {"prompt_id": "p"}),
+           _ev("shim", "prompt.submitted", now, data={"prompt_id": "p"}),
+           _ev("main", "h3-observation-heartbeat", now, data={"phase": "running"})]
+    folded = [(e["msg"], (e.get("data") or {}).get("path"), (e.get("data") or {}).get("status"))
+              for e in evs if ctl.is_noise_event(e)]
+    assert folded == [("ws.forwarded", None, None), ("http.request", "history", 200),
+                      ("http.request", "system_stats", 200)], folded
+    run = _row(37, now - 100, None, phase="running", terminalReason=None)
+    kept = [e for e in evs if not ctl.is_noise_event(e)]
+    assert any(e["msg"] == "prompt.submitted" for e in kept), "② 的边界不许被折掉"
+    assert any(e["msg"] == "remote.progress" for e in kept), "③ 的活性证据不许被折掉"
+    st = ctl.stage_state(_stage_screen(
+        [run] + _cohort(4, now - 160),
+        _live_evs(now - 100) + [e for e in kept if e["msg"] in ("remote.progress", "ws.probe_open")],
+        now, running=[run]))
+    assert "采样 3/20" in st["why"], st["why"]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     try:

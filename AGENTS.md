@@ -68,11 +68,16 @@ python3 ctl.py status  [--json]     # 进程 / 端口 / 副本 / attempt 台账 
 python3 ctl.py tail    [--src shim,proxy,main,design --since 30m --level warn --attempt N --follow]
 python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
 python3 ctl.py snapshot [--src shim,proxy,main,design --since 30m --level warn --events N --inspect N --noise --json]
-python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：三盏灯 + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
+                                    #   --json 带 `stage` 块（与 TUI 的五段视图同一份判定，别在别处再算一遍）
+python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：**五段视图（一次生成卡在哪一段、是不是超时）**+ 三盏灯
+                                    #   + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
                                     #   + n 折叠/展开心跳与高频轮询 + f 切到 design（Design 视图收起 LibTV 明细；有 ERR 则 exit 1）
                                     #   + d 切「明细页」：全量体检（含 OK/INFO，与页脚计数同源）+ 台账 / comfy job / 端口
                                     #     终端矮到装不下时底栏给「↕ a-b/c」，↑↓/jk、Home/End、PgUp/PgDn 滚正文（时间线先少显示几条、
                                     #     钻取窗口保底不丢），别把「按了没反应」当成键位坏了
+                                    #   五段 = ① 托管启动 ② 选路提交 ③ 远端执行 ④ 产物回传 ⑤ 交付入库（判据与预算见 DESIGN §8.6.1）；
+                                    #   条形是「已用 ÷ 预算」不是完成度，① 没有起点时画 `─`（复用 runtime）不假装 0 秒；
+                                    #   空闲那一屏复盘上次 attempt（全程 vs 同类 p50/p90、慢在哪段），别留空判断行
                                     #   取数在后台线程（一屏 = 日志尾部 + 体检，首屏最坏几秒），主线程只画最近快照，
                                     #   体检按 --refresh 复用、锚点按内容指纹缓存、远端失败按退避、日志按游标只读新增字节
                                     #   （r = 体检类缓存全部作废现跑；--no-cache / H3_CTL_NO_CACHE=1 连日志游标一起绕过）
@@ -146,7 +151,7 @@ python3 ctl.py design-install-service [--force] | design-uninstall-service
   `/ws` 也必须按 `last_sig` 选（它先于 `/prompt`，而 `find_client` 是**硬** sticky，会吞掉 graph 偏好）；
   soft 只在「那台可达且 `queued <= STICKY_MAX_QUEUE`(=1)」时压过 `vram_free` 排序 —— 权重热不值一整条队列。
 - 探测只许只读（`/queue`、`/system_stats`）且必须带 TTL（`PROBE_TTL`）：主进程每 ~2 s 轮询 `/history`，
-  没缓存就会把每次轮询放大成三路上游请求。
+  没缓存就会把每次轮询放大成三路上游请求。③ 段进度用的 `/ws` 探针同样只读：不发控制帧、不写亲和表、不改隧道字节。
 
 ## 可观测层约定
 
@@ -156,6 +161,16 @@ python3 ctl.py design-install-service [--force] | design-uninstall-service
 - 时间戳：两套日志的 `ts` **都是 UTC 带 `Z`**（实测 `main*.log` 里 `+08:00` 出现 0 次），但 `ctl.py` 显示本地钟；
   跨源比较/`--since` 一律先经 `ctl.py _epoch()` 归一，**别拿显示的本地时间当原始 `ts` 去比**（差 8 小时）。
 - 事件只说明「发生过的通信」，不证明产物内容一致；shim 事件必须归属 `host_spawned` 为真的那次 `start`，孤儿事件剔除并报 INFO。
+- ③ 段（远端执行，占全程九成）的证据只有两条**只读旁路**，都在 shim 已有的 WS 通路上：隧道旁路 `_ws_note()`
+  顺路读主进程 `/ws` 上 ComfyUI 推的帧（事件 ≥2 s 节流、单次 attempt ≤120 条、**转写字节不许改**，
+  归属判断要在去重之前 —— 别人 job 的 `executing:{node:null}` 会吃掉我们的收线帧）；`_progress_probe()`
+  提交后向跑这张图的那台开 `GET /ws?clientId=h3-probe-<pid8>`（只读、不进亲和表、≤4 并发、`prompt_done`/900 s/300 s 静默即关）。
+  计数由 30 s 心跳带出（`remote_value/remote_max/remote_at/remote_node/queue_remaining`）。
+  台账 `lastProgressPercent` 提交后十几秒就冻结（LibTV 自己关 `/ws`），**别拿它当进度**；
+  想看进度也**别去轮询 `/queue`**（响应带整张 prompt 图，MiB 级）。
+  `ctl.py` 侧「远端在跑」只认 `remote.*` 帧 —— `http.request` 是主进程打到 shim 本地 `/history` 的轮询，把它算进活性
+  = 远端停了屏幕还亮绿。五段的判据只在 `ctl.stage_state()` 一处（`stage_lines` 排版、`stage_json` 序列化、
+  `explain` 不叠第二套）；要新证据就加事件，别在观察层再造一个判据。
 - 日志读法 = 按 (inode, 字节偏移) 的**游标**只读新增字节，解析结果按文件缓存，`--since` 只在缓存出的事件上现过滤
   （过滤条件进缓存 = 换窗口读到旧结果的空集）。判据：游标结果必须与「此刻冷读」及改动前实现**逐事件相等**；
   inode 变 / 文件被换小 / 被删 → 退回冷读。怀疑缓存藏住了真漂移就 `--no-cache`（或 `H3_CTL_NO_CACHE=1`），

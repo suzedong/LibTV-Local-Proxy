@@ -312,8 +312,15 @@ def task_rows(limit: int = 6) -> list[dict]:
                      "runtimeGeneration": d.get("runtimeGeneration"),
                      "progress": d.get("lastProgressPercent"), "stage": d.get("lastProgressStage"),
                      "delivered": bool(d.get("deliveredAtMs")),
+                     "deliveredAtMs": d.get("deliveredAtMs"),
                      "progressAtMs": d.get("lastProgressAtMs"),
-                     "createdAtMs": d.get("createdAtMs"), "path": p})
+                     "createdAtMs": d.get("createdAtMs"), "path": p,
+                     # 同类 cohort：档位 / 能力 / Turbo 决定 ③ 段的正常时长，别的都不参与
+                     "edition": (d.get("request") or {}).get("edition"),
+                     "capability": (d.get("request") or {}).get("capability"),
+                     "turbo": bool((d.get("request") or {}).get("turbo")),
+                     "duration": (d.get("request") or {}).get("nodeSettings", {}).get("duration"),
+                     "resolution": (d.get("request") or {}).get("nodeSettings", {}).get("resolution")})
     rows.sort(key=lambda r: r.get("createdAtMs") or 0, reverse=True)
     return rows[:limit]
 
@@ -476,7 +483,8 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
         f"{len(running)} 个 running / 共 {len(rows)} 个 attempt",
         "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else "")
 
-    return checks, {"upstreams": ups, "recent": rows[:6], "running": running, "bundles": bs}
+    return checks, {"upstreams": ups, "recent": rows[:6], "rows": rows,
+                    "running": running, "bundles": bs}
 
 
 def status(ups: list | None = None, bs: list | None = None,
@@ -2046,6 +2054,16 @@ def ago(sec: float) -> str:
     return f"{sec / 3600:.1f}h"
 
 
+def dur(sec: float | None) -> str:
+    """段时长。③ 段是分钟级，只显示「3m」就看不出 20 秒的差别，所以留到秒。"""
+    if sec is None:
+        return "—"
+    if sec < 10:
+        return f"{sec:.1f}s"
+    m, r = divmod(int(round(sec)), 60)
+    return f"{m}m{r:02d}s" if m else f"{int(round(sec))}s"
+
+
 def last_msg(evs: list[dict], src: str, msg: str = "heartbeat") -> dict | None:
     for e in reversed(evs):
         if e.get("src") == src and e.get("msg") == msg:
@@ -2073,6 +2091,18 @@ def is_noise_event(e: dict) -> bool:
         return True
     if src in ("shim", "proxy") and msg == "heartbeat":
         return True
+    if src == "shim":
+        # 主进程每 ~2 s 轮询一次 /history、~4 s 一次 /system_stats：它们证明「链路活着」，
+        # 但不该占满时间线（③ 段那三分钟里光这两类就 ~140 条）。活性判定仍用它们的**速率**，
+        # 折叠只是展示层的事。
+        d = e.get("data") or {}
+        if msg == "ws.forwarded":
+            return True
+        if msg == "http.request" and str(d.get("path")) in ("history", "system_stats"):
+            try:
+                return 200 <= int(d.get("status") or 0) < 300
+            except (TypeError, ValueError):
+                return False
     if src != "design":
         return False
     if msg in ("ws.open", "ws.closed"):
@@ -2090,8 +2120,358 @@ def is_noise_event(e: dict) -> bool:
                  or any(path.startswith(p) for p in DESIGN_QUIET_PREFIXES)))
 
 
-_HEALTH_CACHE = {"ts": 0.0, "checks": [], "extra": {}}
+# ---- 五段视图：一次生成现在走到哪、是不是卡住 --------------------------------
+# 为什么要有这块：一次 H3 生成 3 分钟起步，95% 的时间落在「提交 → 远端跑完」之间，
+# 而台账的 lastProgressPercent 在提交后 1~23 s 就冻结（LibTV 自己的 /ws 十几秒就关掉）。
+# 所以人眼要的「现在」只能从事件流的段边界推：
+#   ① 托管启动（台账 createdAt → attestation.sent）    ② 选路提交（→ prompt.submitted）
+#   ③ 远端执行（→ history.normalized）                 ④ 产物回传（→ output.backfilled）
+#   ⑤ 交付入库（→ 台账 deliveredAtMs）
+# 判据只在这里算一次：主屏、明细页（d）、snapshot --json 都读同一个结果。
+SEG_KEYS = ("s1", "s2", "s3", "s4", "s5")
+SEG_NAME = {"s1": "① 托管启动", "s2": "② 选路提交", "s3": "③ 远端执行",
+            "s4": "④ 产物回传", "s5": "⑤ 交付入库"}
+# 段终点事件；前面那段没终点时，后面那段只能标成「边界未知」，不假装它是 0 秒
+SEG_END = {"s1": ("attestation.sent", "attestation.built"),
+           "s2": ("prompt.submitted",),
+           "s3": ("history.normalized",),
+           "s4": ("output.backfilled",),
+           "s5": ("h3-runtime-memory-released",)}
+# ①②④⑤ 的预算 (p50, max) 秒：13 次 shim 会话的段配对实测。⑤ 的 max 放宽到 8 s，
+# 因为「终态 ≠ 已交付」——台账 deliveredAtMs 本来就比 phase=succeeded 晚几秒。
+# 只有 ③ 现算：它占全程 95%，且随档位 / 时长 / 热权重变化，用同类 cohort 的历史跨度。
+SEG_BUDGET = {"s1": (2.2, 3.6), "s2": (1.0, 4.1), "s4": (2.8, 11.0), "s5": (1.3, 8.0)}
+SEG_STATIC = sum(p for p, _m in SEG_BUDGET.values())    # 全程跨度减掉它 ≈ ③ 的期望
+SEG_FAIL_CODES = ("prompt.rejected", "upstream.error", "upstream.unreachable", "remote.error",
+                  "output.fetch_failed", "output.backfill_error")
+MAIN_FAIL_CODES = ("h3-observation-failed", "h3-observation-abandoned", "h3-recovery")
+REMOTE_FRESH = 45.0      # 采样帧最坏隔 ~10 s；超过 45 s 没有 = 这条流上没有活性证据
+SEG_BAR = 12
 
+
+def cohort_key(r: dict) -> str:
+    return f"{r.get('edition')}·{r.get('capability')}·{'turbo' if r.get('turbo') else 'slow'}"
+
+
+def _pct(vals: list, q: float) -> float:
+    if not vals:
+        return 0.0
+    return vals[max(0, min(len(vals) - 1, int(round(q * (len(vals) - 1)))))]
+
+
+def cohort_stats(rows: list[dict]) -> dict:
+    """同类 cohort 的历史全程跨度：这是 ③ 段「正常吗」的唯一依据。"""
+    spans: dict = {}
+    for r in rows:
+        if not (r.get("deliveredAtMs") and r.get("createdAtMs")):
+            continue
+        if str(r.get("phase")) in ("failed", "interrupted", "cancelled", "canceled"):
+            continue
+        spans.setdefault(cohort_key(r), []).append(
+            (r["deliveredAtMs"] - r["createdAtMs"]) / 1000.0)
+    out = {}
+    for k, vs in spans.items():
+        vs.sort()
+        out[k] = {"n": len(vs), "min": vs[0], "max": vs[-1], "p50": _pct(vs, 0.5),
+                  "p90": _pct(vs, 0.9)}
+    return out
+
+
+def _seg_bounds(evs: list[dict], t0: float, row: dict) -> tuple[dict, dict, dict]:
+    """按 SEG_END 顺序找出各段终点；返回 (终点表, 不适用标记, 命中事件)。
+
+    「不适用」只有一种：这次生成没启动 runtime（打开画布时已经起来了、复用在跑的实例）
+    —— 那 ① 段本来就不存在，画成 0 秒是假的，画成「复用」才是事实。
+    """
+    bounds: dict = {}
+    hits: dict = {}
+    lo = t0
+    for k in SEG_KEYS:
+        if k == "s5" and row.get("deliveredAtMs"):
+            bounds[k] = row["deliveredAtMs"] / 1000.0      # 交付以台账为准，日志只是辅证
+            hits[k] = {"msg": "task.delivered", "src": "task", "_t": bounds[k]}
+            lo = bounds[k]
+            continue
+        hit = None
+        for e in evs:
+            t = e.get("_t") or 0.0
+            if t < lo:
+                continue
+            if e.get("msg") in SEG_END[k]:
+                hit = e
+                break
+        if hit is not None:
+            bounds[k] = hit.get("_t") or 0.0
+            hits[k] = hit
+            lo = bounds[k]
+    started = any(e.get("msg") in ("start", "bootstrap") for e in evs)
+    na = {"s1": (not started) and ("s1" not in bounds)}
+    return bounds, na, hits
+
+
+def stage_state(s: dict) -> dict | None:
+    """当前（或最近一次）生成的五段状态 + 活性证据 + 一行判断。"""
+    extra = s.get("extra") or {}
+    rows = extra.get("rows") or []
+    running = extra.get("running") or []
+    if not rows:
+        return None
+    row = (running or [rows[0]])[0]
+    if not row.get("createdAtMs"):
+        return None
+    t0 = row["createdAtMs"] / 1000.0
+    now = s["ts"]
+    live = not row.get("deliveredAtMs")
+    hi = (row.get("deliveredAtMs") or 0) / 1000.0 + 60.0
+    # 判定和排版都要用「这次生成总共花了多久」，先算一处，别在 return 里再写一遍
+    total = (now - t0) if live else ((row.get("deliveredAtMs") or 0) / 1000.0 - t0)
+    src_evs = s.get("stage_evs") or s.get("all") or s.get("events") or []
+    evs = [e for e in src_evs if e.get("src") in ("shim", "main")
+           and t0 - 2.0 <= (e.get("_t") or 0.0) <= (now + 5.0 if live else hi)]
+    # 一次 attempt 只由一个 shim 会话服务；窗口里混进别的会话（多副本共用 local-h3）时按 sid 收口
+    sid = next((e.get("sid") for e in evs if e.get("msg") == "prompt.submitted"), None)
+    if sid:
+        evs = [e for e in evs if e.get("src") == "main" or e.get("sid") == sid]
+    bounds, na, hits = _seg_bounds(evs, t0, row)
+
+    segs: dict = {}
+    prev, cur_key = t0, None
+    for i, k in enumerate(SEG_KEYS):
+        if k in bounds:
+            segs[k] = {"state": "done", "el": max(0.0, bounds[k] - prev), "at": bounds[k],
+                       "msg": (hits.get(k) or {}).get("msg")}
+            prev = bounds[k]
+        elif na.get(k):
+            segs[k] = {"state": "na", "el": None}
+        elif any(kk in bounds for kk in SEG_KEYS[i + 1:]):
+            # 边界事件不在窗口里（日志被截断 / 上游没推那条）：这段不谎报 0 秒，
+            # 时长并入下一段显示，读的人看得到「边界未知」
+            segs[k] = {"state": "hole", "el": None}
+        elif cur_key is None:
+            segs[k] = {"state": "cur", "el": max(0.0, (now if live else prev) - prev)}
+            cur_key = k
+        else:
+            segs[k] = {"state": "wait", "el": None}
+
+    cohorts = cohort_stats(rows)
+    ck = cohort_key(row)
+    c = cohorts.get(ck) or {}
+    exp = {}
+    for k in SEG_KEYS:
+        if k == "s3":
+            exp[k] = tuple(max(1.0, (c.get(f) or 0.0) - SEG_STATIC) for f in ("p50", "p90", "max")) \
+                if c else (0.0, 0.0, 0.0)
+        else:
+            p50s, mxs = SEG_BUDGET[k]
+            exp[k] = (p50s, mxs, mxs)     # 静态段的 p90 就是实测最大值（样本只有 13 次）
+
+    # 心跳证据必须和段边界同源（宽窗）：30m 显示窗经常只装得下次日的尾巴，
+    # 用显示窗会让「复盘那次 3 分钟」拿不到它自己的心跳。只认 heartbeat 事件，
+    # 否则 hb[-1] 可能是任意 shim 事件，「多久没心跳」和轮询增速都读错。
+    hb = [e for e in evs if e.get("src") == "shim" and e.get("msg") == "heartbeat"]
+    if not live:
+        hb = [e for e in hb if (e.get("_t") or 0) <= hi]
+    polls_rate, hb_age = None, None
+    if hb:
+        hb_age = now - (hb[-1].get("_t") or now)
+        if len(hb) >= 2:
+            dt = (hb[-1].get("_t") or 0) - (hb[-2].get("_t") or 0)
+            dp = ((hb[-1].get("data") or {}).get("history_polls") or 0) - \
+                 ((hb[-2].get("data") or {}).get("history_polls") or 0)
+            if dt > 0:
+                polls_rate = dp / dt
+    last = lambda name: next((e for e in reversed(evs) if e.get("msg") == name), None)
+    prog, node, stat = last("remote.progress"), last("remote.executing"), last("remote.status")
+    probe = [e for e in evs if e.get("msg") in ("ws.probe_open", "ws.probe_closed")]
+    # 活性只认**远端推过来的帧**。http.request 是主进程打到 shim 本地的 /history，
+    # 它证明链路活着（下面用 polls_rate 说这件事），但不能拿来宣称「远端在跑」。
+    # 采样/执行帧 = 那台真的在算；status 帧只给队列快照（queue_remaining），两者分开谈。
+    samp_at = max([(e.get("_t") or 0.0) for e in (prog, node) if e] + [0.0])
+    remote_at = max([samp_at, (stat.get("_t") or 0.0) if stat else 0.0])
+    fails = [e for e in evs if e.get("msg") in SEG_FAIL_CODES] + \
+            [e for e in evs if e.get("src") == "main" and e.get("msg") in MAIN_FAIL_CODES]
+
+    key = cur_key or "s5"
+    p50, p90, mx = exp[key]
+    el = (segs[key].get("el") or 0.0) if segs[key]["state"] in ("cur", "done") else 0.0
+    remote_age = now - remote_at if remote_at else None
+    samp_age = now - samp_at if samp_at else None
+    fails = [e for e in evs if e.get("msg") in SEG_FAIL_CODES] + \
+            [e for e in evs if e.get("src") == "main" and e.get("msg") in MAIN_FAIL_CODES]
+
+    key = cur_key or "s5"
+    p50, p90, mx = exp[key]
+    el = (segs[key].get("el") or 0.0) if segs[key]["state"] in ("cur", "done") else 0.0
+    why, level = "", OK
+    if fails:
+        f = fails[-1]
+        why = f"{f.get('msg')} @ t+{ago((f.get('_t') or t0) - t0)}（{f.get('src')}）"
+        level = ERR
+    elif key == "s3":
+        qr = ((stat or {}).get("data") or {}).get("queue_remaining") or 0
+        if samp_age is not None and samp_age <= REMOTE_FRESH:
+            v, m = (prog.get("data") or {}).get("value") if prog else None, \
+                   (prog.get("data") or {}).get("max") if prog else None
+            nd = (node.get("data") or {}).get("node") if node else None
+            why = (f"远端在跑：采样 {v}/{m}" if v is not None else "远端在跑：执行中") + \
+                  (f" · 节点 {nd}" if nd else f" · 帧 {int(samp_age)}s 前")
+            level = OK if el <= p90 else WARN
+        elif qr and remote_age is not None and remote_age <= REMOTE_FRESH:
+            why = f"远端在排队（queue_remaining={qr}） → 卡的是别人占着这张卡"
+            level = WARN
+        elif remote_age is not None and remote_age <= REMOTE_FRESH:
+            why = f"远端在跑：只有队列帧、没有采样 · 帧 {int(remote_age)}s 前"
+            level = OK if el <= p90 else WARN
+        elif hb_age is not None and hb_age > 3 * HB_EVERY["shim"]:
+            why = f"shim 已 {ago(hb_age)} 没心跳 → 是我方 runtime 失联，不是远端慢"
+            level = ERR
+        elif polls_rate and polls_rate > 0.2:
+            # 轮询只证明 LibTV 还认这个任务（它每 ~2 s 打一次 /history），不证明那台卡在算
+            why = f"没有远端进度帧，但 LibTV 还在轮询（{polls_rate:.1f}/s）→ 任务没被放弃，进度没推过来"
+            level = WARN if el > p90 else OK
+        else:
+            why = "无活性证据：既没有远端帧，也没有轮询增长"
+            level = ERR if el > mx else WARN
+        if el > p90 and level != ERR:
+            why += f"；已超同类 p90（{ago(p90)}）"
+    elif segs[key]["state"] == "cur":
+        why = f"预算 p50 {ago(p50)} / max {ago(mx)}"
+        level = WARN if el > p50 else OK
+        if el > mx:
+            why += " → 超出实测最大值"
+            level = ERR
+    elif not live:
+        # 空闲态：这一屏的价值是事后复盘「上次那 3 分钟花在哪」，以及与同类比正不正常
+        done = {k: segs[k]["el"] for k in SEG_KEYS if segs[k]["state"] == "done"}
+        worst = max(done, key=lambda k: (done[k] or 0)) if done else None
+        if not c:
+            why = f"已交付：全程 {dur(total)}（同类 {ck} 没有可比样本）"
+        else:
+            over = total > c["p90"]
+            slow = worst == "s3" and total - c["p50"] > 0.15 * c["p50"]
+            why = (f"已交付：全程 {dur(total)} vs 同类 {dur(c['p50'])}"
+                   f"（{dur(c['min'])}~{dur(c['max'])}，n={c['n']}）"
+                   + (f"；{'慢在' if over else '大头在'} {SEG_NAME['s3']}" if slow else ""))
+        level = OK if not c or total <= c["p90"] else WARN
+    return {"ordinal": row.get("ordinal"), "attemptId": row.get("attemptId"),
+            "phase": row.get("phase"), "cohort": ck, "stats": c, "live": live,
+            "t0": t0, "now": now, "segs": segs, "exp": exp, "cur": cur_key, "hits": hits,
+            "row": {kk: row.get(kk) for kk in ("attemptId", "ordinal", "phase", "namespace",
+                                               "runtimeGeneration", "progress", "stage",
+                                               "progressAtMs", "createdAtMs", "deliveredAtMs",
+                                               "terminalReason")},
+            "prog": prog, "node": node, "stat": stat, "probe": probe, "hb": hb[-1] if hb else None,
+            "hb_age": hb_age, "polls_rate": polls_rate, "fails": fails,
+            "key": key, "why": why, "level": level, "na": na, "events": evs,
+            "total": total}
+
+
+def seg_bar(el: float | None, p50: float, width: int = SEG_BAR) -> str:
+    """条形不是完成度，是「已用时 ÷ 同类 p50」：填满 = 已经花掉一整期预算。
+
+    ③ 段用同类 cohort（档位·能力·Turbo）的历史 p50；①②④⑤ 用各自的实测预算。
+    """
+    if el is None or p50 <= 0:
+        return "░" * width
+    if el > p50:
+        return "▓" * width
+    n = max(0, min(width, int(round(width * el / p50))))
+    return "█" * n + "░" * (width - n)
+
+
+def stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
+    """五段视图的排版；判定只来自 stage_state()，别在这里再算一遍。"""
+    row, live = st["row"], st["live"]
+    bits = [f"{'生成中' if live else '上一次'} #{st['ordinal']}", st["cohort"]]
+    if row.get("runtimeGeneration") is not None:
+        bits.append(f"run{row['runtimeGeneration']}")
+    if not live and row.get("terminalReason"):
+        bits.append(str(row["terminalReason"]))
+    out = [" · ".join(bits) + f"   已用 {dur(st['total'])}" + ("" if live else "  ✓ 已交付")]
+    for k in SEG_KEYS:
+        sg, (p50, p90, mx) = st["segs"][k], st["exp"][k]
+        if sg["state"] == "done":
+            bar, tail = seg_bar(sg["el"], p50), f"✓ {dur(sg['el'])}"
+        elif sg["state"] == "cur":
+            bar, tail = seg_bar(sg["el"], p50), f"▸ {dur(sg['el'])}"
+        elif sg["state"] == "na":
+            bar, tail = "─" * SEG_BAR, "复用已在跑的 runtime"
+        elif sg["state"] == "hole":
+            bar, tail = "░" * SEG_BAR, "边界未知（并入下一段）"
+        else:
+            bar, tail = "░" * SEG_BAR, "等待"
+        if k == "s3":
+            exp = (f"同类 p50 {dur(p50)} · p90 {dur(p90)} (n={st['stats'].get('n')})"
+                   if st["stats"] else "同类样本不足")
+        else:
+            exp = f"预算 p50 {dur(p50)} / max {dur(mx)}"
+        out.append(cut(f"{SEG_NAME[k]}  {bar}  {tail:<22}{exp}", w))
+    # ③ 段（占全程 95%）单独给一行活性证据：这一段里事件本来就少，光看时长判断不了责任方
+    d = (st["prog"] or {}).get("data") or {}
+    nd = ((st["node"] or {}).get("data") or {}).get("node")
+    qr = ((st["stat"] or {}).get("data") or {}).get("queue_remaining")
+    ev = []
+    if d:
+        ev.append(f"采样 {d.get('value')}/{d.get('max')}")
+    if nd is not None:
+        ev.append(f"节点 {nd or '收尾'}")
+    if qr is not None:
+        ev.append(f"远端排队 {qr}")
+    if st["live"] and st["polls_rate"] is not None:
+        ev.append(f"history 轮询 {st['polls_rate']:.1f}/s")
+    opened = [e for e in st["probe"] if e.get("msg") == "ws.probe_open"]
+    closed = [e for e in st["probe"] if e.get("msg") == "ws.probe_closed"]
+    if opened and not closed:
+        ev.append(f"远端探针在线（{len(opened)} 条）")
+    elif closed:
+        cd = closed[-1].get("data") or {}
+        ev.append(f"远端探针 {cd.get('frames', 0)} 帧/{cd.get('secs', 0)}s（{cd.get('why')}）")
+    if ev:
+        out.append(cut("   " + " · ".join(ev), w))
+    out.append(cut(f"判断  {MARK[st['level']]} {st['why'] or '—'}", w))
+    seq = [f"{st['segs'][k]['msg']} t+{dur(st['segs'][k]['at'] - st['t0'])}" for k in SEG_KEYS
+           if st["segs"][k]["state"] == "done" and st["segs"][k].get("msg")]
+    if row.get("progress") is not None and row.get("progressAtMs") and row.get("createdAtMs"):
+        frozen = ((row.get("deliveredAtMs") or st["now"] * 1000) - row["progressAtMs"]) / 1000.0
+        if frozen > 30:
+            seq.append(f"台账 progress {row['progress']}% 已冻结 {ago(frozen)}"
+                       "（LibTV 的 /ws 十几秒就关，别拿它当进度）")
+    if seq:
+        out.append(cut("依据  " + " → ".join(seq), w))
+    if detail:
+        hb = (st["hb"] or {}).get("data") or {}
+        if hb:
+            # 远端计数只有新版 shim 才会带；旧 attempt 别画一串 None 骗人
+            rem = ("" if not hb.get("remote_at") else
+                   f" remote={hb.get('remote_value')}/{hb.get('remote_max')}"
+                   f" node={hb.get('remote_node')} qr={hb.get('queue_remaining')}")
+            out.append(cut(f"心跳  requests={hb.get('requests')} history_polls={hb.get('history_polls')}"
+                           f" backfilled={hb.get('backfilled')} upstream_errors={hb.get('upstream_errors')}"
+                           f"{rem}", w))
+        if st["fails"]:
+            out.append(cut("失败码  " + ", ".join(
+                f"{e.get('msg')}@t+{dur((e.get('_t') or 0) - st['t0'])}" for e in st["fails"][:5]), w))
+    return out
+
+
+def stage_json(st: dict | None) -> dict | None:
+    """snapshot --json 用的可序列化子集：判定与 TUI 同源，不带原始事件对象。"""
+    if not st:
+        return None
+    out = {k: st[k] for k in ("ordinal", "attemptId", "phase", "cohort", "stats", "live",
+                              "cur", "key", "why", "level", "total", "row", "segs", "exp",
+                              "hb_age", "polls_rate", "na")}
+    for k in ("prog", "node", "stat"):
+        out[k] = (st.get(k) or {}).get("data")
+    out["fails"] = [{"msg": e.get("msg"), "src": e.get("src"), "lvl": e.get("lvl"),
+                     "at": round((e.get("_t") or 0) - st["t0"], 1), "data": e.get("data")}
+                    for e in st["fails"]]
+    out["probe"] = [{"msg": e.get("msg"), "at": round((e.get("_t") or 0) - st["t0"], 1),
+                     "data": e.get("data")} for e in st["probe"]]
+    return out
+
+
+_HEALTH_CACHE = {"ts": 0.0, "checks": [], "extra": {}}
 
 def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, float]:
     """TUI 专用：整份体检按 ttl 缓存；锚点与远端探测另有更细的失效判据（指纹 / 退避）。"""
@@ -2113,7 +2493,7 @@ def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, fl
                    "detail": f"{len(running)} 个 running / 共 {len(rows)} 个 attempt",
                    "hint": "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else ""})
     return checks, {"upstreams": extra["upstreams"], "bundles": extra.get("bundles"),
-                    "recent": rows[:6], "running": running}, age
+                    "recent": rows[:6], "rows": rows, "running": running}, age
 
 
 def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
@@ -2145,9 +2525,18 @@ def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
         before = len(evs)
         evs = [e for e in evs if not is_noise_event(e)]
         hidden = before - len(evs)
+    # 五段视图不受 --src / --level / --since 影响：一次生成 3 分钟起步，30m 显示窗口经常只
+    # 装得下它的尾巴，段边界（attestation.sent、prompt.submitted）就在窗口外。
+    # tail_events 已按 (inode, 偏移) 缓存整段尾部，这里只是把同一批已解析事件再过滤排序一遍。
+    stage_evs: list[dict] = []
+    if extra.get("rows"):
+        sf = sources(["shim", "main"])
+        stage_evs = sorted([e for k in ("shim", "main")
+                            for e in parse_events(sf.get(k, []), 0.0)], key=key)
     return {"ts": time.time(), "since": since, "ev_max": ev_max, "want": list(want),
             "level": level, "checks": checks, "extra": extra, "status": st,
             "events": evs, "hb": hb_evs, "noise": noise, "hidden_noise": hidden,
+            "stage_evs": stage_evs,
             "window_err": window_err, "window_warn": window_warn,
             "health_age": health_age}
 
@@ -2254,6 +2643,7 @@ def render(s: dict, width: int = 100, drill: int = 0,
     """
     checks, st, evs = s["checks"], s["status"], s["events"]
     design_only = s["want"] == ["design"]
+    detail = page == "health"          # 明细页画逐条判定，主屏只给一行结论（判据同一套）
     err, warn, ltv_err, ltv_warn = view_health(s, design_only)
     d = st.get("design") or {}
     out: list[str] = []
@@ -2274,48 +2664,87 @@ def render(s: dict, width: int = 100, drill: int = 0,
             return INFO                    # 窗口内没心跳只是「没证据」，不等于进程死了
         return OK if (s["ts"] - (e.get("_t") or 0.0)) <= 3 * HB_EVERY[src] else WARN
 
+    stg = None if design_only else stage_state(s)
     if design_only:
         running = len(s["extra"]["running"])
         out.append(cut(f" LibTV 全局  {MARK[ERR if ltv_err else WARN if ltv_warn else OK]}"
                        f" {ltv_err} ERR · {ltv_warn} WARN · running {running}"
                        "（按 f 切回 LibTV 查看明细）", w))
     else:
-        out.append("三盏灯")
+        if stg:
+            out.extend(stage_lines(stg, w, detail=detail))
+            out.append("─" * w)
         copy_c = [pick(checks, "当前承载补丁的副本"), pick(checks, "产物 == 运行副本"),
                   pick(checks, "受管 shim")]
         copy_lvl = max((c["level"] for c in copy_c), key=lambda x: LV_ORDER[x])
-        out.append(cut("  " + "   ".join(f"{n} {MARK[l]}" for n, l in (
-            ("补丁副本", copy_lvl), ("shim 心跳", hb_lvl("shim")),
-            ("proxy 心跳", hb_lvl("proxy")))), w))
-        for c in copy_c + [pick(checks, "通路 2 转发器"), pick(checks, "通路 2 常驻服务")]:
-            out.append(cut(f" {MARK[c['level']]} {c['name']}  {c['detail']}", w))
         pids = st["procs"]
-        for src, label in (("shim", "shim 心跳"), ("proxy", "proxy 心跳")):
-            e = hb[src]
-            who = " ".join(map(str, pids.get(f"{src}(主程序子进程)" if src == "shim" else "proxy.py", []))) or "—"
-            if not e:
-                idle = (src == "shim" and who == "—")
-                why = ("runtime 未启动（本地 H3 按需 spawn：打开画布 / 首次生成时才起，不是故障）"
-                       if idle else f"{s['since']} 窗口内没有 heartbeat 事件")
-                out.append(cut(f" · {pad(label, 12)} pid {who} —— {why}", w))
-                continue
-            hd = e.get("data") or {}
-            cnt = (f"req={hd.get('requests')} polls={hd.get('history_polls')} backfilled={hd.get('backfilled')}"
-                   f" err={hd.get('upstream_errors')}") if src == "shim" else \
-                  (f"conn={hd.get('connections')} ↓{hd.get('bytes_to_client')}B"
-                   f" err={hd.get('upstream_errors')} up={hd.get('uptime_s')}s")
-            out.append(cut(f" {MARK[hb_lvl(src)]} {pad(label, 12)} pid {pad(who, 8)} "
-                           f"{ago(s['ts'] - (e.get('_t') or s['ts']))} 前   {cnt}", w))
+        if detail:
+            out.append("三盏灯")
+            out.append(cut("  " + "   ".join(f"{n} {MARK[l]}" for n, l in (
+                ("补丁副本", copy_lvl), ("shim 心跳", hb_lvl("shim")),
+                ("proxy 心跳", hb_lvl("proxy")))), w))
+            for c in copy_c + [pick(checks, "通路 2 转发器"), pick(checks, "通路 2 常驻服务")]:
+                out.append(cut(f" {MARK[c['level']]} {c['name']}  {c['detail']}", w))
+            for src, label in (("shim", "shim 心跳"), ("proxy", "proxy 心跳")):
+                e = hb[src]
+                who = " ".join(map(str, pids.get(f"{src}(主程序子进程)" if src == "shim" else "proxy.py", []))) or "—"
+                if not e:
+                    idle = (src == "shim" and who == "—")
+                    why = ("runtime 未启动（本地 H3 按需 spawn：打开画布 / 首次生成时才起，不是故障）"
+                           if idle else f"{s['since']} 窗口内没有 heartbeat 事件")
+                    out.append(cut(f" · {pad(label, 12)} pid {who} —— {why}", w))
+                    continue
+                hd = e.get("data") or {}
+                cnt = (f"req={hd.get('requests')} polls={hd.get('history_polls')} backfilled={hd.get('backfilled')}"
+                       f" err={hd.get('upstream_errors')}") if src == "shim" else \
+                      (f"conn={hd.get('connections')} ↓{hd.get('bytes_to_client')}B"
+                       f" err={hd.get('upstream_errors')} up={hd.get('uptime_s')}s")
+                out.append(cut(f" {MARK[hb_lvl(src)]} {pad(label, 12)} pid {pad(who, 8)} "
+                               f"{ago(s['ts'] - (e.get('_t') or s['ts']))} 前   {cnt}", w))
+        else:
+            # 主屏只给一行结论：逐条判定在明细页（d），页脚计数与 doctor 同源，
+            # 差额由下面的「体检告警（正文没画的）」补上，不会把 WARN 藏起来。
+            parts = [f"补丁副本 {MARK[copy_lvl]}", f"托管 {MARK[hb_lvl('shim')]}",
+                     f"proxy {MARK[hb_lvl('proxy')]}"]
+            for label, c in (("转发器", pick(checks, "通路 2 转发器")),
+                             ("常驻服务", pick(checks, "通路 2 常驻服务"))):
+                parts.append(f"{label} {MARK[c['level']]}")
+            ages = []
+            for src in ("shim", "proxy"):
+                e = hb[src]
+                ages.append(f"{src} " + (f"{ago(s['ts'] - (e.get('_t') or s['ts']))} 前"
+                                         if e else "无心跳"))
+            out.append(cut("运行环境  " + "  ".join(parts) + "    " + "  ".join(ages), w))
+            ups = []
+            # 远端的判据（含「显存吃紧」）只在 doctor 一处：这里按端口借用它的级别，
+            # 别再定一个阈值 —— 同一事实两处判定，页脚的 ERR/WARN 计数也会对不上
+            lvl_by_port: dict = {}
+            for c in checks:
+                if c["name"].startswith("远端 "):
+                    try:
+                        lvl_by_port[int(c["name"].split()[1])] = c["level"]
+                    except (ValueError, IndexError):
+                        pass
+            for u in s["extra"]["upstreams"]:
+                if not u["up"]:
+                    ups.append(f"{u['port']} {MARK[ERR]} DOWN")
+                    continue
+                free = min((g["vram_free_gb"] for g in u["gpus"]), default=0.0)
+                total = max((g["vram_total_gb"] for g in u["gpus"]), default=0.0)
+                ups.append(f"{u['port']} {MARK[lvl_by_port.get(u['port'], INFO)]}"
+                           f" {free:.1f}/{total:.1f} GB")
+            out.append(cut("远端（只读 /system_stats）  " + "  ".join(ups), w))
 
-    out.append("远端（只读 /system_stats）")
-    for u in s["extra"]["upstreams"]:
-        if not u["up"]:
-            out.append(cut(f" {u['port']}  ✗ DOWN {u['error']}", w))
-            continue
-        free = min((g["vram_free_gb"] for g in u["gpus"]), default=0.0)
-        total = max((g["vram_total_gb"] for g in u["gpus"]), default=0.0)
-        out.append(cut(f" {u['port']}  {str(u['version']):<8s}{vbar(free, total)}"
-                       f" {free:>5.1f}/{total:.1f} GB" + ("  ⚠ 吃紧" if free < 10 else ""), w))
+    if design_only or detail:
+        out.append("远端（只读 /system_stats）")
+        for u in s["extra"]["upstreams"]:
+            if not u["up"]:
+                out.append(cut(f" {u['port']}  ✗ DOWN {u['error']}", w))
+                continue
+            free = min((g["vram_free_gb"] for g in u["gpus"]), default=0.0)
+            total = max((g["vram_total_gb"] for g in u["gpus"]), default=0.0)
+            out.append(cut(f" {u['port']}  {str(u['version']):<8s}{vbar(free, total)}"
+                           f" {free:>5.1f}/{total:.1f} GB" + ("  ⚠ 吃紧" if free < 10 else ""), w))
 
     if not design_only:
         if d.get("responding"):
@@ -2395,6 +2824,8 @@ def do_snapshot(args) -> int:
                           "ports": s["status"]["ports"], "upstreams": s["extra"]["upstreams"],
                           "design": s["status"].get("design"),
                           "attempts": s["extra"]["recent"], "comfy_jobs": s["status"]["comfy_jobs"],
+                          # 五段判定与 TUI 同一套（stage_state），AI 不必自己从事件流里推
+                          "stage": None if design_only else stage_json(stage_state(s)),
                           "events": s["events"][-args.events:][::-1]},
                          ensure_ascii=False, indent=2))
         return 1 if err else 0
