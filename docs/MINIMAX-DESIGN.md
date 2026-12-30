@@ -103,6 +103,40 @@ client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/rout
 代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。它仍不聚合 `/queue`、不复制上传，
 当前承诺边界是单 Design 编辑器/单 client。
 
+### TUI 的 Design 四段视图（`ctl tui` 按 `f` 那一屏）
+
+开发前的原型在 `docs/Design-TUI-PROTOTYPE.html`（四屏 mock + `[现]/[帧]/[账]` 证据标注），它是 as-designed，
+本节才是判据的单一出处。
+
+LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Design **没有 attempt 台账、没有托管启动段、
+也没有「入库」信号**，所以这一段是**观察层从事件流现推**的四段，判据只在 `ctl.design_stage_state()` 一处
+（`design_stage_lines` 排版、`design_stage_json` 序列化、`snapshot --json` 的 `design_stage` 块同源）。
+
+| 段 | 起点 → 终点（全部来自 `http.request`） | 说明 |
+| --- | --- | --- |
+| ① 会话素材 | 链式会话起点 → 最后一次 `/upload/image` 尝试 | 起点沿 `/upload*` + `/object_info` 往回串，间隔 > `DSEG_START_GAP`(120 s) 就断；静态资源与 `/system_stats` 不算，免得把浏览时间算进 ① |
+| ② 会话提交 | → `POST /prompt 2xx` | 失败上传也算 ① 的终点（卡在这段的证据就在 ① 里） |
+| ③ 远端执行 | 提交 → **第一个 `/view 2xx`** | 隧道里没有「远端算完」的信号，首块产物是唯一替身；`/history 2xx` 只当活性证据，**不是终点** |
+| ④ 产物回传 | 第一个 `/view` → 最后一个 `/view` | `el` = 各 `/view` 的 `durationMs` **求和**（真传输秒数），`span` 另存两路相隔 |
+
+- 占位词汇与五段屏完全同一套，**不许自造**：`█/░`（已用 / 等待或边界未知）、`▓`×12（已超该段 p50）、
+  `─`×12 只属于 LibTV ①（复用 runtime）；未走到的段画 `░░░░░░░░░░░░  等待`。
+- 列对齐按**显示宽度**（`ctl.cells/pad/cut`，CJK=2）：四段屏与五段屏的条形起点都在第 12 格、说明列起点都在第 48 格。
+  五段屏原先用 `{tail:<22}` 按字符数补齐，遇到「边界未知（并入下一段）」这类全角尾串会整体右移两格，已改成
+  `pad(cut(tail, SEG_TAIL, ellipsis=False), SEG_TAIL)`；`tests/test_ctl_observability.py` 断言两个屏各自四/五行同列且互相同列。
+- ③ 的活性只认 `history` 轮询速率：`polls_rate > 0.2/s` 只证明**没被放弃**，不证明在算（与通路 1 同一条禁令）。
+  `DSEG_QUEUE`(30 s) 用来区分「多半在排队」与「已在出图量级」；措辞必须承认「没有帧 → 不知道在算还是排着」。
+- 预算是**内置经验**（`DESIGN_BUDGET`，③ 借同集群 LibTV cohort 的实测跨度），屏上标「内置经验…（借同集群 LibTV 实测）」，
+  JSON 里 `budget_source="builtin"`；Design 侧没有同类 p50/p90 台账之前，别把它当实测分布。
+- 措辞红线：终点写「产物已回传（/view ×N，传了 …s）」，**不写「已交付」**——入库信号只有 Design 侧有。
+  `bind_failed` 或 `managedBy` 非我方 → 反代不健康：四段一律灰、不判段，先修反代。
+- 本轮只做到原型标 `[现]` 的那一档（纯观察层，`design_proxy.py` 一行没改、常驻反代没重启）。仍未做的两项要**改运行体**才能拿到：
+  `[帧]` ③ 的采样 N/M、节点名、`queue_remaining` → 要把只读 WS 旁路/探针接进 `runtime/design_proxy.py` 的 `_ws_tunnel`
+  （现在只有 `ws.open/ws.closed`，转写没有 `_ws_note`，也没有 `h3-probe-*` 探针）；
+  `[账]` 同类 p50/p90 → 要 Design 侧的轻量台账。两者都需要明确授权 + `ctl design-install-service --force`。
+- 真实日志里 `18188` 上只有 `ctl doctor` 自己打的 `/system_stats`，没有 Design 生成流量 → 四态屏用合成事件覆盖
+  （`test_design_stage_covers_the_four_states`），真日志只验「渲染不崩 + 老实说没有正在跟的这次」。
+
 ---
 
 ## 3. L2：28 个官方 template 的版本表

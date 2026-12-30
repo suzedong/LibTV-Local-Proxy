@@ -748,6 +748,227 @@ def test_noise_folding_folds_polls_not_evidence():
     assert "采样 3/20" in st["why"], st["why"]
 
 
+# --------------------------------------------------------------------------- Design 四段
+
+DES_UP = "10.203.3.52:8001"
+
+
+def _dreq(method: str, path: str, status: int, t: float, up: str = DES_UP,
+          extra: dict | None = None, lvl: str = "info") -> dict:
+    """design_proxy 的事件没有 attempt sid、也没有台账可归：四段的证据只有
+    method / path / status / upstream（4xx 另带 responseBody 前 500 B）。"""
+    d = {"method": method, "path": path, "status": status, "upstream": up}
+    d.update(extra or {})
+    return {"src": "design", "msg": "http.request", "lvl": lvl, "_t": t, "data": d}
+
+
+def _design_screen(evs: list[dict], now: float, design: dict | None = None,
+                   checks: list[dict] | None = None) -> dict:
+    d = {"responding": True, "managed": True, "managedBy": "libtv-local-proxy", "pids": [81024],
+         "version": "0.9.2", "buildId": "553ca14",
+         "routes": {"exists": True, "savedAt": (now - 3) * 1000, "clients": 3, "prompts": 7,
+                    "files": 11, "names": 4}}
+    d.update(design or {})
+    return {"ts": now, "status": {"design": d}, "extra": {"rows": []},
+            "checks": checks if checks is not None else [], "design_evs": evs,
+            "events": [], "hb": [], "noise": [], "hidden_noise": 0, "stage_evs": [],
+            "level": ctl.OK, "want": ("design",), "ev_max": 10}
+
+
+def _polls(t0: float, t1: float, step: float = 1.5) -> list[dict]:
+    """Design 前端打开着页面时每 ~1.5 s 轮一次 /history —— 只证明「还在等」，不证明在算。"""
+    return [_dreq("GET", "/history", 200, t0 + i * step)
+            for i in range(int((t1 - t0) / step))]
+
+
+def _session(now: float, prompt_off: float, upload_off: float = 3.0) -> list[dict]:
+    return ([_dreq("GET", "/object_info", 200, now - prompt_off - upload_off - 1),
+             _dreq("POST", "/upload/image", 200, now - prompt_off - upload_off),
+             _dreq("POST", "/prompt", 200, now - prompt_off),
+             _dreq("GET", "/history", 200, now - prompt_off + 8)]
+            + _polls(now - prompt_off + 8, now - 2))
+
+
+def _seg_cols(lines: list[str]) -> list[tuple[int, int]]:
+    """段行的（条形起点, 说明起点）按显示宽度量；两个屏必须给同一份答案。"""
+    out = []
+    for ln in lines:
+        if ln[:1] not in "①②③④⑤" or not any(c in ln for c in "█░▓─"):
+            continue
+        bar = next(j for j, c in enumerate(ln) if c in "█░▓─")
+        exp = next((p for p in (ln.find("预算 p50"), ln.find("内置经验"), ln.find("同类 p50"))
+                    if p >= 0), None)
+        if exp is not None:
+            out.append((ctl.cells(ln[:bar]), ctl.cells(ln[:exp])))
+    return out
+
+
+def test_design_stage_covers_the_four_states():
+    """③ 排队 / ③ 在跑 / 卡在 ① 素材 / 空闲复盘 —— 四屏都要有主角，不许留空判断行。"""
+    now = time.time()
+    q = ctl.design_stage_state(_design_screen(_session(now, 20), now))
+    assert q["cur"] == "d3" and q["segs"]["d4"]["state"] == "wait", q["cur"]
+    assert "多半在排队" in q["why"] and q["level"] == ctl.OK, q["why"]
+
+    r = ctl.design_stage_state(_design_screen(_session(now, 178), now))
+    assert r["cur"] == "d3" and "在出图量级" in r["why"], r["why"]
+    assert r["level"] == ctl.WARN, r["why"]          # 178s > 内置 p50 157s
+    assert "没有远端进度帧" in r["why"] and "轮询" in r["why"]
+
+    stuck = ctl.design_stage_state(_design_screen([
+        _dreq("POST", "/upload/image", 200, now - 11),
+        _dreq("POST", "/upload/image", 200, now - 8),
+        _dreq("POST", "/upload/image", 413, now - 5,
+              extra={"responseBody": '{"error": "image too large"}'}, lvl="warn")], now))
+    assert stuck["cur"] == "d1" and stuck["at"] is None, stuck["at"]
+    assert stuck["level"] == ctl.ERR and "413" in stuck["why"], stuck["why"]
+    assert "image too large" in stuck["why"]        # 上游原文照贴，不猜原因
+    lines = ctl.design_stage_lines(stuck, 118)
+    assert sum(1 for ln in lines if ln[:1] in "①②③④" and "等待" in ln) == 3, lines
+
+    done = ([_dreq("POST", "/upload/image", 200, now - 766),
+             _dreq("POST", "/prompt", 200, now - 759),
+             _dreq("GET", "/history", 200, now - 752)] + _polls(now - 752, now - 700)
+            + [_dreq("GET", "/view", 200, now - 459, extra={"durationMs": 3100}),
+               _dreq("GET", "/view", 200, now - 451, extra={"durationMs": 3900})])
+    idle = ctl.design_stage_state(_design_screen(done, now))
+    assert idle["cur"] is None and idle["live"] is False
+    assert "产物已回传（/view ×2" in idle["why"] and "入库与否只有 Design 侧知道" in idle["why"]
+    assert not any(ln.strip().endswith("已交付") for ln in ctl.design_stage_lines(idle, 118)), "别替 Design 宣布交付"
+    # ④ 用的是 /view 的 durationMs（真在传产物那几秒），不是「两路产物相隔多久」
+    assert abs(idle["segs"]["d4"]["el"] - 7.0) < 1e-6, idle["segs"]["d4"]
+    assert abs(idle["segs"]["d4"]["span"] - 8.0) < 1e-6, idle["segs"]["d4"]
+    dep = [ln for ln in ctl.design_stage_lines(idle, 118, detail=True) if ln.startswith("依据")]
+    assert dep and "/view t+5m" in dep[0], dep
+
+
+def test_design_stage_columns_match_the_five_stage_screen():
+    """列对齐是硬要求：条形起点与说明起点在两个屏之间必须同列（显示宽度，不是字符数）。"""
+    now = time.time()
+    dcols = []
+    for st in (ctl.design_stage_state(_design_screen(_session(now, 178), now)),
+               ctl.design_stage_state(_design_screen(_session(now, 20), now)),
+               ctl.design_stage_state(_design_screen(
+                   [_dreq("POST", "/prompt", 200, now - 40),
+                    _dreq("GET", "/history", 200, now - 33)], now)),      # ① 边界未知
+               ctl.design_stage_state(_design_screen(_session(now, 300) + [
+                   _dreq("GET", "/view", 200, now - 60, extra={"durationMs": 4200})], now))):
+        lines = ctl.design_stage_lines(st, 118)
+        cols = _seg_cols(lines)
+        assert len(cols) == 4 and len(set(cols)) == 1, (cols, lines)
+        dcols.append(cols[0])
+    # 没有任何一段走过的屏：一律 ░×12 + 等待，不自造第五种占位
+    st0 = ctl.design_stage_state(_design_screen(
+        [_dreq("POST", "/upload/image", 200, now - 4)], now))
+    for ln in ctl.design_stage_lines(st0, 118):
+        if ln[:1] in "②③④" and any(c in ln for c in "█░▓"):
+            assert "░" * 12 in ln and "等待" in ln, ln
+    assert any("还没开始（没有提交" in ln for ln in ctl.design_stage_lines(st0, 118)), st0["why"]
+    # 与 LibTV 五段屏同列
+    run42 = _row(42, now - 100, None, phase="running", terminalReason=None)
+    scr = _stage_screen([run42] + _cohort(4, now - 160), _live_evs(now - 100), now,
+                        running=[run42])
+    fcols = _seg_cols(ctl.stage_lines(ctl.stage_state(scr), 118))
+    assert len(set(fcols)) == 1 and len(fcols) == 5, fcols
+    assert all(c == fcols[0] for c in dcols), (dcols, fcols)
+
+
+def test_design_stage_session_anchor_ignores_browsing_and_old_failures():
+    """① 的起点沿 /upload 与 /object_info 串链：浏览页面的静态请求不能算成素材时间，
+    上一轮的 4xx 也不能把这次永远染红。"""
+    now = time.time()
+    evs = ([_dreq("GET", "/", 200, now - 3000), _dreq("GET", "/assets/app.js", 200, now - 2999),
+            _dreq("GET", "/system_stats", 200, now - 1500)] + _session(now, 60)
+           + [_dreq("POST", "/prompt", 400, now - 2400, up="10.203.3.52:8000")])
+    st = ctl.design_stage_state(_design_screen(evs, now))
+    assert st["cur"] == "d3" and st["level"] == ctl.OK, (st["cur"], st["why"])
+    assert st["segs"]["d1"]["el"] <= 5.0, st["segs"]["d1"]      # 不是 50 分钟的「素材」
+    assert st["up"] == DES_UP and all(
+        (e.get("_t") or 0) >= st["t0"] for e in st["fails"]), "失败码越界进了这次会话"
+
+
+def test_design_stage_without_proxy_or_without_attempt():
+    """反代不健康 / 窗口里没提交：四段一律灰，但要说清下一步，别画一排 0 秒假装在看。"""
+    now = time.time()
+    st = ctl.design_stage_state(_design_screen(
+        [], now, design={"responding": False, "managed": False},
+        checks=[{"name": "Design 反代 :18188", "level": ctl.ERR, "detail": "bind_failed 地址被占"}]))
+    lines = ctl.design_stage_lines(st, 118)
+    assert lines[0].startswith("反代健康  ✗") and "先修反代" in st["why"], lines[0]
+    assert st["level"] == ctl.ERR
+    assert lines[1].count("░" * 12) == 4, lines[1]
+    j = ctl.design_stage_json(st)
+    assert j["unreachable"] and j["budget_source"] == "builtin" and j["segs"] == {}
+
+    none = ctl.design_stage_state(_design_screen(
+        [_dreq("GET", "/system_stats", 200, now - 5)], now))
+    assert none["att"] is None and none["level"] == ctl.INFO
+    assert "没有正在跟的这次" in none["why"]
+    assert "░" * 12 in "\n".join(ctl.design_stage_lines(none, 118))
+    # 反代活着但归属不是我方的行（doctor 的 WARN）也必须落在那盏灯上
+    other = ctl.design_stage_state(_design_screen(
+        [], now, design={"responding": True, "managed": False, "managedBy": "official"},
+        checks=[{"name": "Design 归属", "level": ctl.WARN, "detail": "managedBy=official"}]))
+    assert other["health_level"] == ctl.WARN and "不是我方" in other["health"], other["health"]
+
+
+def test_render_design_view_shows_four_stages():
+    """Design 那一屏的主角换成四段（不是 LibTV 五段），反代明细退到明细页（d）。"""
+    now = time.time()
+    s = view([ck("Design 归属", ctl.OK, "managedBy=libtv-local-proxy")], want=("design",))
+    s["status"]["design"] = {"responding": True, "managed": True, "managedBy": "libtv-local-proxy",
+                             "pids": [81024], "version": "0.9.2",
+                             "routes": {"exists": True, "savedAt": now * 1000, "clients": 1,
+                                        "prompts": 1, "files": 1, "names": 0}}
+    s["design_evs"] = _session(now, 178)
+    main = ctl.render(s, 100, 0)
+    assert sum(1 for ln in main if ln[:1] in "①②③④"
+               and any(c in ln for c in "█░▓")) == 4, main
+    assert not any("⑤ 交付入库" in ln for ln in main), "Design 屏不该画 LibTV 的五段"
+    assert any("反代健康" in ln for ln in main), main
+    assert not any("Design 通路（独立产品线" in ln for ln in main), "归属明细退到 d 页"
+    det = ctl.render(s, 100, page="health")
+    assert any("Design 通路（独立产品线" in ln for ln in det), det
+    assert not any("通路 1 台账" in ln for ln in det), "LibTV 台账不混进 Design 明细页"
+    assert sum(1 for ln in det if "体检全部判定" in ln) == 1, det
+
+
+def test_design_events_reach_the_screen():
+    """screen(want=("design",)) 必须把四段的证据装进 design_evs，且吃全量（不只 --since 窗口）。"""
+    now = time.time()
+    d = tmpdir("design_logs")
+    body = "".join(json.dumps({"ts": stamp(t), "src": "design", "lvl": "info", "msg": m,
+                               "seq": i, "pid": 7, "data": data}, ensure_ascii=False) + "\n"
+                   for i, (m, t, data) in enumerate([
+                       ("http.request", now - 4000, {"method": "POST", "path": "/prompt",
+                                                     "status": 200, "upstream": DES_UP}),
+                       ("http.request", now - 260, {"method": "POST", "path": "/upload/image",
+                                                    "status": 200, "upstream": DES_UP}),
+                       ("http.request", now - 255, {"method": "POST", "path": "/prompt",
+                                                    "status": 200, "upstream": DES_UP}),
+                       ("http.request", now - 247, {"method": "GET", "path": "/history",
+                                                    "status": 200, "upstream": DES_UP})]))
+    write(os.path.join(d, "design-proxy.jsonl"), body)
+    canned = {"procs": {}, "bundles": [], "ports": {}, "attempts": [], "comfy_jobs": {},
+              "logs": {}, "upstreams": [],
+              "design": {"responding": True, "managed": True, "managedBy": "libtv-local-proxy",
+                         "pids": [7], "version": "0.9.2", "routes": {"exists": False}}}
+    with fake(source_glob=lambda name: (os.path.join(d, "design-proxy.jsonl") if name == "design"
+                                        else ctl.SRC_PATTERNS[name]),
+              doctor_cached=lambda ttl, force=False: ([ck("远端 8000", ctl.OK)],
+                                                      {"upstreams": [], "recent": [],
+                                                       "running": [], "bundles": []}, 1.0),
+              status=lambda ups=None, bs=None, attempts=None: canned):
+        s = ctl.screen(since="2m", want=("design",), ev_max=5, level="", noise=False,
+                       health_ttl=10.0, force_health=False)
+    assert len(s["design_evs"]) == 4, [e["data"] for e in s["design_evs"]]
+    st = ctl.design_stage_state(s)
+    assert st["cur"] == "d3" and st["segs"]["d2"]["state"] == "done", (st["cur"], st["segs"])
+    # 起点是这次会话的上传，不是 66 分钟前那次提交：① 没有前置上传 → 边界未知（hole）
+    assert st["segs"]["d1"]["state"] == "hole", st["segs"]["d1"]
+    assert 200 < st["total"] < 300, st["total"]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     try:

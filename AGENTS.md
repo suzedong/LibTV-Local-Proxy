@@ -24,6 +24,12 @@
   两份 `candidate*` 规格是进仓库的，改图就改它们并同一次提交），重生成 = `node <archify>/bin/archify.mjs finalize explainer <那份 md> docs/LibTV-GUIDE.html --json`。
   「来源」区带不带提交钉 permalink 取决于生成时的仓库状态：旧页面钉在 `46d65af`（已推送的提交），
   本次 HEAD 尚未推送 → 只列 `docs/xxx.md:1–N`，页内来源链接不再是 GitHub permalink。
+- `docs/LibTV-TUI-PROTOTYPE.html` — 五段视图**开发前的原型**（五屏等比 mock + 当时的取舍），可直接开在浏览器里。
+  它是 as-designed：判据、事件名与预算以 `LibTV-DESIGN.md §8.6.1` 为准（原型提的「`GET /queue` 判排队」已被否掉，
+  实现换成 WS `status` 帧的 `queue_remaining` + 只读 `/ws` 探针）。改五段语义时同步它顶部的「差异」框，别让它当第二份规格。
+- `docs/Design-TUI-PROTOTYPE.html` — Design（第三条线）四段视图**开发前的原型**：四屏 mock（排队 / 在跑 / 素材没上去 / 空闲复盘）
+  + 每行证据标 `[现]/[帧]/[账]`。同样是 as-designed：判据与词汇以 `MINIMAX-DESIGN.md §2`「TUI 的 Design 四段视图」为准，
+  顶部 as-built 框记录已落地的是 `[现]` 那一档（`[帧]`/`[账]` 未做，要改 `design_proxy` 运行体）。
 
 ## 两条通路（只有两条）
 
@@ -72,11 +78,19 @@ python3 ctl.py snapshot [--src shim,proxy,main,design --since 30m --level warn -
 python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：**五段视图（一次生成卡在哪一段、是不是超时）**+ 三盏灯
                                     #   + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
                                     #   + n 折叠/展开心跳与高频轮询 + f 切到 design（Design 视图收起 LibTV 明细；有 ERR 则 exit 1）
+                                    #     Design 屏的主角是**四段**（① 会话素材 ② 会话提交 ③ 远端执行 ④ 产物回传）：
+                                    #     Design 没有 attempt 台账、没有托管启动段、没有「入库」信号 → 段边界由
+                                    #     `ctl.design_attempt()` 从 `http.request` 现推；判据只在 `ctl.design_stage_state()`
+                                    #     一处（`design_stage_lines` 排版、`snapshot --json` 的 `design_stage` 块同源），
+                                    #     ③ 终点 = 第一个 `/view`、④ 用 `/view` 的 `durationMs` 求和、预算是内置经验
+                                    #     （`budget_source="builtin"`）；终点措辞只说「产物已回传」，**不写「已交付」**；
+                                    #     `bind_failed` / `managedBy` 非我方 → 四段一律灰、先修反代（详见 MINIMAX-DESIGN §2）
                                     #   + d 切「明细页」：全量体检（含 OK/INFO，与页脚计数同源）+ 台账 / comfy job / 端口
                                     #     终端矮到装不下时底栏给「↕ a-b/c」，↑↓/jk、Home/End、PgUp/PgDn 滚正文（时间线先少显示几条、
                                     #     钻取窗口保底不丢），别把「按了没反应」当成键位坏了
                                     #   五段 = ① 托管启动 ② 选路提交 ③ 远端执行 ④ 产物回传 ⑤ 交付入库（判据与预算见 DESIGN §8.6.1）；
-                                    #   条形是「已用 ÷ 预算」不是完成度，① 没有起点时画 `─`（复用 runtime）不假装 0 秒；
+                                    #   条形是「已用 ÷ 该段 p50 预算」不是完成度（填满=到 p50，整条 `▓`=已超 p50），
+                                    #   ① 没有起点时画 `─`（复用 runtime）不假装 0 秒；
                                     #   空闲那一屏复盘上次 attempt（全程 vs 同类 p50/p90、慢在哪段），别留空判断行
                                     #   取数在后台线程（一屏 = 日志尾部 + 体检，首屏最坏几秒），主线程只画最近快照，
                                     #   体检按 --refresh 复用、锚点按内容指纹缓存、远端失败按退避、日志按游标只读新增字节
@@ -171,6 +185,15 @@ python3 ctl.py design-install-service [--force] | design-uninstall-service
   `ctl.py` 侧「远端在跑」只认 `remote.*` 帧 —— `http.request` 是主进程打到 shim 本地 `/history` 的轮询，把它算进活性
   = 远端停了屏幕还亮绿。五段的判据只在 `ctl.stage_state()` 一处（`stage_lines` 排版、`stage_json` 序列化、
   `explain` 不叠第二套）；要新证据就加事件，别在观察层再造一个判据。
+- Design 那一屏（`f`）的四段判据同样只在一处：`ctl.design_stage_state()`（排版 `design_stage_lines`、
+  序列化 `design_stage_json`），证据在 `screen()` 的 `design_evs`（吃全量窗口，不只 `--since`），
+  别把 LibTV 五段的段名或 attempt 台账套过去。两屏共用同一套占位词汇与列规则：段名都是 6 显示字符、
+  条形起点第 12 格、说明列起点第 48 格（`SEG_TAIL` 用 `pad(cut(tail, …, ellipsis=False), SEG_TAIL)` 按**显示宽度**补，
+  **别退回 `{tail:<22}`** —— 全角尾串（「边界未知（并入下一段）」「复用已在跑的 runtime」）会让说明列整体右移两格，
+  `test_design_stage_columns_match_the_five_stage_screen` 锁这个不变量。
+  四段屏的 `el` 只从 `http.request` 现推（③ 终点 = 第一个 `/view`，④ = `/view` 的 `durationMs` 求和），
+  没接 `design_proxy` 之前**没有**采样 N/M、节点名、`queue_remaining`、同类 p50/p90（要改运行体 → 需授权 +
+  `design-install-service --force`）。
 - 日志读法 = 按 (inode, 字节偏移) 的**游标**只读新增字节，解析结果按文件缓存，`--since` 只在缓存出的事件上现过滤
   （过滤条件进缓存 = 换窗口读到旧结果的空集）。判据：游标结果必须与「此刻冷读」及改动前实现**逐事件相等**；
   inode 变 / 文件被换小 / 被删 → 退回冷读。怀疑缓存藏住了真漂移就 `--no-cache`（或 `H3_CTL_NO_CACHE=1`），

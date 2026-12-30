@@ -2147,6 +2147,7 @@ SEG_FAIL_CODES = ("prompt.rejected", "upstream.error", "upstream.unreachable", "
 MAIN_FAIL_CODES = ("h3-observation-failed", "h3-observation-abandoned", "h3-recovery")
 REMOTE_FRESH = 45.0      # 采样帧最坏隔 ~10 s；超过 45 s 没有 = 这条流上没有活性证据
 SEG_BAR = 12
+SEG_TAIL = 22        # 说明列宽度：按显示宽度补（不是 ljust 的字符数），否则五段屏与四段屏不同列
 
 
 def cohort_key(r: dict) -> str:
@@ -2405,7 +2406,7 @@ def stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
                    if st["stats"] else "同类样本不足")
         else:
             exp = f"预算 p50 {dur(p50)} / max {dur(mx)}"
-        out.append(cut(f"{SEG_NAME[k]}  {bar}  {tail:<22}{exp}", w))
+        out.append(cut(f"{SEG_NAME[k]}  {bar}  {pad(cut(tail, SEG_TAIL, ellipsis=False), SEG_TAIL)}{exp}", w))
     # ③ 段（占全程 95%）单独给一行活性证据：这一段里事件本来就少，光看时长判断不了责任方
     d = (st["prog"] or {}).get("data") or {}
     nd = ((st["node"] or {}).get("data") or {}).get("node")
@@ -2471,6 +2472,378 @@ def stage_json(st: dict | None) -> dict | None:
     return out
 
 
+# ---- Design 四段视图：第三条线「这次生成为什么还没完」 ----------------------
+# 为什么不能照抄五段：Design 没有 attempt 台账（起点只能从事件流现推）、没有托管启动段
+# （反代常驻，不 spawn、不签名握手）、也没有交付信号（④ 的终点只能是「最后一个 /view」）。
+# 所以四段 = ① 会话素材 → ② 提交 → ③ 远端执行 → ④ 产物回传，边界全从 design_proxy 已有的
+# http.request / upstream.error / ws.* 事件推，不改运行体。条形口径与 stage_lines 同一套字。
+DSEG_KEYS = ("d1", "d2", "d3", "d4")
+DSEG_NAME = {"d1": "① 会话素材", "d2": "② 会话提交", "d3": "③ 远端执行", "d4": "④ 产物回传"}
+# 内置经验预算 (p50, max) 秒：Design 侧没有历史台账 → 给不了同类 p50/p90（原型标 [账] 那一档）。
+# ③ 借同集群 LibTV cohort 的实测跨度（同一批 4090、同一份 graph 形状），屏上要标「内置经验」。
+DESIGN_BUDGET = {"d1": (2.0, 9.0), "d2": (1.0, 4.0), "d3": (157.0, 302.0), "d4": (3.0, 12.0)}
+# 会话起点：从「提交」往回看同一台上最近一条明显属于这次生成的请求；
+# 静态资源与状态口是前端在浏览，拿来当起点会把「打开页面到点生成」算进 ①。
+DSEG_ANCHOR_PATHS = ("/upload/image", "/upload/", "/prompt", "/object_info", "/history")
+DSEG_START_GAP = 120.0
+DSEG_LIVE = 180.0        # 最后一个 /view 之后还可能有第二路产物；超过就判「这次结束」
+DSEG_QUEUE = 30.0        # ③ 短于此值时说「多半在排队」而不是「在出图」：没有帧，只能按量级分
+DSEG_FAIL_MSGS = ("upstream.error", "ws.connect_failed")
+
+
+def dpath(e: dict) -> str:
+    """事件里的 path 可能带 Design 前端的 /api 前缀，归一到 ComfyUI 自己的路由名。"""
+    p = str(((e.get("data") or {}).get("path")) or "").split("?")[0]
+    if p == "/api":
+        return "/"
+    return p[4:] if p.startswith("/api/") else p
+
+
+def dups(e: dict) -> str:
+    """事件里的 upstream。ws.* 带的是反代自己的 base（选路发生在 HTTP 侧），
+    所以这个值只对 http.request 有意义。"""
+    return str((e.get("data") or {}).get("upstream") or "")
+
+
+def dreq(e: dict, method: str, prefix: str, ok: bool = True) -> bool:
+    """一条 http.request 是否 = 某 method + 某路径前缀（ok=True 只要 2xx/3xx）。"""
+    if e.get("msg") != "http.request":
+        return False
+    d = e.get("data") or {}
+    if str(d.get("method", "")).upper() != method:
+        return False
+    if not dpath(e).startswith(prefix):
+        return False
+    try:
+        st = int(d.get("status") or 0)
+    except (TypeError, ValueError):
+        return not ok
+    return (200 <= st < 400) if ok else (st >= 400)
+
+
+def _chain_start(cands: list[dict], from_t: float) -> float | None:
+    """会话起点：从 from_t 往回沿锚点请求串链，间隔超过 DSEG_START_GAP 就断，取链首。
+
+    只用 /upload* 与 /object_info 串链：静态资源和状态口是前端在浏览，把整段浏览算进 ①
+    会让「打开页面到点生成」变成 47 秒素材；上一轮生成的 /history 轮询同理会串错会话。
+    """
+    t, start = from_t, None
+    for e in sorted(cands, key=lambda x: -(x.get("_t") or 0.0)):
+        et = e.get("_t") or 0.0
+        if et > t:
+            continue
+        if t - et > DSEG_START_GAP:
+            break
+        start, t = et, et
+    return start
+
+
+def design_attempt(evs: list[dict], now: float) -> dict | None:
+    """最近这次生成的段边界：提交为锚，往前串会话起点、往后找 history / 最后一个 /view。
+
+    只有素材没有提交（Design 卡在传图 / 上游 413）也算「有一次」：那时 ① 就是进行中段，
+    四段照样有主角 —— 这正是原型里最该被看见的那一屏。
+    """
+    ups_of = lambda e: str((e.get("data") or {}).get("upstream") or "")
+    pe = next((e for e in reversed(evs) if dreq(e, "POST", "/prompt")), None)
+    pb = next((e for e in reversed(evs) if dreq(e, "POST", "/prompt", ok=False)), None)
+    prompt = max((e for e in (pe, pb) if e is not None), key=lambda e: e.get("_t") or 0.0,
+                 default=None)
+    at = prompt.get("_t") or 0.0 if prompt else 0.0
+    ups = ups_of(prompt) if prompt else next(
+        (ups_of(e) for e in reversed(evs)
+         if ups_of(e) and dpath(e) not in ("/system_stats", "/features")), "")
+    if prompt is None and ups:
+        at = max((e.get("_t") or 0.0 for e in evs if ups_of(e) == ups), default=0.0)
+    uploads = [e for e in evs if ups_of(e) == ups and dreq(e, "POST", "/upload/image")]
+    bad_uploads = [e for e in evs if ups_of(e) == ups
+                   and dreq(e, "POST", "/upload/image", ok=False)]
+    if not uploads and not bad_uploads and prompt is None:
+        return None
+    # 上传失败后 Design 会重试：① 的终点取「最后一次尝试」，成功或失败都算把这段停在哪儿说清楚
+    upload_end = max((e.get("_t") or 0.0 for e in uploads + bad_uploads
+                      if (e.get("_t") or 0.0) <= at), default=None)
+    after = at if prompt else (upload_end or at)
+    hist = next((e for e in evs if ups_of(e) == ups and dreq(e, "GET", "/history")
+                 and (e.get("_t") or 0.0) > after), None)
+    views = [e for e in evs if ups_of(e) == ups and dreq(e, "GET", "/view")
+             and (e.get("_t") or 0.0) > after]
+    anchors = uploads + bad_uploads + [e for e in evs if ups_of(e) == ups
+                                       and dreq(e, "GET", "/object_info")]
+    t0 = _chain_start(anchors, upload_end or at)
+    if t0 is None:
+        ws = [e for e in evs if e.get("msg") == "ws.open" and (e.get("_t") or 0.0) <= at
+              and at - (e.get("_t") or 0.0) <= DSEG_START_GAP]
+        t0 = max((e.get("_t") or 0.0 for e in ws), default=None)
+    return {"prompt": prompt, "prompt_at": (at if prompt else None), "t0": t0, "after": after,
+            "prompt_ok": pe is not None and (pb is None or (pe.get("_t") or 0) >= (pb.get("_t") or 0)),
+            "upstream": ups or None, "upload_end": upload_end,
+            "uploads": len(uploads), "bad_uploads": len(bad_uploads),
+            "hist": hist, "hist_at": (hist or {}).get("_t"),
+            "views": len(views), "view_first": (views[0].get("_t") if views else None),
+            # /view 的 durationMs = 反代把上游响应写完那几秒，是 ④ 唯一真口径；
+            # 时间戳差只是「两路产物相隔多久」
+            "view_ms": sum(float((e.get("data") or {}).get("durationMs") or 0.0) for e in views),
+            "view_at": (views[-1].get("_t") if views else None)}
+
+
+def design_health(d: dict, checks: list[dict]) -> tuple[str, str, str]:
+    """反代归属退成一行：bind_failed / managedBy 不是我方时四段全是灰，
+    那种时候要说的是「先修反代」，不是「这次生成卡在哪段」。判据仍来自 doctor/status。"""
+    bind = next((c for c in checks if c["name"].startswith("Design 反代")
+                 and c["level"] in (WARN, ERR)), None)
+    if bind:
+        return (ERR, "反代不健康", str(bind.get("detail") or bind.get("hint") or ""))
+    if d.get("responding"):
+        lvl = OK if d.get("managed") else WARN
+        own = "我方反代" if d.get("managed") else "18188 上不是我方进程（真实后端？）"
+        return (lvl, own, f"pid {','.join(map(str, d.get('pids') or [])) or '—'}")
+    return (INFO, "18188 没在跑（ctl design-up 起，独立产品线）", "")
+
+
+def design_stage_state(s: dict) -> dict | None:
+    """当前（或最近一次）Design 生成的四段状态 + 活性证据 + 一行判断。"""
+    now = s["ts"]
+    d = (s.get("status") or {}).get("design") or {}
+    lvl, health, extra_h = design_health(d, s.get("checks") or [])
+    if d.get("responding"):
+        rt = d.get("routes") or {}
+        extra_h = " · ".join(x for x in (
+            extra_h,
+            f"backend {d.get('version') or '—'}" + (f"/{d.get('buildId')}" if d.get("buildId") else ""),
+            f"亲和 clients={rt.get('clients', 0)} prompts={rt.get('prompts', 0)}"
+            f" files={rt.get('files', 0)} names={rt.get('names', 0)}",
+            "路由 " + (time.strftime("%H:%M:%S", time.localtime(rt["savedAt"] / 1000))
+                       if rt.get("exists") and rt.get("savedAt") else "未持久化")) if x)
+    if not d.get("responding"):
+        # 反代不在或归属不对：四段没有证据来源，别画一排 0 秒假装在看这次生成
+        return {"health": health, "health_level": lvl, "health_extra": extra_h,
+                "unreachable": True, "live": False, "level": lvl if lvl != OK else ERR,
+                "why": f"先修反代，再看四段 —— {health}", "segs": {}, "exp": {},
+                "at": None, "total": None, "up": None, "fails": [], "views": 0,
+                "view_age": None, "polls": 0, "polls_rate": None, "att": None,
+                "hist_age": None, "closed": None, "cur": None, "key": None}
+    evs = [e for e in (s.get("design_evs") or []) if e.get("src") == "design"]
+    att = design_attempt(evs, now)
+    if att is None:
+        return {"health": health, "health_level": lvl, "health_extra": extra_h,
+                "unreachable": False, "live": False, "att": None, "at": None, "total": None,
+                "up": None, "fails": [], "segs": {}, "exp": {},
+                "views": 0, "view_age": None, "polls": 0, "polls_rate": None,
+                "hist_age": None, "closed": None, "level": INFO, "prompt": None,
+                "cur": None, "key": None,
+                "why": "没有正在跟的这次 —— 窗口里既没有 POST /prompt，也没有 /upload/image"
+                       "（Design 打开页面只产生 /system_stats、/features 与静态资源）"}
+    t0 = att["t0"] if att["t0"] is not None else (att["prompt_at"] or att["after"])
+    # 失败码只算这次会话里的：上一轮的 4xx 会永远把这一屏染红
+    fails = sorted([e for e in evs if (e.get("_t") or 0) >= t0 and (
+                    e.get("msg") in DSEG_FAIL_MSGS or dreq(e, "POST", "/prompt", ok=False)
+                    or dreq(e, "POST", "/upload/image", ok=False))], key=lambda e: e.get("_t") or 0)
+    end = att["view_at"]
+    live = end is None or (now - end) <= DSEG_LIVE
+    total = (now if live else end) - t0
+    # 没提交过 → ① 的边界不算完成（那次上传是这段正在做的事），主角就停在 ①
+    # ③ 的终点是**第一个 /view**：隧道里没有「远端算完了」这个信号（进度帧要接旁路才有），
+    # 第一块产物落地是它唯一可观测的替身；④ 因此只覆盖「产物连续落地」那段，终点是最后一个 /view。
+    bounds = {"d1": (att["upload_end"] if att["prompt"] else None),
+              "d2": (att["prompt_at"] if att["prompt_ok"] else None),
+              "d3": att["view_first"], "d4": end}
+    segs: dict = {}
+    prev, cur_key = t0, None
+    for i, k in enumerate(DSEG_KEYS):
+        b = bounds[k]
+        # 只有一条上传、且它就是链首 → ① 的边界观察不到（与五段同一个 1 秒判定），
+        # 画「边界未知」而不是「✓ 素材 ready · 0 秒」
+        if k == "d1" and b is not None and b - prev < 1.0:
+            segs[k] = {"state": "hole", "el": 0.0, "at": b}
+        elif b is not None and b >= prev:
+            segs[k] = {"state": "done", "el": max(0.0, b - prev), "at": b}
+            prev = b
+        elif att["t0"] is None and k == "d1":
+            segs[k] = {"state": "hole", "el": None}
+        elif any(bounds[kk] is not None and bounds[kk] >= prev for kk in DSEG_KEYS[i + 1:]):
+            segs[k] = {"state": "hole", "el": None}
+        elif cur_key is None:
+            segs[k] = {"state": "cur", "el": max(0.0, (now if live else prev) - prev)}
+            cur_key = k
+        else:
+            segs[k] = {"state": "wait", "el": None}
+    if segs["d4"]["state"] == "done" and att["view_ms"]:
+        # ④ 画的是「传了多少秒」，不是「第一路到最后一路隔了多久」——后者是 Design 隔多久去取
+        # 下一块产物，不是回传耗时；相隔值另存 span 给判断行用
+        segs["d4"]["span"] = (end or 0.0) - (att["view_first"] or end or 0.0)
+        segs["d4"]["el"] = att["view_ms"] / 1000.0
+    # history 轮询 = Design 前端每 ~1-2 s 打一次本地反代，它只证明「这次任务没被放弃」，
+    # 不证明那台卡在算（与通路 1 同一条禁令：别把本地轮询当远端活性）。
+    hps = [e for e in evs if dreq(e, "GET", "/history") and dups(e) == att["upstream"]]
+    polls = [e for e in hps if (e.get("_t") or 0) > att["after"]]
+    polls_rate = None
+    if len(polls) >= 2:
+        dt = (polls[-1].get("_t") or 0) - (polls[0].get("_t") or 0)
+        if dt > 0:
+            polls_rate = (len(polls) - 1) / dt
+    closed = [e for e in evs if e.get("msg") == "ws.closed"
+              and att["after"] <= (e.get("_t") or 0)
+              and (att["hist_at"] is None or (e.get("_t") or 0) <= att["hist_at"])]
+    key = cur_key or "d4"
+    p50, mx = DESIGN_BUDGET[key]
+    el = (segs[key].get("el") or 0.0) if segs[key]["state"] in ("cur", "done") else 0.0
+    why, level = "", OK
+    if fails:
+        f = fails[-1]
+        fk = next((k for k in DSEG_KEYS
+                   if bounds[k] is not None and (f.get("_t") or 0) <= bounds[k]), key)
+        bd = f.get("data") or {}
+        if f.get("msg") == "http.request":
+            head = f"{bd.get('method')} {dpath(f)} {bd.get('status')}（{bd.get('upstream')}）"
+            body = str(bd.get("responseBody") or "").replace("\n", " ")[:80]
+            desc = f"{head}" + (f" → 上游回 {body}" if body else "")
+        else:
+            desc = f"{f.get('msg')} {dpath(f)}：{(bd.get('err') or '')[:80]}"
+        why = f"{DSEG_NAME[fk]} 里 {desc}"
+        level = ERR
+    elif key == "d3":
+        if polls_rate and polls_rate > 0.2:
+            why = (f"没有远端进度帧，但 Design 还在轮询 history（{polls_rate:.1f}/s）"
+                   "→ 任务没被放弃；" +
+                   (f"③ 才 {dur(el)}，还没到出图量级 → 多半在排队" if el < DSEG_QUEUE
+                    else f"③ 已 {dur(el)}，在出图量级，但没有帧 → 不知道算到哪一步"))
+            level = WARN if el > mx else OK if el <= p50 else WARN
+        elif polls:
+            why = f"有 history 轮询但增速太低（{len(polls)} 次）→ 会话可能已经断了"
+            level = WARN
+        else:
+            why = "无活性证据：既没有远端帧，也没有 history 轮询"
+            level = ERR if el > mx else WARN
+        if el > mx:
+            why += f"；已超内置 max {ago(mx)} → Design 不跨线共享签名亲和，先怀疑换了台 / 权重冷"
+        elif el > p50:
+            why += f"；已过内置 p50 {ago(p50)} → 先怀疑换了台 / 权重冷加载，别只看队列"
+    elif segs[key]["state"] == "cur":
+        why = f"预算 p50 {ago(p50)} / max {ago(mx)}"
+        level = WARN if el > p50 else OK
+        if el > mx:
+            why += " → 超出内置经验最大值"
+            level = ERR
+    elif key == "d4" and segs["d4"]["state"] == "done":
+        xfer, span = segs["d4"]["el"], segs["d4"].get("span") or 0.0
+        if live:
+            why = (f"首块产物 t+{dur((att['view_first'] or 0) - att['after'])} 已回传，仍在轮询"
+                   f" → 等后续产物（{att['views']} 块 · 传了 {dur(xfer)}"
+                   + (f" · 两路相隔 {dur(span)}" if att["views"] > 1 else "") + "）")
+        else:
+            why = (f"产物已回传（/view ×{att['views']}，传了 {dur(xfer)}），最后一路 "
+                   f"{ago(now - (end or now))} 前；入库与否只有 Design 侧知道（这里不写「已交付」）")
+            if total > DESIGN_BUDGET["d3"][1] + sum(
+                    mx for k, (_p, mx) in DESIGN_BUDGET.items() if k != "d3"):
+                why += (f"；全程 {dur(total)} 偏长，大头在 {DSEG_NAME['d3']}"
+                        "（没有同类分布，给不了 p50/p90）")
+                level = WARN
+    return {"health": health, "health_level": lvl, "health_extra": extra_h,
+            "unreachable": False, "att": att, "prompt": att["prompt"], "up": att["upstream"],
+            "t0": t0, "at": att["prompt_at"], "live": live, "total": total,
+            "segs": segs, "exp": {k: DESIGN_BUDGET[k] for k in DSEG_KEYS},
+            "cur": cur_key, "key": key, "why": why, "level": level, "fails": fails,
+            "views": att["views"], "view_at": end, "view_age": (now - end) if end else None,
+            "hist_age": (now - att["hist_at"]) if att["hist_at"] else None,
+            "polls": len(polls), "polls_rate": polls_rate, "closed": closed[-1] if closed else None}
+
+
+def design_stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
+    """Design 四段视图的排版；列口径与 stage_lines 完全一致（条形同列起点、tail 同列宽），
+    两个屏之间不该换脑子。判定只来自 design_stage_state()。"""
+    out = [cut(f"反代健康  {MARK[st['health_level']]} {st['health']}"
+               + (f" · {st['health_extra']}" if st.get("health_extra") else ""), w)]
+    if st.get("unreachable") or st.get("att") is None:
+        # 反代不健康 / 窗口里根本没有这次生成：四段一律灰，别画一排 0 秒假装在看
+        out.append(cut("   " + "  ".join(f"{DSEG_NAME[k]}  {'░' * SEG_BAR}" for k in DSEG_KEYS), w))
+        out.append(cut(f"判断  {MARK[st['level']]} {st['why']}", w))
+        return out
+    att = st["att"]
+    bits = [f"{'正在跟的这次' if st['live'] else '最近一次'}",
+            (f"提交 @ {time.strftime('%H:%M:%S', time.localtime(st['at']))}" if st["at"]
+             else "还没提交（Design 停在素材里）"),
+            f"落在 {st['up'] or '—'}"]
+    if att["uploads"]:
+        bits.append(f"素材 ×{att['uploads']}")
+        if att["bad_uploads"]:
+            bits.append(f"失败 ×{att['bad_uploads']}")
+    if st["views"]:
+        bits.append(f"产物 ×{st['views']}")
+    bits.append(f"已用 {dur(st['total'])}" + ("" if st["live"] else "  ✓ 产物已回传"))
+    out.append(cut("  ".join(bits), w))
+    out.append("─" * w)
+    for k in DSEG_KEYS:
+        sg, (p50, mx) = st["segs"][k], st["exp"][k]
+        if sg["state"] == "done":
+            bar, tail = seg_bar(sg["el"], p50), f"✓ {dur(sg['el'])}"
+        elif sg["state"] == "cur":
+            bar, tail = seg_bar(sg["el"], p50), f"▸ {dur(sg['el'])}"
+        elif sg["state"] == "hole":
+            bar, tail = "░" * SEG_BAR, "边界未知"   # 并入下一段显示，明细页（d）有说明
+        else:
+            bar, tail = "░" * SEG_BAR, "等待"
+        if k == "d1" and att["uploads"] and sg["state"] in ("done", "cur"):
+            tail = f"{tail} /upload×{att['uploads']}"
+        if k == "d3":
+            exp = f"内置经验 p50 {ago(p50)} / max {ago(mx)}（借同集群 LibTV 实测）"
+        else:
+            exp = f"预算 p50 {dur(p50)} / max {dur(mx)}"
+        # tail 定宽再拼 exp：说明列的起点由它决定，两个屏之间必须同列（中文 tail 用 cells 量）
+        out.append(cut(f"{DSEG_NAME[k]}  {bar}  {pad(cut(tail, SEG_TAIL, ellipsis=False), SEG_TAIL)}{exp}", w))
+    ev: list[str] = []
+    if st["polls"]:
+        ev.append(f"history 轮询 {st['polls']} 次"
+                  + (f"（{st['polls_rate']:.1f}/s）" if st["polls_rate"] else ""))
+    if st["hist_age"] is not None:
+        ev.append(f"首次 /history 在 {ago(st['hist_age'])} 前")
+    if st["view_age"] is not None:
+        ev.append(f"最后一个 /view {ago(st['view_age'])} 前")
+    if st["closed"] is not None and st["at"]:
+        ev.append(f"WS 隧道在提交后 {ago((st['closed'].get('_t') or 0) - st['at'])} 断过")
+    # ③ 的活性证据单独一行：轮询只证明「Design 还在等这次」，不证明那台卡在算
+    head3 = ("还没开始（没有提交，谈不上远端）"
+             if st["segs"].get("d3", {}).get("state") == "wait"
+             else (" · ".join(ev) if ev else "没有远端活性证据"))
+    out.append(cut("③ " + head3, w))
+    out.append(cut(f"判断  {MARK[st['level']]} {st['why'] or '—'}", w))
+    if detail:
+        seq = []
+        if att["upload_end"]:
+            seq.append(f"/upload/image t+{dur(att['upload_end'] - st['t0'])}")
+        if att["prompt_at"]:
+            seq.append(f"POST /prompt t+{dur(att['prompt_at'] - st['t0'])}")
+        if att["hist_at"]:
+            seq.append(f"/history t+{dur(att['hist_at'] - st['t0'])}")
+        if att["view_at"]:
+            seq.append(f"/view t+{dur(att['view_at'] - st['t0'])}")
+        out.append(cut("依据  " + " → ".join(seq), w))
+        out.append(cut("边界  起点 = 事件流现推（Design 无 attempt 台账）；终点 = 最后一个 /view"
+                       "（入库信号 Design 侧才有）", w))
+        out.append(cut("缺的  ③ 的采样 N/M、节点名、queue_remaining 要把只读 WS 旁路接进"
+                       " design_proxy；同类 p50/p90 要 Design 侧的轻量台账", w))
+        if st["fails"]:
+            out.append(cut("失败码  " + ", ".join(
+                f"{(e.get('msg') or '')}@t+{dur((e.get('_t') or 0) - st['t0'])}"
+                for e in st["fails"][:5]), w))
+    return out
+
+
+def design_stage_json(st: dict | None) -> dict | None:
+    """snapshot --json 的 design_stage 块：与 TUI 同一份判定，不带原始事件对象。"""
+    if not st:
+        return None
+    keep = ("health", "health_level", "health_extra", "unreachable", "live", "up", "at", "t0",
+            "total", "segs", "exp", "cur", "key", "why", "level", "views", "view_at",
+            "hist_age", "polls", "polls_rate")
+    out = {k: st.get(k) for k in keep}
+    out["budget_source"] = "builtin"      # Design 无台账 → 没有同类分布
+    out["fails"] = [{"msg": e.get("msg"), "lvl": e.get("lvl"),
+                     "at": round((e.get("_t") or 0) - st["t0"], 1) if st.get("t0") else None,
+                     "data": e.get("data")} for e in st.get("fails") or []]
+    return out
+
+
 _HEALTH_CACHE = {"ts": 0.0, "checks": [], "extra": {}}
 
 def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, float]:
@@ -2533,10 +2906,16 @@ def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
         sf = sources(["shim", "main"])
         stage_evs = sorted([e for k in ("shim", "main")
                             for e in parse_events(sf.get(k, []), 0.0)], key=key)
+    # Design 四段同理：段边界（POST /prompt、/upload/image）经常落在 --since 显示窗之外，
+    # 且折叠（ws.open/closed、静态 GET）只是展示层，判定必须吃全量事件流。
+    design_evs: list[dict] = []
+    if "design" in want:
+        df = sources(["design"])
+        design_evs = sorted([e for fs in df.values() for e in parse_events(fs, 0.0)], key=key)
     return {"ts": time.time(), "since": since, "ev_max": ev_max, "want": list(want),
             "level": level, "checks": checks, "extra": extra, "status": st,
             "events": evs, "hb": hb_evs, "noise": noise, "hidden_noise": hidden,
-            "stage_evs": stage_evs,
+            "stage_evs": stage_evs, "design_evs": design_evs,
             "window_err": window_err, "window_warn": window_warn,
             "health_age": health_age}
 
@@ -2665,6 +3044,7 @@ def render(s: dict, width: int = 100, drill: int = 0,
         return OK if (s["ts"] - (e.get("_t") or 0.0)) <= 3 * HB_EVERY[src] else WARN
 
     stg = None if design_only else stage_state(s)
+    dstg = design_stage_state(s) if design_only else None
     if design_only:
         running = len(s["extra"]["running"])
         out.append(cut(f" LibTV 全局  {MARK[ERR if ltv_err else WARN if ltv_warn else OK]}"
@@ -2746,6 +3126,14 @@ def render(s: dict, width: int = 100, drill: int = 0,
             out.append(cut(f" {u['port']}  {str(u['version']):<8s}{vbar(free, total)}"
                            f" {free:>5.1f}/{total:.1f} GB" + ("  ⚠ 吃紧" if free < 10 else ""), w))
 
+    if design_only:
+        # Design 那一屏的主角是「这次生成卡在哪段」；反代健康退成四段块的第一行灯，
+        # 归属/亲和/路由这些「体检」明细归明细页（d）。
+        out.append("─" * w)
+        if dstg:
+            out.extend(design_stage_lines(dstg, w, detail=detail))
+            out.append("─" * w)
+
     if not design_only:
         if d.get("responding"):
             who = ("managedBy=" + str(d.get("managedBy"))) if d.get("managed") else "非我方反代（真实后端？）"
@@ -2768,10 +3156,12 @@ def render(s: dict, width: int = 100, drill: int = 0,
         for c in checks:
             out.extend(check_line(c, w))
         out.append("─" * w)
-        out.extend(ledger(s, w))
+        if design_only:
+            out.extend(design_block(d, w))
+        else:
+            out.extend(ledger(s, w))
     elif design_only:
-        out.append("─" * w)
-        out.extend(design_block(d, w))
+        out.append(cut("（按 d：归属、亲和、路由与数据目录明细）", w))
 
     if page != "health":
         tl = evs[-s["ev_max"]:][::-1]
@@ -2826,6 +3216,9 @@ def do_snapshot(args) -> int:
                           "attempts": s["extra"]["recent"], "comfy_jobs": s["status"]["comfy_jobs"],
                           # 五段判定与 TUI 同一套（stage_state），AI 不必自己从事件流里推
                           "stage": None if design_only else stage_json(stage_state(s)),
+                          # Design 四段同理（design_stage_state），没有台账就没有同类分布
+                          "design_stage": (design_stage_json(design_stage_state(s))
+                                           if design_only else None),
                           "events": s["events"][-args.events:][::-1]},
                          ensure_ascii=False, indent=2))
         return 1 if err else 0

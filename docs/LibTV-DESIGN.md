@@ -753,6 +753,8 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 （#33 实测 `prompt.submitted` t+4.3s、`ws.closed` t+20.7s、job 跑到 t+196.9s），百分比从那一刻就冻结。
 所以主屏按**事件流的段边界**把一次 attempt 切成五段，判据只在 `stage_state()` 算一次 ——
 主屏、`d` 明细页、`snapshot --json` 的 `stage` 块读同一结果，不第二处判定。
+开发前的原型（五屏等比 mock + 当时的取舍）保留在 `docs/LibTV-TUI-PROTOTYPE.html`：它是 as-designed，
+与本节冲突处以本节为准（原型提的「用 `GET /queue` 判排队」已被否掉，理由见下面「远端进度的来源」）。
 
 | 段 | 边界（起点事件 → 终点事件 / 台账字段） | 预算来源 |
 | --- | --- | --- |
@@ -762,7 +764,8 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 | ④ 产物回传 | → `output.backfilled` | 2.8 / 11.0 s |
 | ⑤ 交付入库 | → 台账 `deliveredAtMs`（边界事件在 `ctl.py` 里记为 `task.delivered`） | 1.3 / 8.0 s |
 
-- **条形是「相对预算」，不是完成度**：12 格 = 已用 ÷ 预算，`▓` 过半、`█` 满格。别把它读成进度百分比。
+- **条形是「已用时 ÷ 该段 p50 预算」，不是完成度**：12 格 = p50 刻度，填满 = 已经花掉一整期预算（`█`），
+  超过 p50 整条转 `▓`，再过同类 p90 才转 WARN。别把它读成进度百分比。
 - **没有起点就画 `─`，不画 0 秒**：复用已在跑的托管环境时 ① 不存在（窗口里没有 `attestation.*`），
   此时 ② 自动从台账 `createdAt` 起算 —— 那才是这次真花掉的开销。`test_stage_unknown_start_is_a_hole_not_zero` 锁它。
 - **③ 的基准是同类，不是常量**：cohort = `edition·capability·turbo`，取同类已交付 attempt 的**全程**
@@ -858,6 +861,16 @@ python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-kn
 `ctl snapshot` / `ctl tui`（§11.11）与常驻服务 `ctl install-service` / `uninstall-service`（§11.11）已落地：
 通路 2 现在由 LaunchAgent 常驻（`RunAtLoad` + `KeepAlive`），重启机器不用再手工 `ctl up`；
 服务跑 `local-h3/proxy/` 里的副本 —— 仓库在 `~/Documents` 下，launchd 起的进程读不到（§7）。
+
+### 8.6.2 第三条线的四段视图（`tui` 按 `f`）—— 判据在 `MINIMAX-DESIGN.md`
+
+同一屏在 Design 那一侧只有**四段**（① 会话素材 ② 会话提交 ③ 远端执行 ④ 产物回传），因为 Design 没有 attempt
+台账、没有托管启动段、也没有「入库」信号：段边界由 `ctl.design_attempt()` 从 `http.request` 现推，
+判据集中在 `ctl.design_stage_state()`（`design_stage_lines` / `design_stage_json` / `snapshot --json` 的
+`design_stage` 块同源）。占位词汇与上面五段**同一套**，两屏的条形起点与说明列起点都在第 12/48 格
+（`SEG_TAIL` 按显示宽度补，不按字符数）。③ 的终点是**第一个 `/view`**、④ 用 `/view` 的 `durationMs` 求和，
+预算是内置经验（`budget_source="builtin"`）；措辞只说「产物已回传」，不替 Design 宣布交付。
+完整判据与未做的 `[帧]`/`[账]` 两档见 `docs/MINIMAX-DESIGN.md` §2，开发前的原型在 `docs/Design-TUI-PROTOTYPE.html`。
 
 ### 8.7 MiniMax Design —— 已单独立档
 
@@ -1299,7 +1312,7 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
   PgUp/PgDn 滚。别退回「放不下就不画且不吭声」。
 - **主屏那一屏要回答的是「卡在哪一段」**（§8.6.1）：五段边界与判定只在 `stage_state()` 一处，
   `stage_lines()` 只排版、`stage_json()` 只序列化，所以 TUI、`d` 明细页和 `snapshot --json` 的 `stage` 块必然同结论；
-  `explain` **不**再叠第二套段判定（它已有自己的根因证据链，两处判定迟早对不上）。条形 = 已用 ÷ 预算，不是完成度。
+  `explain` **不**再叠第二套段判定（它已有自己的根因证据链，两处判定迟早对不上）。条形 = 已用 ÷ 该段 p50 预算（填满 = 到 p50，整条 `▓` = 已超 p50），不是完成度；原型屏在 `docs/LibTV-TUI-PROTOTYPE.html`。
 - **③ 段的活性只认远端推过来的帧**：`remote.progress`/`remote.executing` 新鲜 = 在跑；`remote.status` 的
   `queue_remaining>0` = 在排队（卡的是别人占着这张卡）；两者都没有才轮到手抖的间接证据（shim 心跳失联 /
   `history_polls` 增速）。⚠️ `http.request` 是主进程打到 shim 本地 `/history`，早期版本把它算进活性，

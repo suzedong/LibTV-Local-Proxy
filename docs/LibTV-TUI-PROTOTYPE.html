@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>TUI 原型：一次生成的「卡在哪」视图</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#232a33; --fg:#c9d1d9; --dim:#8b949e;
+    --ok:#3fb950; --warn:#d29922; --err:#f85149; --info:#58a6ff; --acc:#a5d6ff;
+    --mono:ui-monospace,SFMono-Regular,Menlo,"PingFang SC","Microsoft YaHei",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 var(--mono);
+       padding:28px 22px 80px}
+  h1{font-size:20px;margin:0 0 6px}
+  h2{font-size:15px;margin:26px 0 8px;color:var(--acc)}
+  p{margin:6px 0;color:var(--dim);max-width:110ch}
+  code{background:#1c2128;padding:1px 4px;border-radius:3px;color:#e6edf3}
+  .wrap{max-width:1180px;margin:0 auto}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:18px 0 12px}
+  .tabs button{font:13px var(--mono);background:var(--panel);color:var(--dim);
+    border:1px solid var(--line);padding:7px 12px;border-radius:6px;cursor:pointer}
+  .tabs button.on{color:#0d1117;background:var(--acc);border-color:var(--acc);font-weight:600}
+  .specbox{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+    padding:14px 18px;white-space:normal;font-size:13.5px;line-height:1.7}
+  .specbox p{max-width:none}
+  .term{background:#010409;border:1px solid var(--line);border-radius:8px;padding:12px 14px;
+    overflow-x:auto;white-space:pre;font-size:12.5px;line-height:1.45}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
+  .info{color:var(--info)} .dim{color:#6e7681} .acc{color:var(--acc)} .hi{color:#ffdf5d}
+  .bar{color:#1f6feb} .bar0{color:#30363d}
+  table{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+  th{background:var(--panel);color:var(--acc);font-weight:600}
+  td.k{color:#e6edf3} td.s{color:var(--dim)}
+  .have{color:var(--ok)} .new{color:var(--warn)} .bad{color:var(--err)}
+  .ctl{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0 12px}
+  .ctl input[type=range]{flex:1;min-width:240px}
+  .ctl span{font-size:12.5px;color:var(--dim)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+    padding:12px 14px;margin:10px 0}
+  .card h3{margin:0 0 6px;font-size:14px;color:#e6edf3}
+  .note{border-left:3px solid var(--info);padding-left:10px;color:var(--dim)}
+  .q{border-left:3px solid var(--warn);padding-left:10px}
+  .foot{margin-top:26px;color:#6e7681;font-size:12px}
+</style>
+</head>
+<body><div class="wrap">
+
+<h1>TUI 原型 —— 把「一次生成为什么还没完」变成一眼能读的东西</h1>
+<p>目标：TUI 给人看「现在在哪个环节、这环节已经多久、这正常吗、该怪谁」；时间线降级为 AI/钻取用的证据。
+下面每一屏都是终端等比渲染（92 列），所有数字都来自仓库里的真实数据（attempt #33 与其同类 33 次台账、
+<code>h3-shim.log</code> 事件流），只有异常场景的触发条件是构造的。</p>
+
+<div class="note"><p><b>这是开发前的原型（2026-12-30），不是 as-built 规格。</b>最终实现的判据、事件名与预算在
+<code>docs/LibTV-DESIGN.md §8.6.1</code>；代码：判据只在 <code>ctl.py stage_state()</code> 一处、
+<code>stage_lines()</code> 只排版、<code>stage_json()</code> 只序列化，远端进度的两条只读证据在
+<code>runtime/shim.py</code> 的 <code>_ws_note()</code> / <code>_progress_probe()</code>。
+原型里有三处被实现改掉了，看下面的屏时按这版校准：</p>
+<p>① 「排队 vs 在跑」<b>没有</b>用 <code>GET /queue</code>（它的响应带整张 prompt 图，MiB 级，而主进程每 ~2 s 已经在打
+<code>/history</code>）——用的是 ComfyUI 在 <code>/ws</code> 上推的 <code>status</code> 帧里的 <code>queue_remaining</code>，
+加上提交后 shim 自开的一条只读 <code>/ws</code> 探针（LibTV 自己的 <code>/ws</code> 十几秒就关）。</p>
+<p>② ③ 段的 p50/p90 <b>不写死</b> 157s/554s，而是同类 cohort（<code>edition·capability·turbo</code>）的<b>全程</b>分布
+减去静态段实测和（<code>SEG_STATIC</code> ≈ 7.3s）——写死会在 lite/full、Turbo/standard 之间立刻失真。</p>
+<p>③ 超时<b>不因</b>「p90×1.5」直接判 ERR：两侧失败码（<code>SEG_FAIL_CODES</code> / <code>MAIN_FAIL_CODES</code>）优先于一切，
+过了同类 p90 只到 WARN；ERR 留给「我方 runtime 失联」（shim 心跳 &gt; 3 个周期）这类能指责任方的判据。</p>
+<p>④ 条形口径与原型一致：12 格 = 该段 p50 刻度，到 p50 满格（<code>█</code>），超过 p50 整条转 <code>▓</code>，
+再超同类 p90 转 WARN —— 不是完成度。① 段没有起点时画 <code>─</code>（复用已在跑的 runtime），不假装 0 秒。</p></div>
+
+<div class="tabs" id="tabs"></div>
+<div class="ctl" id="ctl"></div>
+<div class="term" id="scr"></div>
+
+<div id="body"></div>
+
+<div class="foot">原型不进仓库；确认后改 <code>ctl.py</code> 的 <code>screen()/render()</code>（观察层），
+唯一可能碰运行体的是 <code>runtime/shim.py</code> 里那条 <code>remote.progress</code>。</div>
+
+<script>
+// ── attempt #33 真时间轴（t 相对台账 createdAtMs=14:55:24.306，单位秒）───────────
+const E=[
+[0.225,"start",{pid:91314,cluster:"3 实例",policy:"vram_free"}],
+[0.226,"nodes.cache_invalid",{reason:"fingerprint"}],
+[2.941,"nodes.fetched",{count:1403,source:"upstream"}],
+[2.947,"attestation.built",{port:53904,bytes:31201}],
+[2.948,"attestation.sent",{via:"fd3"}],
+[3.829,"route.selected",{up:"10.203.3.52:8001",reason:"graph",queued:0}],
+[3.832,"ws.routed",{client:"c58d02ec"}],
+[4.272,"prompt.submitted",{pid:"d15fb5c7",status:200,up:"10.203.3.52:8001"}],
+[4.282,"main:first-progress",{}],
+[20.728,"ws.closed",{label:"up->client"}],
+[20.732,"main:listener-ended",{}],
+[32.95,"hb",{polls:13}],
+[62.95,"hb",{polls:26}],
+[92.96,"hb",{polls:39}],
+[122.96,"hb",{polls:52}],
+[152.97,"hb",{polls:65}],
+[182.98,"hb",{polls:78}],
+[196.948,"history.normalized",{bytes:171}],
+[199.66,"output.backfilled",{bytes:2601884,sha:"a2cc5c1f"}],
+[200.979,"ledger:deliveredAtMs",{}],
+[201.519,"main:memory-released",{phase:"succeeded"}],
+[212.98,"hb",{polls:85,backfilled:1}],
+];
+// 同类 cohort（全部 33 份台账 createdAtMs→deliveredAtMs 实测）
+const COHORT={ "lite t2v turbo":{n:15,min:62,p50:161,p90:215,max:228},
+               "full t2v turbo":{n:1,min:332,p50:332,p90:332,max:332},
+               "full t2v ":      {n:2,min:473,p50:473,p90:474,max:474},
+               "lite r2v turbo": {n:6,min:109,p50:171,p90:355,max:357} };
+// 每段历史分布（shim 日志里 13 个会话的 start→attestation.sent→prompt.submitted→
+// history.normalized→output.backfilled 配对实测）
+const SEG={s1:{p50:2.2,max:3.6},s2:{p50:1.0,max:4.1},s3:{p50:157,max:554},
+           s4:{p50:2.8,max:11.0},s5:{p50:1.3,max:1.3}};
+const W=92;
+const s=x=>String(x), pad=(x,n)=>{const t=s(x);return t+" ".repeat(Math.max(0,n-cells(t.replace(/«\/?\w+»/g,""))));};
+function cells(t){let c=0;for(const ch of t){c+=/[\u2e80-\u9fff\uff00-\uffef▓░█⏳✓✗⚠·—↕⇄]/.test(ch)?2:1;}return c;}
+function cut(t,n){let c=0,o="",i=0;
+  while(i<t.length){
+    const m=/^«\/?\w+»/.exec(t.slice(i));          // 着色标记不算宽度
+    if(m){o+=m[0];i+=m[0].length;continue;}
+    const ch=t[i];c+=/[\u2e80-\u9fff\uff00-\uffef▓░█⏳✓✗⚠·—↕⇄]/.test(ch)?2:1;
+    if(c>n)break;o+=ch;i++;
+  }
+  return o;}
+// 行内着色用 «cls»…«/cls» 标记，先转义再替换成 span，别把 markup 直接当文本
+function H(rows){return rows.map(([y,c])=>{
+  let t=cut(y,W);
+  t=esc(t).replace(/«(\w+)»([\s\S]*?)«\/\1»/g,(m,cl,b)=>`<span class="${cl}">${b}</span>`);
+  return c?`<span class="${c}">${t}</span>`:t;}).join("\n");}
+const esc=t=>t.replace(/[&<>]/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[m]));
+function gbar(cur,el,exp){ // 12 格：段内进度按历史 p50 当刻度（到 p50 就是满格）
+  const n=12, f=Math.max(0,Math.min(n,Math.round(n*el/exp)));
+  return `«bar»${"█".repeat(f)}«/bar»«bar0»${"░".repeat(n-f)}«/bar0»`;
+}
+function clock(t){const d=new Date(1767077724306+t*1000);
+  return d.toLocaleTimeString("en-GB",{hour12:false})+"."+String(Math.round(t%1*1000)).padStart(3,"0").slice(0,3);}
+
+// ── 屏 1：今天的 TUI 在「第 2 分钟」看到什么（真日志行，未加工）─────────────────
+function screenNow(){
+  const out=[];
+  out.push(["LibTV ↔ 局域网 4090 · 12-30 14:58:39                体检 0 ERR 1 WARN",""]);
+  out.push(["─".repeat(W),""]);
+  out.push(["三盏灯",""]);
+  out.push(["  补丁副本 ✓   shim 心跳 ✓   proxy 心跳 ✓",""]);
+  out.push([" ✓ 当前承载补丁的副本  /tmp/LibTV-T.app（gen 6）",""]);
+  out.push([" ✓ 受管 shim          pid 91314 · 端口 53904 · policy=vram_free",""]);
+  out.push([" ✓ 通路 2 转发器       8188/8189/8190 → 8000/8001/8002",""]);
+  out.push([" ✓ shim 心跳    pid 91314   12s 前   req=79 polls=78 backfilled=0 err=0","ok"]);
+  out.push([" ✓ proxy 心跳   pid 41902   41s 前  conn=4 ↓184320B err=0 up=1734s","ok"]);
+  out.push(["远端（只读 /system_stats）",""]);
+  out.push([" 8000  0.49.3  ██████░░░░░░░░   9.2/24.0 GB  ⚠ 吃紧",""]);
+  out.push([" 8001  0.49.3  ██████████████  22.9/24.0 GB",""]);
+  out.push([" 8002  0.49.3  ██████████████  22.9/24.0 GB",""]);
+  out.push(["─".repeat(W),""]);
+  out.push(["时间线（30m · shim+main · 可见 118 / 显示 10）",""]);
+  const rows=[
+   "14:58:23.487 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:25.733 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:27.283 info  shim  heartbeat        {\"requests\": 79, \"history_polls\": 78, \"backfilled\": 0…",
+   "14:58:27.951 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:30.153 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:32.351 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:34.553 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:36.825 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:39.033 info  shim  http.request     {\"method\": \"GET\", \"path\": \"history\", \"status\": 200, …",
+   "14:58:39.033 info  shim  heartbeat        {\"requests\": 79, \"history_polls\": 78, \"backfilled\": 0…",
+  ];
+  rows.forEach((r,i)=>out.push([pad(" "+(i+1)+" ",4)+cut(r,W-4),"dim"]));
+  out.push(["─".repeat(W),""]);
+  out.push(["✓ 体检 0 ERR / 0 WARN · 窗口 0 ERR / 0 WARN · ⚠ 1 个 running —— 别 pkill shim","ok"]);
+  return {lines:out,title:"attempt #33 已跑 195 s（全程 201 s）——这一屏告诉了你什么？"};
+}
+
+// ── 屏 2：新设计，同一 attempt 在同一时刻 ───────────────────────────────────────
+function segs(t){
+  const b={s1:2.948,s2:4.272,s3:196.948,s4:199.66,s5:200.979};
+  const keys=["s1","s2","s3","s4","s5"], r={};
+  keys.forEach((k,i)=>{
+    const a=i?b[keys[i-1]]:0, end=b[k];
+    if(t>=end) r[k]={s:"done",el:end-a};
+    else if(t>=a) r[k]={s:"cur",el:t-a};
+    else r[k]={s:"wait",el:0};
+  });
+  return r;
+}
+// 真实 TUI 直接数 http.request(path=history) 事件；这里用心跳累计值插值当替身
+function pollsAt(t){
+  const hb=E.filter(e=>e[1]==="hb"&&e[2].polls!=null).map(e=>({t:e[0],polls:e[2].polls}));
+  let prev={t:4.27,polls:0}, last=null;
+  for(const h of hb){ if(h.t>t) break; prev=h; last=h; }
+  const nx=hb.find(h=>h.t>t)||prev;
+  const f=nx.t>prev.t?(t-prev.t)/(nx.t-prev.t):0;
+  return {polls:Math.max(0,Math.round(prev.polls+(nx.polls-prev.polls)*f)), hbAt:last?last.t:null};
+}
+const NAME={s1:"① 托管启动",s2:"② 选路提交",s3:"③ 远端执行",
+            s4:"④ 产物回传",s5:"⑤ 交付入库"};
+function screenNew(t){
+  const r=segs(t), o=[], ck=Object.keys(r).find(k=>r[k].s==="cur");
+  const ch="lite t2v turbo", co=COHORT[ch], p=pollsAt(t);
+  o.push(["LibTV ↔ 局域网 4090 · "+clock(t).slice(0,8)+"                体检 0 ERR 1 WARN",""]);
+  o.push(["─".repeat(W),""]);
+  if(ck){
+    o.push([pad("生成中 #33  lite t2v turbo · 736p/5s · → :8001",54)+"已 "+fmt(t),"hi"]);
+    const cell=(lab,k)=>{const v=r[k];const tag=v.s==="done"?"✓":v.s==="cur"?"⏳":"·";
+      return `${tag} ${lab} ${v.s==="wait"?"—":fmt(v.el)}`;};
+    o.push(["  "+["托管","选路","远端","回传","交付"].map((l,i)=>cell(l,"s"+(i+1))).join("   "),""]);
+    const el=r[ck].el, exp=ck==="s3"?co.p50:SEG[ck].p50;
+    o.push([" "+pad(NAME[ck],26)+gbar(1,el,exp)+" 已 "+fmt(el)
+      +(ck==="s3"?`   同类 p50 ${co.p50}s · p90 ${co.p90}s`:`   该段 p50 ${SEG[ck].p50}s · max ${SEG[ck].max}s`),
+      el>exp?"warn":""]);
+    o.push([pad(`同类 ${ch}  n=${co.n}:  min ${co.min}s · p50 ${co.p50}s · p90 ${co.p90}s · max ${co.max}s`,W),"dim"]);
+    // ── 判断行：随段变，且给「下一步按哪个键」──
+    if(ck==="s1"){
+      o.push([" 判断：主进程刚把 shim 拉起来，正在起服务 / 取节点表（预算 5s）","ok"]);
+      o.push(["  · 节点缓存 "+(t<2.941?"失效，正在 /object_info 全量拉（1403 节点）":"命中")+" · 还没 attestation",""]);
+    }else if(ck==="s2"){
+      o.push([" 判断：已放行，正在选实例并交单（预算 10s）","ok"]);
+      o.push(["  · 选路 reason=graph → :8001（同流同卡命中，queued=0）· 挑战/签名链正常",""]);
+    }else if(ck==="s3"){
+      const over=el>co.p90;
+      o.push([" 判断："+(over?"③ 已超同类 p90 —— 需要看远端":"远端在跑，我方链路正常 —— 不是卡住"),over?"err":"ok"]);
+      o.push(["  · shim 活着：心跳 "+(p.hbAt!=null?fmt(t-p.hbAt)+" 前":"30s 周期未到首条")
+        +" · /history 轮询 "+p.polls+" 次（≈2.3 次/s）· 上游错误 0",""]);
+      o.push(["  · 远端 :8001：queue_running 含本 prompt d15fb5c7 · 前面没有别人的 job（只读 /queue）",""]);
+      o.push(["  · «warn»盲点：这段内部的权重加载 / 采样 N/M 无信号（主进程 WS 进度 20.7s 就断了）«/warn»",""]);
+    }else if(ck==="s4"){
+      o.push([" 判断：远端已 completed，正在 /view 分块下载 + 原子落盘（预算 60s）",el>60?"warn":"ok"]);
+      o.push(["  · ④ 段内只有起点和终点两个事件，字节进度要 shim 每 1 MiB 补一条才看得见","dim"]);
+    }else{
+      o.push([" 判断：产物已落盘，主进程正在复制进项目 resources（预算 15s）",el>15?"warn":"ok"]);
+      o.push(["  · 台账 phase=succeeded 后 deliveredAtMs 还会晚几秒 —— 「终态」≠「已交付」","dim"]);
+    }
+  } else {
+    o.push(["没有 attempt 在飞 · 最近一次事后复盘","hi"]);
+    o.push([" #33 ✓ succeeded 全程 3m21s = 托管 2.9 · 选路 1.3 · 远端 3m13 · 回传 2.7 · 交付 1.3 s",""]);
+    o.push(["   ↑ 95.9% 的时间在第③段；①②④⑤ 合计 8.2s，从来不是瓶颈","dim"]);
+    o.push([` 同类 ${ch} n=${co.n}: min ${co.min}s · p50 ${co.p50}s · p90 ${co.p90}s —— 本次 ${fmt(201)} 在 p90 内`,"ok"]);
+  }
+  o.push(["─".repeat(W),""]);
+  o.push(["三盏灯  补丁副本 ✓  shim 心跳 ✓  proxy 心跳 ✓  · 远端 8000/8001/8002 全活（全量按 d）","ok"]);
+  o.push(["─".repeat(W),""]);
+  o.push(["时间线（30m · shim+main · 已折叠 history 轮询 "+p.polls+" 条，按 n 展开）","dim"]);
+  const keep=[["14:55:24.531 info  shim   start              pid=91314 policy=vram_free cluster=3",0.225],
+    ["14:55:27.247 info  shim   attestation.sent   fd3 · port 53904 · nodes 1403",2.948],
+    ["14:55:28.578 info  shim   prompt.submitted   pid=d15fb5c7 status=200 → :8001",4.272],
+    ["14:55:45.038 info  shim   ws.closed          之后主进程不再有远端进度",20.728],
+    ["14:58:41.254 info  shim   history.normalized dropped=[id,metadata] bytes=171",196.948],
+    ["14:58:43.966 info  shim   output.backfilled  2601884B sha=a2cc5c1f → :8001",199.66]];
+  keep.filter(x=>x[1]<=t).slice(-6).reverse().forEach((x,i)=>o.push([" "+pad(i+1,3)+x[0],"dim"]));
+  o.push(["─".repeat(W),""]);
+  o.push(ck?["✓ 体检 0 ERR / 1 WARN · #33 running "+fmt(t)+" —— 有 running 时别 pkill shim / 别 --deploy","ok"]
+           :["✓ 体检 0 ERR / 1 WARN · 没有 running —— 可以 build --deploy / rollback","ok"]);
+  return {lines:o,title:"同一时刻的新 TUI（阶段条 + 判断 + 折叠轮询）"};
+}
+const fmt=x=>x<60?x.toFixed(1)+"s":Math.floor(x/60)+"m"+String(Math.round(x%60)).padStart(2,"0")+"s";
+
+// ── 异常场景（构造条件，用来确认判据文案）───────────────────────────────────────
+function stuck(kind,t){
+  const o=[];
+  const head=v=>{o.push(["LibTV ↔ 局域网 4090 · 12-30 "+v+"              体检 "+(kind==="shim"?"1 ERR":"0 ERR")+" 2 WARN",""]);
+    o.push(["─".repeat(W),""]);};
+  if(kind==="remote"){
+    head("15:07:12");
+    o.push(["生成中 #34  lite t2v turbo · 736p/5s · → :8000          已 11m22s","hi"]);
+    o.push([" ✓ 托管 2.8s    ✓ 选路 1.1s    ⏳ 远端 11m18s    · 回传 —    · 交付 —",""]);
+    o.push([" "+pad(NAME.s3,26)+gbar(1,678,COHORT["lite t2v turbo"].p50)+" 已 11m18s   同类 p50 161s · p90 215s","err"]);
+    o.push([" 判断：③ 已超同类 p90 的 3.1 倍 —— 需要人介入","err"]);
+    o.push(["  · shim 活着：心跳 6s 前 · /history 轮询 297 次（2.3 次/s）· 上游错误 0",""]);
+    o.push(["  · 远端 :8000：queue_running 是别人的 job，queue_pending 里没有本 prompt","warn"]);
+    o.push(["    ⇒ 不是排队，是我们这个 job 已从远端消失（远端 comfy 被重启/被杀？）","warn"]);
+    o.push(["  · 下一步：ctl tail --attempt 34 --src shim ｜ ctl explain ｜ 远端只看 /system_stats","dim"]);
+  }else if(kind==="shim"){
+    head("15:07:12");
+    o.push(["生成中 #34  lite t2v turbo · 736p/5s · → :8000           已 6m40s","hi"]);
+    o.push([" ✓ 托管 2.8s    ✓ 选路 1.1s    ⏳ 远端 6m36s     · 回传 —    · 交付 —",""]);
+    o.push([" "+pad(NAME.s3,26)+"? 无信号 —— 我方失联，条形画不出来","err"]);
+    o.push([" 判断：shim 最后一条心跳 3m30s 前（>3×30s）· 期间 0 次 /history 轮询","err"]);
+    o.push(["  · 台账仍写 phase=running、progress 停在 6%/encoding（6.7s 处）→ 不可信","warn"]);
+    o.push(["  · 三种可能：shim 被杀 / 主进程 WS 断开后停止轮询 / 本机网络出去不通",""]);
+    o.push(["  · 下一步：ctl status（进程与端口）→ ctl doctor → ctl explain","dim"]);
+    o.push(["  · ⚠ 有 running 时别 pkill shim；先确认台账终态","warn"]);
+  }else{
+    head("14:59:52");
+    o.push(["生成中 #34  full r2v · 736p/5s · → :8001                已 8m11s","hi"]);
+    o.push([" ✓ 托管 2.7s    ✓ 选路 1.0s    ✓ 远端 7m04s     ⏳ 回传 24.1s   · 交付 —",""]);
+    o.push([" "+pad(NAME.s4,26)+gbar(1,24.1,SEG.s4.p50)+" 已 24.1s   该段 p50 2.8s · max 11.0s","warn"]);
+    o.push([" 判断：远端已 completed，卡在「/view 分块下载 + 原子落盘」这一段","warn"]);
+    o.push(["  · ④ 段内无字节事件：起点在、终点没来 → 只能给「已 24.1s / 该段 max 11.0s」","dim"]);
+    o.push(["  · 这条链路的吞吐只该看 MiB 级响应：/view、/object_info","dim"]);
+    o.push(["  · 若 sidecar 指到公网口（121.17.49.99）→ 大响应实测慢 2 倍，改局域网口","dim"]);
+    o.push(["  · 未超过 120s 预算 → 先等；超了才判 ERR（0600 临时文件、fsync 后才 replace）",""]);
+  }
+  o.push(["─".repeat(W),""]);
+  o.push(["三盏灯  补丁副本 ✓  shim 心跳 "+(kind==="shim"?"✗ 3m30s 前":"✓")
+    +"  proxy 心跳 ✓  · 远端三台全活（全量按 d）",kind==="shim"?"err":"ok"]);
+  o.push(["─".repeat(W),""]);
+  o.push(["时间线（30m · shim+main · 已折叠 history 轮询 "+{remote:"297",shim:"0",fetch:"212"}[kind]+" 条，按 n 展开）","dim"]);
+  const rowsBy={
+    remote:["15:06:52 info  shim   heartbeat        polls=297 err=0 backfilled=0",
+            "14:55:52 info  shim   prompt.submitted pid=7ba1e0c2 status=200 → :8000",
+            "14:55:49 info  shim   route.selected   :8000 reason=graph queued=3"],
+    shim:["15:03:42 info  shim   heartbeat        polls=88 err=0 backfilled=0",
+          "14:55:52 info  shim   prompt.submitted pid=7ba1e0c2 status=200 → :8000",
+          "15:07:10 warn  main   h3-shim-stdout   （stderr 被主进程吞进 main*.log）"],
+    fetch:["14:59:52 info  shim   heartbeat        polls=212 err=0 backfilled=0",
+           "14:59:48 info  shim   history.normalized dropped=[id,metadata]",
+           "14:52:44 info  shim   prompt.submitted pid=3c90a1f7 status=200 → :8001"],
+  }[kind];
+  rowsBy.forEach((x,i)=>o.push([" "+pad(i+1,3)+x,"dim"]));
+  o.push(["─".repeat(W),""]);
+  o.push([kind==="remote"?"⚠ 体检 0 ERR / 2 WARN · #34 running 682s（同类 p90 215s）—— 别 pkill shim"
+    :kind==="shim"?"✗ 体检 1 ERR / 2 WARN · #34 台账仍 running 但 shim 3m30s 无心跳 —— 先 ctl status"
+    :"⚠ 体检 0 ERR / 2 WARN · #34 running 491s · ④ 已 24s（历史 max 11s）—— 别 pkill shim",
+    kind==="shim"?"err":"warn"]);
+  return {lines:o,title:kind==="remote"?"卡在③但责任在远端":kind==="shim"?"卡在③但我方失联":"卡在④产物回传"};
+}
+
+// ── 渲染 ────────────────────────────────────────────────────────────────────────
+const TABS=[
+ {k:"now",n:"① 现状：第 2 分钟你在看什么"},
+ {k:"live",n:"② 新设计：阶段条（#33 真时间轴可回放）"},
+ {k:"remote",n:"③ 异常：远端丢 job"},
+ {k:"shim",n:"④ 异常：shim 失联"},
+ {k:"fetch",n:"⑤ 异常：产物回传慢"},
+ {k:"spec",n:"⑥ 数据来源 / 判据 / 要改什么"},
+];
+let tab="now",T=153,playing=false;
+const el=document.getElementById("scr"),tc=document.getElementById("tabs"),cc=document.getElementById("ctl");
+function draw(){
+  let sc;
+  el.className="term";
+  if(tab==="now")sc=screenNow();
+  else if(tab==="live")sc=screenNew(T);
+  else if(tab==="spec"){el.className="specbox";el.innerHTML=spec();cc.innerHTML="";tcAct();return;}
+  else sc=stuck(tab,T);
+  el.innerHTML=H(sc.lines);
+  cc.innerHTML=(tab==="live")?`<span>t = ${fmt(T)}（台账 createdAt 起算，全程 201s）</span>
+    <input type="range" min="0" max="215" step="1" value="${T}" id="rg">
+    <button id="pl">${playing?"⏸ 暂停":"▶ 播放"}</button>
+    <span>关键刻度：3s 托管完 · 4s 提交 · 21s WS 断 · 197s 完成 · 200s 交付</span>`:"";
+  if(tab==="live"){document.getElementById("rg").oninput=e=>{T=+e.target.value;draw();};
+    document.getElementById("pl").onclick=()=>{playing=!playing;draw();};}
+  tcAct();
+}
+function tcAct(){[...tc.children].forEach(b=>b.classList.toggle("on",b.dataset.k===tab));}
+tc.innerHTML=TABS.map(t=>`<button data-k="${t.k}">${t.n}</button>`).join("");
+[...tc.children].forEach(b=>b.onclick=()=>{tab=b.dataset.k;playing=false;draw();});
+setInterval(()=>{if(playing){T=T>=215?0:T+2;draw();}},260);
+
+function spec(){return `
+<div class="note"><p><b>条形不是「完成度」</b>，是「已用时 ÷ 历史 p50」：12 格 = p50，画满就是「和同类中位数一样久」，
+溢出不画格但转 WARN/ERR。③ 段用同类 cohort 的 p50/p90（按 edition·capability·turbo），①②④⑤ 用该段自己的历史 p50/max。
+这样在「跑 3 分钟」这种常态里，人只需要看一件事：<b>当前段的已用时和它的历史区间比，是不是过头了</b>。</p></div>
+
+<h2>阶段怎么切（切分依据 = 已有事件，不新增判据）</h2>
+<table><tr><th>段</th><th>边界（事件）</th><th>历史分布（13 次配对实测）</th><th>谁的责任</th></tr>
+<tr><td class="k">① 托管启动</td><td>台账 createdAt → <code>start</code>/<code>bootstrap</code>/<code>nodes.*</code> → <code>attestation.sent</code></td><td>p50 2.2s · max 3.6s（节点缓存失效时多一次 /object_info）</td><td>LibTV 主进程 spawn + shim 起服务</td></tr>
+<tr><td class="k">② 选路与提交</td><td><code>attestation.sent</code> → <code>route.selected</code>/<code>ws.routed</code> → <code>prompt.submitted status=200</code></td><td>p50 1.0s · max 4.1s</td><td>shim 亲和选路 + 上游收单</td></tr>
+<tr><td class="k">③ 远端执行</td><td><code>prompt.submitted</code> → <code>history.normalized</code>（远端 completed）</td><td>p50 157s · max 554s —— <b>占全程 95%+</b></td><td>远端集群（排队 + 模型加载 + 采样 + 编码）</td></tr>
+<tr><td class="k">④ 产物回传</td><td><code>history.normalized</code> → <code>output.backfilled</code></td><td>p50 2.8s · max 11.0s（2.6 MB，1 MiB 分块 + fsync + replace）</td><td>shim 落盘</td></tr>
+<tr><td class="k">⑤ 交付入库</td><td><code>output.backfilled</code> → 台账 <code>deliveredAtMs</code> / main <code>h3-runtime-memory-released</code></td><td>#33 实测 1.3s</td><td>主进程复制到项目 resources</td></tr></table>
+
+<h2>「卡住」怎么判（每条都可从现有数据算，别靠回忆）</h2>
+<table><tr><th>判据</th><th>来源</th><th>状态</th></tr>
+<tr><td>段是否跨过边界</td><td>shim 事件 + 台账 createdAtMs/deliveredAtMs</td><td class="have">已有</td></tr>
+<tr><td>shim 活着：心跳 ≤3×30s；③ 段内 <code>history_polls</code> 增速 &gt; 0</td><td>shim <code>heartbeat</code>（requests / history_polls / backfilled / upstream_errors）</td><td class="have">已有</td></tr>
+<tr><td>③ 段超时：对同类 cohort 的 p50/p90 比（p50 当刻度）；<b>实现改为</b>过 p90 只 WARN，ERR 由失败码与「我方失联」给</td><td>台账按 (edition, capability, turbo) 聚合<b>全程</b> span，减 <code>SEG_STATIC</code> ≈ 7.3s</td><td class="have">已实现</td></tr>
+<tr><td>①②④⑤ 段超时：静态预算（p50×3，且 ④≤60s WARN / 120s ERR）；<b>实现改为</b>实测 p50/max 常量（⑤ max 放宽到 8s）</td><td><code>SEG_BUDGET</code>：① 2.2/3.6 · ② 1.0/4.1 · ④ 2.8/11.0 · ⑤ 1.3/8.0</td><td class="have">已实现</td></tr>
+<tr><td>排队 vs 在跑：<b>实现改为</b> WS <code>status</code> 帧的 <code>queue_remaining</code> + 提交后自开的只读 <code>/ws</code> 探针，不轮询 <code>/queue</code></td><td>shim 顺路读主进程 <code>/ws</code>（<code>_ws_note</code>）与 <code>_progress_probe</code>；<code>queue_remaining</code> 随心跳带出</td><td class="have">已实现</td></tr>
+<tr><td>远端内部步骤（加载哪个权重 / 采样 N/M）：ComfyUI 在 /ws 上推 <code>progress</code>/<code>executing</code> 帧，shim 只读解帧、≥2s 节流</td><td>事件 <code>remote.progress</code>/<code>remote.executing</code>/<code>remote.status</code>/<code>remote.error</code>，计数进 <code>STATS</code> 由 30s 心跳带出</td><td class="have">已实现（生产待真跑证实远端是否推帧）</td></tr>
+<tr><td>④ 段内字节进度（已写 X/Y MiB）→ 新增 <code>output.fetch</code></td><td>词表现有只有 <code>output.backfilled</code>/<code>output.fetch_failed</code>/<code>output.backfill_error</code></td><td class="bad">未做：④ 实测 max 11s，不值得为它动运行体</td></tr>
+<tr><td class="bad">台账 lastProgressStage / lastProgressPercent 当进度用</td><td>实测 33 次全部停在 1–23s、6%（encoding）或 12%（sampling）；main 的「进度监听结束」在 20.7s —— 之后不再更新</td><td class="bad">禁用：③ 段内不显示它</td></tr>
+<tr><td>失败码在场：两侧 <code>h3-observation-failed</code> / <code>upstream.error</code> / <code>output.fetch_failed</code></td><td>main*.log 白名单 + shim 事件</td><td class="have">已有（smoke 在用）</td></tr></table>
+
+<h2>与现有 TUI 的关系（不推翻，只换位）</h2>
+<div class="card"><h3>保留</h3><p>三盏灯与远端显存条是「环境健康」，与「这次生成为什么慢」是两件事，都留。
+三盏灯在压缩成一行（点 d 看全量）。</p></div>
+<div class="card"><h3>降级</h3><p>时间线仍然在，但变成证据区：默认折叠 <code>http.request path=history</code>
+（现在它每 2.3s 一条，把 prompt/backfill/错误挤出整屏），标题给「已折叠 N 条」，按 n 展开；1-0 钻取不变。</p></div>
+<div class="card"><h3>新增</h3><p>主屏顶部一块「阶段条」：有 attempt 在飞就画实时条（①–⑤ + 每段耗时 + 当前段已多久 + 同类区间 + 一行判断 + 三条依据）；
+空闲就画最近一次的<b>事后复盘</b>一行（各段耗时 + 瓶颈在哪段）—— 空闲时也能看懂流程，这是「事后 3m21s 花在哪」的入口。</p>
+<p>一次只可能有一个 attempt 在飞（§11.2 没有并发入口）。若台账里出现 &gt;1 个 running（多副本共用 <code>local-h3</code> 会互相踩），
+阶段条就画多行并 WARN，不猜哪个是真的。</p></div>
+
+<h2>实现切口</h2>
+<table><tr><th>改动</th><th>位置</th><th>门禁</th></tr>
+<tr><td>阶段推断 + cohort/段预算聚合 + 判断文案</td><td><b>实际落地</b>：<code>ctl.py</code> 的 <code>stage_state()</code>（唯一判据）+ <code>stage_lines()</code>（排版）+ <code>stage_json()</code>（给 <code>snapshot --json</code> 的 <code>stage</code> 块）；<code>explain</code> 不叠第二套</td><td class="have">已做</td></tr>
+<tr><td>折叠 shim 轮询事件</td><td><code>ctl.py is_noise_event()</code>：<code>ws.forwarded</code> 全折，<code>http.request</code> 仅 path=history/system_stats 且 2xx 才折</td><td class="have">已做（<code>test_ctl_observability</code> 锁「边界与活性证据不许折」）</td></tr>
+<tr><td>③ 段内真实进度</td><td><code>runtime/shim.py</code>：<code>_ws_note()</code> 只读解帧 + <code>_progress_probe()</code> 自开只读 <code>/ws</code></td><td class="have">已做（<code>ctl build</code> + <code>install-service --force</code> 已部署）</td></tr>
+<tr><td>键位</td><td>不加新键：阶段条常驻主屏；<code>d</code> 明细页把每段的边界事件列出来（同一套判定，别写第二套）</td><td>—</td></tr></table>
+
+<h2>当时要你拍板的四件事（已定，实现按这个走）</h2>
+<div class="q"><p>1) 五段的分法对不对？③ 里要不要拆「排队 / 加载 / 采样 / 编码」子段。
+<b>定了</b>：五段不拆子段；③ 内部用一行活性证据（采样 N/M、节点、queue_remaining）替代子段，
+证据走只读旁路而非新增轮询。</p></div>
+<div class="q"><p>2) cohort 样本量小（n=1~15）。<b>定了</b>：同类样本不足时那行写「同类样本不足」，
+段边界与失败码照给，只有 ③ 的超时告警降级为不定基线（不硬套全局 p50）。</p></div>
+<div class="q"><p>3) 空闲态要不要「事后复盘」一行。<b>定了：要</b>——已交付那屏现在写
+「已交付：全程 3m21s vs 同类 2m41s（1m02s~3m48s，n=15）；大头在 ③ 远端执行」。</p></div>
+<div class="q"><p>4) 折叠轮询后时间线只剩 6–8 条够不够。<b>定了</b>：够，前提是折叠只折
+<code>ws.forwarded</code> 与 history/system_stats 的 2xx 轮询；<code>prompt.submitted</code>、<code>remote.progress</code>
+这类段边界与活性证据不许折（有测试锁）。要全量就按 n 展开或 <code>tail --attempt</code>。</p></div>
+`;}
+draw();
+</script>
+</div></body></html>

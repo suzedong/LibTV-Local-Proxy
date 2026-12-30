@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>原型：Design 通路在 TUI 里怎么看</title>
+<style>
+:root{
+  --bg:#0d1014; --panel:#141a21; --panel2:#1a2230; --edge:#232c38; --edge2:#303c4c;
+  --ink:#e9eff6; --muted:#a7b4c4; --dim:#7b8899;
+  --ok:#3fd39a; --warn:#f2c14e; --err:#ff6b6b; --info:#63a9ff; --accent:#8de6ff;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.68 var(--sans);-webkit-font-smoothing:antialiased}
+.wrap{max-width:1120px;margin:0 auto;padding:40px 22px 78px}
+header{border-bottom:1px solid var(--edge);padding-bottom:22px;margin-bottom:32px}
+h1{font-size:26px;line-height:1.35;margin:9px 0 6px;letter-spacing:-.01em}
+.lede{color:var(--muted);max-width:78ch;margin:0}
+h2{font-size:18px;margin:44px 0 12px;padding-top:20px;border-top:1px solid var(--edge);letter-spacing:-.005em}
+h2:first-of-type{border-top:0;padding-top:0}
+h3{font-size:15.5px;margin:26px 0 8px;color:var(--accent);font-weight:650}
+p{margin:9px 0;max-width:82ch}
+ul{margin:9px 0;padding-left:21px;max-width:82ch}
+li{margin:5px 0}
+code,kbd{font-family:var(--mono);font-size:12.8px;background:var(--panel2);border:1px solid var(--edge);border-radius:4px;padding:1px 5px}
+.kicker{color:var(--accent);font:650 11.5px var(--mono);letter-spacing:.13em;text-transform:uppercase}
+.tag{display:inline-block;font:650 11.5px var(--mono);letter-spacing:.06em;padding:2px 8px;border-radius:4px;border:1px solid var(--edge2);color:var(--dim);margin-right:6px}
+.tag.ok{color:var(--ok);border-color:#1d5b45}
+.tag.warn{color:var(--warn);border-color:#6a5320}
+.tag.err{color:var(--err);border-color:#6e2f2f}
+.tag.info{color:var(--info);border-color:#2c4d70}
+.tag.new{color:var(--accent);border-color:#2f6b7d}
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:13.8px}
+th,td{border:1px solid var(--edge);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--panel2);font:650 12.4px var(--mono);letter-spacing:.02em;color:var(--muted)}
+td.c{font-family:var(--mono);font-size:12.6px;white-space:nowrap}
+.note{border-left:3px solid var(--info);background:var(--panel);padding:12px 15px;margin:16px 0;color:var(--muted)}
+.note strong{color:var(--ink)}
+.legend{font-size:13px;color:var(--dim);margin:10px 0 0}
+.legend .tag{margin-right:4px}
+/* ---- mock terminal ---- */
+.screens{margin:14px 0 0;display:flex;gap:6px;flex-wrap:wrap}
+.screens button{font:600 12.6px var(--mono);color:var(--muted);background:var(--panel);border:1px solid var(--edge);
+  border-radius:6px;padding:7px 11px;cursor:pointer}
+.screens button[aria-selected="true"]{color:var(--ink);border-color:var(--accent);background:var(--panel2)}
+.term{border:1px solid var(--edge2);border-radius:8px;background:#0a0d11;overflow:hidden;margin-top:10px}
+.term .bar{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--edge);padding:8px 12px;
+  font:600 11.6px var(--mono);color:var(--dim);letter-spacing:.04em}
+.term .bar .dot{width:9px;height:9px;border-radius:50%;background:var(--edge2)}
+.term pre{margin:0;padding:14px 16px 16px;font-family:var(--mono);font-size:12.5px;line-height:1.62;color:#d5dfe9;
+  overflow-x:auto;white-space:pre}
+.term pre b{color:var(--ok);font-weight:700}
+.term pre i{color:var(--warn);font-style:normal;font-weight:700}
+.term pre u{color:var(--err);font-style:normal;font-weight:700}
+.term pre em{color:var(--accent);font-style:normal}
+.term pre s{color:var(--dim);text-decoration:none}
+.term pre k{color:#f79ecb;font-weight:700}
+.term .cap{border-top:1px solid var(--edge);padding:9px 14px;font-size:12.6px;color:var(--muted)}
+.term .cap b{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="kicker">原型 · Design 通路（127.0.0.1:18188）· 开发前的设计件（<span class="tag ok">现</span> 一档已落地）</div>
+  <h1>Design 那一屏现在只回答「反代活着吗」<br>这版要让它回答「这次生成为什么还没完」</h1>
+  <p class="lede">LibTV 的五段视图不覆盖 Design：判据吃的是 attempt 台账和 shim/main 事件，<code>design_only</code> 分支里 <code>stage</code> 直接是 <code>None</code>。
+  切到 Design 视图看到的是 <code>18188 是否响应 · managedBy · backend 版本 · 亲和计数 · 路由保存时间</code> ——
+  一屏「体检」，没有「这一次」。下面把它换成四段，并把 Design 与两条通路<b>不一样</b>的地方当成设计约束，而不是抄一遍。</p>
+  <div class="note"><strong>图例（这份原型的诚实标注）：</strong>每行证据都标它从哪来 ——
+    <span class="tag ok">现</span>现有 design 事件就能推；
+    <span class="tag info">帧</span>要把 ③ 段只读 WS 证据接进 <code>design_proxy</code>；
+    <span class="tag new">账</span>要 Design 侧自己落一份轻量台账才有历史分布。
+    三个屏会用满这三种，看完你就知道要付哪一档代价。</div>
+</header>
+
+<div class="note"><strong>as-built（2026-12-31）：</strong>这份原型是<strong>开发前</strong>的设计件，
+  判据与词汇以 <code>docs/MINIMAX-DESIGN.md</code> §2「TUI 的 Design 四段视图」为准（规格只在那一处，这里别当第二份）。
+  已落地的是全部 <span class="tag ok">现</span> 那一档：四段（① 会话素材 ② 会话提交 ③ 远端执行 ④ 产物回传）在
+  <code>ctl.py</code> 的 <code>design_attempt / design_stage_state / design_stage_lines / design_stage_json</code>，
+  <code>ctl tui</code> 按 <code>f</code> 换屏、<code>ctl snapshot --json</code> 带 <code>design_stage</code> 块；
+  四屏占位词汇与列对齐（条形起点第 12 格、说明列起点第 48 格）与 LibTV 五段屏同源。
+  原型里的 <span class="tag info">帧</span>（③ 的采样 N/M、节点名、<code>queue_remaining</code>）与
+  <span class="tag new">账</span>（同类 p50/p90）<b>未做</b>：那要改 <code>runtime/design_proxy.py</code>
+  并重装常驻副本（<code>ctl design-install-service --force</code>），属运行体改动。
+  实现与原型的一处口径差异：③ 的终点是<b>第一个 <code>/view 2xx</code></b>（原型曾写「第一次 <code>/history</code>」），
+  <code>/history</code> 只当活性证据；④ 的 <code>el</code> 用各 <code>/view</code> 的 <code>durationMs</code> 求和，
+  另存两路相隔的 <code>span</code>。</div>
+
+<section>
+<h2>先说清楚：Design 不是「少一段的五段」，它缺的是锚</h2>
+<table>
+<tr><th>这件事</th><th>通路 1（LibTV 托管）</th><th>Design（18188）</th></tr>
+<tr><td>「一次生成」的锚</td><td class="c">attempt 台账 #N（ordinal）</td><td class="c">prompt_id + client —— 台账没有 <span class="tag new">账</span></td></tr>
+<tr><td>起点</td><td class="c">台账 <code>createdAtMs</code></td><td class="c">该 client 的第一个请求 <span class="tag ok">现</span></td></tr>
+<tr><td>终点（交付）</td><td class="c">台账 <code>deliveredAtMs</code>（主进程写）</td><td class="c"><b>没有</b>：反代看不见 Design 前端入库 → 只能取「最后一个 <code>/view 2xx</code>」</td></tr>
+<tr><td>托管启动段</td><td class="c">有（spawn → ready → attestation）</td><td class="c"><b>不存在</b>：常驻反代，没有 spawn、没有签名握手</td></tr>
+<tr><td>③ 段进度证据</td><td class="c">隧道旁路 + 只读 <code>/ws</code> 探针（已实现）</td><td class="c">没接：<code>_ws_tunnel</code> 的 pump 同形但没旁路 <span class="tag info">帧</span></td></tr>
+<tr><td>同类分布（p50/p90）</td><td class="c">历史台账 cohort（已实现）</td><td class="c">没有历史 → 只能内置经验值 <span class="tag new">账</span></td></tr>
+<tr><td>失败码</td><td class="c">主进程 <code>h3-*</code> + shim 侧</td><td class="c"><code>http.request</code> ≥400（带 <code>responseBody</code> 前 500B）、<code>upstream.error</code>、<code>ws.connect_failed</code>、<code>bind_failed</code></td></tr>
+</table>
+<p>所以四段是：<b>① 会话素材 → ② 提交 → ③ 远端执行 → ④ 产物回传</b>。「反代是否活着 / 是不是我方托管」不当段用，退成顶部一行灯 —— 它坏了四段全是灰，那种时候要说的是「先修反代」。</p>
+<p>终点没有交付信号这件事必须在屏幕上写出来，不然是假精确：Design 的 ④ 只能说到「最后一个 <code>/view</code>」为止，
+<b>「它到底进没进 Design 的项目库」这一问我方无从判断</b>（通路 1 靠主进程写台账，Design 那边没有对等件）。</p>
+</section>
+
+<section>
+<h2>四个屏：排队 / 在跑 / 素材没上去 / 空闲复盘</h2>
+<div class="screens" role="tablist">
+  <button data-s="a" aria-selected="true">① 排队：别人占着卡</button>
+  <button data-s="b">② 在跑：采样 7/20</button>
+  <button data-s="c">③ 卡在素材：上传被拒</button>
+  <button data-s="d">④ 空闲：复盘上一次</button>
+</div>
+<div class="term"><div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+  <span>ctl.py tui · 按 f 切到 Design · 明细页 d</span></div>
+<pre id="mock"></pre>
+<div class="cap" id="cap"></div></div>
+<p class="legend">条形口径与 LibTV 那版<b>完全同一套字</b>（12 格 = 该段 p50 刻度；<code>█</code> 已用、填满 = 到 p50、整条 <code>▓</code> = 已超 p50；<code>░</code> = 还没走到（等待 / 边界未知）；<code>─</code> = 没有起点，Design 里就是「会话起点在事件窗口外，反代常驻早已在跑」）——
+不是完成度。两套视图必须同一种读法，否则人要在两个屏之间换脑子。</p>
+</section>
+
+<section>
+<h2>段边界与证据（每段只有一条边界事件，判定仍只在一处）</h2>
+<table>
+<tr><th>段</th><th>边界（到 <code>→</code> 为止）</th><th>证据</th><th>预算来源</th></tr>
+<tr><td class="c">① 会话素材</td><td>该 client 首次出现 → 最后一次 <code>/upload/image 2xx</code></td><td class="c"><span class="tag ok">现</span><code>http.request</code>（method/path/status）+ <code>ws.open</code></td><td>内置 <code>DESIGN_BUDGET</code>；有台账后换同类分布</td></tr>
+<tr><td class="c">② 提交</td><td>→ <code>POST /prompt 2xx</code>（响应体里有 prompt_id，<code>remember()</code> 已经解析过）</td><td class="c"><span class="tag ok">现</span></td><td>内置 1s / 4s（与通路 1 同量级）</td></tr>
+<tr><td class="c">③ 远端执行</td><td><code>/prompt 2xx</code> → 该 upstream 上首次 <code>/history 2xx</code></td><td class="c"><span class="tag ok">现</span>history 轮询速率、<code>ws.closed</code><br><span class="tag info">帧</span>采样 N/M、节点名、<code>queue_remaining</code></td><td>原型用 157s / 302s（借通路 1 同集群 cohort 的实测跨度；有台账后换成 Design 自己的分布）</td></tr>
+<tr><td class="c">④ 产物回传</td><td>首次 <code>/history</code> → 最后一个 <code>/view 2xx</code>（次数 + 字节）</td><td class="c"><span class="tag ok">现</span>只有次数，字节要加旁路计数 <span class="tag new">账</span></td><td>内置 3s / 12s</td></tr>
+</table>
+<div class="note"><strong>接 <code>design_proxy</code> 时要处理的一件事（不是复制粘贴就行）：</strong>
+<code>shim._ws_note()</code> 用的是 shim 自己的 emitter（<code>src="shim"</code>、shim 的 <code>SID</code> 与 scope）。
+Design 直接调它 = 把 Design 的远端帧写进 LibTV 的事件流，两边都会算错（LibTV 侧多出不认识的 job，Design 侧缺 sid 归属）。
+要么把 emitter 作为参数注入，要么在 <code>design_proxy</code> 里走 <code>shim.make_emitter(LOG_PATH, "design", …)</code> 的那份 <code>ev</code>。
+判据（节流 2s、单轮 ≤120 帧、归属在去重前）应共用同一份代码，别再实现一遍。</div>
+</section>
+
+<section>
+<h2>卡住怎么判：话术（措辞与 LibTV 那版同族，但责任方不同）</h2>
+<table>
+<tr><th>情形</th><th>屏上这句话</th><th>级别</th></tr>
+<tr><td>① 里 <code>/upload/image</code> 回 4xx</td><td><code>素材没上去：/upload/image 413（…） → Design 前端/网关侧</code>（事件里已带 <code>responseBody</code> 前 500B，可直接引用）</td><td class="c">ERR</td></tr>
+<tr><td>① 里 <code>bind_failed</code> / <code>managedBy</code> 不是我方</td><td><code>反代不健康：18188 被别的进程占着 / 已被真实后端接管 → 先修反代，别先看四段</code></td><td class="c">ERR</td></tr>
+<tr><td>② <code>POST /prompt</code> ≥400</td><td><code>提交被拒：…（graph 或素材名不在那台）→ 别只看队列</code></td><td class="c">ERR</td></tr>
+<tr><td>③ <code>queue_remaining&gt;0</code></td><td><code>远端在排队（queue_remaining=2） → 卡的是别人占着 :8001</code></td><td class="c">WARN</td></tr>
+<tr><td>③ 有采样帧且没超预算</td><td><code>远端在跑：采样 7/20 · 节点 KSampler</code></td><td class="c">OK</td></tr>
+<tr><td>③ 只有 history 轮询、没有帧</td><td><code>没有远端进度帧，但 Design 还在轮询 history（0.8/s）→ 没被放弃，进度没推过来</code></td><td class="c">WARN</td></tr>
+<tr><td>③ 隧道断在任务中间（<code>ws.closed</code> 无 history）</td><td><code>WS 在 t+31s 断，之后没有 /history → 先看是不是 Design 前端关了会话</code></td><td class="c">WARN</td></tr>
+<tr><td>③ 超同类 p50、未到 p90，两侧都没有失败码</td><td><code>③ 3m41s 已过同类 p50（2m37s）、未到 p90（5m02s）→ 先怀疑换了台 / 权重冷：Design 不跨线共享签名亲和，同一模型可能被分到没权重的另一台</code></td><td class="c">WARN</td></tr>
+<tr><td><code>upstream.error</code> 落在段内</td><td><code>反代到远端断了：&lt;err&gt; → 网络 / 那台挂了</code></td><td class="c">ERR</td></tr>
+<tr><td>只有 <code>http.request</code> 到本地状态口</td><td>不报「远端在跑」（与通路 1 同一条禁令）</td><td class="c">—</td></tr>
+</table>
+<p>「模型冷」这一条是 Design 特有的怀疑，值得单独列：<code>design_proxy</code> 的 <code>Router.choose()</code> 按自己的路由表选实例，
+LibTV 侧那套「同流同卡」的签名亲和<em>不跨产品线</em>共享，所以同一个模型可能被换到没权重的另一台 → 冷加载几分钟。
+③ 超预算又没有失败码时，这句比「远端慢」有用得多。</p>
+</section>
+
+<section>
+<h2>要你拍板的三件事（决定要付哪一档代价）</h2>
+<h3>1. 要不要给 Design 落一份轻量台账？</h3>
+<p><b>不建（纯观察层）</b>：每屏从事件流现推，改动只在 <code>ctl.py</code>，不重启常驻反代。代价：没有历史分布 →
+p50/p90 只能内置经验值，「3m18s 算不算慢」答不硬气；空闲屏也只能复盘「上一次」，不能给同类对比。
+<b>建</b>：在 <code>~/.hub/plugin-data/comfyui/state/prompts/&lt;prompt_id&gt;.json</code> 写四个边界时间戳（0600，与 <code>router-routes.json</code> 同数据根），
+换回 cohort、空闲复盘、以及「这次是不是被换了一台」的持久证据。代价：动 <code>design_proxy</code> → 要 <code>design-install-service --force</code> 重部常驻副本。</p>
+<h3>2. ③ 段要不要真进度（接 WS 证据）？</h3>
+<p>不接 = ③ 只能说「在轮询 / 隧道断了 / 多久没新 history」；接 = 采样 N/M、节点名、队列深度，与 LibTV 那屏对齐。
+接的代价包括上面那段 emitter 归属问题，以及 Design 侧同样要守住「只读、不碰隧道字节、不发控制帧」。</p>
+<h3>3. 没有交付信号时，「这次完了吗」怎么说？</h3>
+<p>我的默认：<b>只说我方看得见的边界</b> —— 「产物已经回传（<code>/view</code> ×3，最后一个 3.2s 前），入库与否 Design 侧才知道」。
+不写成「已交付」，避免和通路 1 那个有台账背书的「已交付」混成同一个词。</p>
+</section>
+
+<div class="screens" style="margin-top:34px">
+  <button data-spec="1">附：现成事件够推哪些段（证据清单）</button>
+  <button data-spec="2">附：与通路 1 共用什么、各留什么</button>
+</div>
+<div class="term" id="specbox" hidden><pre id="spec"></pre></div>
+</div>
+<script>
+const SCREENS = {
+a: {cap:"跟的是 <b>prompt 6f2c…41</b>（client <b>h3-design-a1</b> → :8001）。条形口径与 LibTV 屏一致；四段里没有「托管启动」，反代健康退成第 2 行一盏灯。",
+ txt:` MiniMax Design  127.0.0.1:18188  <b>在听</b>  pid 97204 · managedBy=<b>我方</b> · backend 0.25.10/a19b3
+ 反代健康  <b>✓</b> 响应 0.06s   亲和 clients=3 prompts=7 files=11 names=4 · 路由已持久化 12:04:11
+ 跟的这次  prompt <em>6f2c…41</em>  client <em>h3-design-a1</em>  落在 :8001  已用 47s  生成中   <s>[现]</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ ① 会话素材  ████████░░░░  ✓ 2.4s              预算 p50 2s / max 9s <s>[现]</s>
+ ② 提交      ██░░░░░░░░░░  ✓ 0.6s              预算 p50 1s / max 4s <s>[现]</s>
+ ③ 远端执行  ███░░░░░░░░░  ▸ 47s               同类 p50 2m37s · p90 5m02s (n=6)
+ ④ 产物回传  ░░░░░░░░░░░░  等待                预算 p50 3s / max 12s
+ ③ 远端在排队（queue_remaining=2） → 卡的是别人占着 :8001，不是我方慢   <i>WARN</i> <s>[帧]</s>
+    队列快照 8s 前 · 那台 :8001 显存 1.3/24.0 GB（吃紧）· 另两台 22.4 / 14.9 GB 空闲
+──────────────────────────────────────────────────────────────────────────────────────────
+ 时间线（6h · design · 可见 41 / 显示 4）
+   1 14:38:12 ws.open            client=h3-design-a1 → 10.203.3.52:8001
+   2 14:37:25 http.request       POST /prompt 200 → :8001  <b>prompt_id=6f2c…41</b>
+   3 14:37:24 http.request       POST /upload/image 200 → :8001
+   4 14:37:22 ws.open            client=h3-design-a1 → 10.203.3.52:8001
+ ↑↓ 选择 · Esc 收起 · d 明细页 · f 切回 LibTV（五段视图）· r 刷新 · q 退出`},
+
+b: {cap:"这一屏需要 <b>[帧]</b>：把只读 WS 证据接进 <code>design_proxy</code>（emitter 注入、事件仍 <code>src=design</code>）。不接就只有 history 轮询速率这一条间接证据。",
+ txt:` MiniMax Design  127.0.0.1:18188  <b>在听</b>  pid 97204 · managedBy=<b>我方</b> · backend 0.25.10/a19b3
+ 反代健康  <b>✓</b> 响应 0.04s   亲和 clients=3 prompts=7 files=11 names=4 · 路由已持久化 12:04:11
+ 跟的这次  prompt <em>b4d8…c0</em>  client <em>h3-design-2f</em>  落在 :8002  已用 1m52s  生成中   <s>[现]</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ ① 会话素材  ────────────  会话起点在窗口外    — <s>[现]</s>
+ ② 提交      █░░░░░░░░░░░  ✓ 0.4s              预算 p50 1s / max 4s <s>[现]</s>
+ ③ 远端执行  ████░░░░░░░░  ▸ 1m50s             同类 p50 2m37s · p90 5m02s (n=6)
+ ④ 产物回传  ░░░░░░░░░░░░  等待                预算 p50 3s / max 12s
+ ③ 远端在跑：采样 <b>7/20</b> · 节点 <b>KSampler</b>（2s 内有帧）→ 正常推进   <b>OK</b> <s>[帧]</s>
+    progress 帧 14 · executing 帧 11 · queue_remaining=0 · 隧道旁路 + 只读探针各 1 路 <s>[帧]</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ 时间线（6h · design · 可见 96 / 显示 4）
+   1 14:41:02 <b>remote.progress</b>   7/20 · node=KSampler <s>[帧]</s>
+   2 14:41:00 remote.executing     node=KSampler
+   3 14:39:12 http.request         GET /history 200 → :8002（Design 每 1.2s 轮一次）
+   4 14:39:10 ws.probe_open        clientId=h3-probe-7c1e → :8002（只读）<s>[帧]</s>
+ ↑↓ 选择 · Esc 收起 · d 明细页 · f 切回 LibTV（五段视图）· r 刷新 · q 退出`},
+
+c: {cap:"卡在 ① 的最常见真相：<b>素材根本没上去</b>。<code>http.request</code> 事件在 ≥400 时已带 <code>responseBody</code> 前 500B，根因不用现抓。",
+ txt:` MiniMax Design  127.0.0.1:18188  <b>在听</b>  pid 97204 · managedBy=<b>我方</b> · backend 0.25.10/a19b3
+ 反代健康  <b>✓</b> 响应 0.05s   亲和 clients=3 prompts=6 files=9 names=4 · 路由已持久化 12:04:11
+ 跟的这次  client <em>h3-design-9d</em>  没有 prompt_id（没提交）  已用 38s  <u>停在 ①</u>   <s>[现]</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ ① 会话素材  <u>▓▓▓▓▓▓▓▓▓▓▓▓</u>  <u>▸ 38s</u>               预算 p50 2s / max 9s <s>[现]</s>
+ ② 提交      ░░░░░░░░░░░░  等待                预算 p50 1s / max 4s
+ ③ 远端执行  ░░░░░░░░░░░░  等待                同类样本不足
+ ④ 产物回传  ░░░░░░░░░░░░  等待                预算 p50 3s / max 12s
+ ① <u>素材没上去：POST /upload/image 413 → 上游回 {"error":"file too large"}（18.6 MB 的参考图）</u>   <u>ERR</u>
+    责任在 Design 前端/素材侧，远端三台都没收到这张图 → 别去看队列，也别猜模型
+ 反代到远端 <b>正常</b>：同时段 /object_info、/system_stats 全 2xx → 不是网络
+──────────────────────────────────────────────────────────────────────────────────────────
+ 时间线（6h · design · 可见 12 / 显示 3）
+   1 14:44:31 <u>http.request  POST /upload/image 413 → :8000</u>  responseBody="…file too large…"
+   2 14:44:29 http.request  POST /upload/image 413 → :8000
+   3 14:44:06 ws.open       client=h3-design-9d → 10.203.3.52:8000
+ ↑↓ 选择 · Esc 收起 · d 明细页 · f 切回 LibTV（五段视图）· r 刷新 · q 退出`},
+
+d: {cap:"空闲时复盘上一次 —— 这一屏只有 <b>[账]</b> 才成立：没有 Design 台账就没有同类分布，只能内置经验值，给不了「比平时慢多少」。",
+ txt:` MiniMax Design  127.0.0.1:18188  <b>在听</b>  pid 97204 · managedBy=<b>我方</b> · backend 0.25.10/a19b3
+ 反代健康  <b>✓</b> 响应 0.04s   亲和 clients=3 prompts=7 files=11 names=4 · 路由已持久化 12:04:11
+ 没有正在跟的这次（最近一次在 6m12s 前，产物已回传）  <s>[现]</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ 上次  prompt <em>6f2c…41</em>  全程 <b>4m19s</b>  产物已回传  <s>同类（n=6）中位 3m04s · 最慢 5m31s</s>   <s>[账]</s>
+ ① 会话素材  ██████░░░░░░  ✓ 1.6s              预算 p50 2s / max 9s
+ ② 提交      █░░░░░░░░░░░  ✓ 0.5s              预算 p50 1s / max 4s
+ ③ 远端执行  <u>▓▓▓▓▓▓▓▓▓▓▓▓</u>  ✓ 3m41s             同类 p50 2m37s · p90 5m02s (n=6)
+ ④ 产物回传  ████░░░░░░░░  ✓ 4.2s /view ×3      预算 p50 3s / max 12s
+ ③ <b>慢在这里</b>：3m41s 已过同类 p50（2m37s）、未到 p90（5m02s）→ <i>WARN</i>，不判 ERR
+ ③ <b>换了台</b>：这次落在 :8001，上一次同模型在 :8000 → 大概率权重冷加载（Design 不跨线共享签名亲和）<s>[账]</s>
+ 我方边界到此为止：产物回传后 Design 有没有入库，只有 Design 侧知道 <s>（不写「已交付」）</s>
+──────────────────────────────────────────────────────────────────────────────────────────
+ 时间线（6h · design · 可见 214 / 显示 3）
+   1 14:36:02 http.request  GET /view 200 → :8001（最后一个产物）
+   2 14:35:58 http.request  GET /history 200 → :8001
+   3 14:32:21 http.request  POST /prompt 200 → :8001  prompt_id=6f2c…41
+ ↕ 1-14/53 滚正文（终端变矮）· d 明细页 · f 切回 LibTV · r 刷新 · q 退出`}
+};
+const SPECS = {
+1: `现有的 design 事件够推什么（不用改运行体就能做的部分）
+
+  start / stop                反代进程生死 + pid + port                → 顶部那盏灯
+  bind_failed                 端口被占，反代没起来                      → ERR，四段全灰
+  http.request                method / path / status / upstream         → ①②③④ 的边界全从这里推
+                              （≥400 时额外带 Origin/Referer/UA/responseBody 前 500B）
+  upstream.error              path + err                                → 落在哪一段 = 那段 ERR
+  ws.open / ws.closed         client + upstream                         → ① 的会话起点；③ 里「隧道断在任务中间」
+  亲和计数（router-routes）    clients / prompts / files / names / last  → 不是段证据，只是「路由表长什么样」
+
+  现推得出：段边界、每段耗时、段内失败码、history 轮询速率、这次落在哪台。
+  现推不出：采样 N/M、节点名、queue_remaining（要 [帧]）；同类 p50/p90、跨次的「这次换了台」（要 [账]）。`,
+2: `与通路 1 共用 / 各留什么（避免两套判据）
+
+  共用（同一份代码，别复制）
+    · 条形与段渲染：seg_bar / stage_lines / stage_json 的读法一致（12 格 = p50 刻度）
+    · 只读证据的纪律：2s 节流、单轮 ≤120 帧、归属判断在去重之前、不写亲和表、不发控制帧
+    · 「只有本地轮询 ≠ 远端在跑」这条禁令
+    · 失败码优先于时间预算；过 p90 只 WARN
+
+  各留（产品线不同，硬套会造假）
+    · ① 托管启动 + attestation：只有通路 1 有；Design 那边是常驻反代
+    · 台账：LibTV 用 local-h3/state/tasks；Design 若要建就落在自己的数据根（TCC 与清理闸门各管各的）
+    · 亲和/选路：LibTV 的「同流同卡」签名亲和不跨线，Design 的 Router 有自己的表 → ③ 的「换台/模型冷」是 Design 专属怀疑
+    · 交付判定：通路 1 有主进程背书；Design 只说到「产物已回传」为止`};
+function paint(k){
+  const s = SCREENS[k];
+  document.getElementById("mock").textContent = "";
+  const pre = document.getElementById("mock");
+  // 用 innerHTML 前先做转义：mock 文案是我自己写的，允许 <b>/<i>/<u>/<em>/<s>/<k>
+  pre.innerHTML = s.txt.replace(/[<>]/g, c => ({'<':'&lt;','>':'&gt;'}[c]))
+                      .replace(/&lt;(\/?)(b|i|u|em|s|k)&gt;/g, "<$1$2>");
+  document.getElementById("cap").innerHTML = s.cap;
+  document.querySelectorAll(".screens [data-s]").forEach(b=>b.setAttribute("aria-selected", String(b.dataset.s===k)));
+}
+document.querySelectorAll(".screens [data-s]").forEach(b=>b.onclick=()=>paint(b.dataset.s));
+document.querySelectorAll("[data-spec]").forEach(b=>b.onclick=()=>{
+  const box = document.getElementById("specbox");
+  const same = box.dataset.open === b.dataset.spec;
+  box.dataset.open = same ? "" : b.dataset.spec;
+  box.hidden = same;
+  if(!same) document.getElementById("spec").textContent = SPECS[b.dataset.spec];
+});
+paint("a");
+</script>
+</body>
+</html>
