@@ -692,7 +692,7 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 
 ---
 
-## 7. 验收时间线（真实生成台账，#16–#32）
+## 7. 验收时间线（真实生成台账，#16–#33）
 
 原文把每次真跑的证据散在 `LibTV-DESIGN.md` §9 的表格单元格与 §11 的正文里，越堆越长。**判据在 `LibTV-DESIGN.md`，过程在这里**。
 数据口径统一取自受管台账 `local-h3/state/tasks/*.json` + `local-h3/outputs/<ns>/`（不是凭回忆补的）：
@@ -718,10 +718,11 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 | 30 | 7m52s | 3 | 同上、同一 shim 进程连跑；**#29 的同参数重复采样**（成因见下节「…+ 一次重复采样（#30）」） | 4,230,238 / `a7067a71` | `视频_21.mp4` |
 | 31 | 9m23s | 4 | 同上；**full × r2v** 首跑（`minimax_h3_ref2va_bf16.safetensors` 66.28 GB 首次真加载） | 2,824,828 / `cce595fa` | `视频_22.mp4` |
 | 32 | 2m38s | 5 | 同上；**full × r2v × Turbo**（4 步 LoRA）—— 矩阵最后一格 | 2,588,455 / `74520fb9` | `视频_23.mp4` |
+| 33 | 3m20s | 6 | **删 sidecar 回默认三实例的证实跑**：`start{cluster:[:8000,:8001,:8002], policy:"vram_free"}` → `route.selected{reason:"graph", queued:0}` → `:8001`（`:8000` 仅 1.4 GB free 被排后）；lite × t2v | 2,601,884 / `a2cc5c1f` | `视频_24.mp4` |
 
-十七次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十七次均跑过 `ctl smoke`；
-#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，**#24–#32 为 0 提醒**
-（#29–#32 每次九项全 ✅，判据见 `LibTV-DESIGN.md` §9）。
+十八次全部 `phase=succeeded` + `terminalReason=published` + `deliveredAtMs` 非空。十八次均跑过 `ctl smoke`；
+#22/#23 当时因收尾单次 `h3-observation-failed` 被旧规则判 ❌，其余逐次通过，**#24–#33 为 0 提醒**
+（#29–#33 每次九项全 ✅，判据见 `LibTV-DESIGN.md` §9）。
 #26 启动时没有旧缓存，`nodes.fetched{source:"upstream",count:1403}`，bootstrap→nodes.fetched 约 2.29 s，
 随后写入 0600 的 `shim-nodes.json`；那次没有命中，算不出提速。
 2026-12-30 补齐三次连续 spawn 的对照（同一 `LibTV-P.app`、同一项目「试验项目」，`ts` 一律 UTC）：
@@ -733,6 +734,11 @@ i2v / r2v / flf2v、视频/音频混合参考的实链结果见本文 §4.7。
 - **反向对照**（#28 的 shim，pid 53424）：sidecar 把集群改成单台 → `nodes.cache_invalid{reason:"fingerprint"}` →
   `nodes.fetched{source:"upstream",count:1404}`（2.26 s），`spawned 22:58:32.253` → `ready 22:58:34.842` = **2.589 s**；
   换集群不借旧列表，指纹判据成立。
+- **反向的第二例**（#33 的 shim，pid 91314）：删掉 sidecar 回到内置三实例 →
+  `start{policy:"vram_free", cluster:["…:8000","…:8001","…:8002"]}` → `nodes.cache_invalid{reason:"fingerprint"}` →
+  `nodes.fetched{source:"upstream",count:1403}`（`start 06:55:24` → `nodes.fetched 06:55:27` = 3 s）。
+  ⇒ 指纹判据是**双向**的：`1404`（钉死单机）与 `1403`（三实例）互不借用；`route.selected` 也随之恢复
+  ——`policy=fixed` 时 shim 不发选路事件，#28–#32 的台账窗口里查不到它属预期，不是丢日志。
 `attestation.built` 在 #26/#27 都是 31,201 B / 1403 节点（#28 是 31,222 B / 1404，远端自己多了一个节点）
 ⇒ 缓存不改变凭证内容。省下的只有 `/object_info` 那一趟：这两次它 2.3 s，历史最慢 25.7 s，
 所以「3.0 s → 0.65 s」是这一对的实测差，不是稳定收益。
