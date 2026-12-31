@@ -729,20 +729,28 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 （`tests/test_ctl_observability.py`）。
 取数跑在**后台线程**，主线程只画最近快照，所以体检再慢也不会把界面按停、按键不会排队；底栏自报
 「体检 Ns 前 / 数据 Ns 前」，观察工具宁可标明多旧也不把旧数据画成实时的。
-`--refresh`（默认 10 s，下限 2 s）只规定「最迟多久重新取一次」，同时是限流阀 —— 主进程本来就每 ~2 s 轮询
-`/history`，TUI 无节制地刷等于把每次刷新放大成三路远端请求。周期里真正花钱的几项各有失效判据：
+`--refresh`（默认 3 s，下限 2 s）只规定「最迟多久重新取一次」。周期里真正花钱的几项各有失效判据 ——
+**关键是先把一屏切成冷热两半**，否则刷新间隔与开销成正比（`--refresh 3` 会把冷半屏那 0.6 s 每 3 s 付一次）：
 
+- **冷半屏按 `COLD_TTL`（30 s）复用**：`doctor()` 体检 + `status()` 的现场事实（`verify_patch`、`lsof`×3、
+  `pgrep`、`launchctl`、18188 的 `/system_stats`，实测 0.6 s）。**热半屏每 tick 现读**：日志游标增量读 +
+  `task_rows()` 台账（实测 0.03–0.07 s）—— 五段视图与「正在生成的任务」吃的就是它，**绝不能进缓存**。
 - **锚点判定**按内容指纹缓存（各 asar 的 path+sha、受管 `python_embeded/python.exe` 与工作区 `runtime/shim.py` 的
   mtime），指纹没变就沿用上次判定，`ANCHOR_TTL=300 s` 兜底。它只在 LibTV 升级或我方重部署时才会变，
   犯不着每个周期都 spawn 一次 `verify_patch`（实测 0.6–2.7 s）。
 - **远端 `/system_stats`** 失败后按 5→10→20→40→60 s 退避（三台并行、单台超时 4 s；不退避时集群不可达
   = 每个体检周期白付 4 s），退避期间沿用上次失败行，并在体检里写明「(Ns 前的失败，Ms 后重试)」。
-- **缓存旁路**：`--no-cache` 或 `H3_CTL_NO_CACHE=1` 一律绕过（锚点指纹、远端退避、体检 TTL、日志游标都不复用）。
+  **成功后也有复用窗口**（`REMOTE_TTL=30 s`）：显存与版本变化以分钟计，没有它就是把每个 tick 放大成三路远端请求。
+- **缓存旁路**：`--no-cache` 或 `H3_CTL_NO_CACHE=1` 一律绕过（锚点指纹、远端 TTL/退避、体检 TTL、日志游标都不复用）。
   这些缓存只在同进程内复用，测试与门禁默认带旁路 —— 否则同进程里重复跑的 `doctor()` 会互相吃掉结果，
   把真漂移藏起来（缓存唯一能造成的危害就是这个）。
-- `r` 键作废体检缓存 + 锚点指纹 + 远端退避，全部现跑；日志游标**不在作废范围**——它只跳过没变过的字节，
+- `r` 键作废体检缓存 + 冷半屏 + 锚点指纹 + 远端 TTL/退避，全部现跑；日志游标**不在作废范围**——它只跳过没变过的字节，
   每次取数都补到文件末尾，不存在「画旧数据」。**`ctl doctor` 这条 CLI 永远现跑**，
   不吃上面任何缓存（§9 的门禁判据必须以它为准）。
+- **刷新快于 30 s 心跳不会让 ③ 段更早动**：shim 的心跳是 `HEARTBEAT_INTERVAL`（30 s），③ 段的
+  `remote_value/remote_max/remote_node/queue_remaining` 全靠心跳带出；`lastProgressPercent` 在提交后十几秒
+  就被 LibTV 自己关掉 `/ws` 而冻结（§8.6.1）。**要更早的进度只能加只读旁路事件，不能让观察层去轮询 `/queue`** ——
+  那个响应带整张 prompt 图（MiB 级），而主进程本来就每 ~2 s 轮询 `/history`。
 
 判定仍全部在 `ctl.py` 观察层，不往 `runtime/` 运行体里塞（§7.1）。
 
@@ -820,7 +828,7 @@ python3 ctl.py launch  [--bundle APP] [--force] [--wait SEC]
                       # --wait SEC 只等 shim（默认 0 = 不等），主进程发现窗口约 180 s
 python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once]
                       [--src SHIM,PROXY,MAIN,DESIGN] [--since 30m] [--level warn] [--events N]
-                      [--refresh 10] [--dry-run]
+                      [--refresh 3] [--dry-run]
                       # 一键启动并进 TUI：先按端口补通路 2（常驻副本过期则同步 local-h3/proxy/
                       #   并重启服务；已装载但端口不齐则 kickstart；plist 在但未装载则重新 bootstrap；
                       #   否则 ctl up），
@@ -1303,7 +1311,8 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
 - **`launch` 的等待窗口不能按秒拍**：新拷贝的 bundle 要先过 syspolicyd 评估 + `local-h3` 重建，进程可能
   2 分钟才出现（窗口已放到 180 s）；`app_pid()` 的 pgrep 模式不能加 `$` 锚 —— 主程序名是
   `LibTV Desktop`（带空格），加了就永远匹配不上，会把成功的 `open` 判成失败。
-- **`--refresh` 别调到 2 s**：一屏要跑 `verify_patch` + 远端只读（≈2 s）。三盏灯里两盏心跳始终从
+- **`--refresh` 的下限是 2 s，默认 3 s**：热半屏 0.07 s，冷半屏被 `COLD_TTL` 摊平、远端探测另有 `REMOTE_TTL`，
+  所以调小间隔不再放大开销（早先「一屏 ≈2 s、别调到 2 s」的说法是分层之前的账）。三盏灯里两盏心跳始终从
   `h3-shim.log`/`h3-proxy.log` 取，**不受 `--src`/`--level` 过滤影响**，否则「只看 main」会把灯变成「没证据」。
 - **底栏的体检计数与正文不是同一集合**：底栏统计 `doctor()` 的全部判定，正文只画其中几项（远端族以显存条呈现）。
   差额靠 `undrawn_warns()` 补成「体检告警（正文没画的）」摘要行 —— 少了这一步，`⚠ 体检 0 ERR / 1 WARN`

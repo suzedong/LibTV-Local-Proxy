@@ -352,7 +352,8 @@ def test_remote_backoff_only_for_failures():
             return dict(base, host=host, port=port, up=False, error="boom")
         return dict(base, host=host, port=port)
 
-    with fake(system_stats=stats, REMOTE_BACKOFF=(0.3, 0.6, 1.2, 2.4, 4.8)):
+    # REMOTE_TTL=0：这一例只考退避，成功后的复用窗口交给 test_remote_success_ttl
+    with fake(system_stats=stats, REMOTE_TTL=0.0, REMOTE_BACKOFF=(0.3, 0.6, 1.2, 2.4, 4.8)):
         ctl.clear_caches()
         ups = ctl.remote_probe()
         assert state["n"] == [8000, 8001, 8002]
@@ -389,6 +390,47 @@ def test_remote_backoff_only_for_failures():
         time.sleep(0.35)                               # 退避到点就重试
         ctl.remote_probe()
         assert len(state["n"]) == 3, "退避到期后没重试"
+
+
+def test_remote_success_ttl():
+    """成功后也要有复用窗口：TUI 把 refresh 调到 3 s 之后，没它就是每 3 s 三路 /system_stats。"""
+    base = {"host": "h", "up": True, "version": "v", "os": "linux",
+            "gpus": [{"name": "RTX 4090", "vram_free_gb": 20.0, "vram_total_gb": 24.0}]}
+    state = {"down": False, "n": []}
+
+    def stats(host, port, timeout=4.0):
+        state["n"].append(port)
+        if state["down"]:
+            return dict(base, host=host, port=port, up=False, error="boom")
+        return dict(base, host=host, port=port)
+
+    with fake(system_stats=stats, REMOTE_TTL=0.4):
+        ctl.clear_caches()
+        ctl.remote_probe()
+        assert len(state["n"]) == 3
+        state["n"].clear()
+        ups = ctl.remote_probe()                       # 窗口内：一律沿用
+        assert state["n"] == [], f"TTL 内还在打远端：{state['n']}"
+        assert all(u["up"] and u["cached_s"] >= 0 for u in ups)
+        assert not any("retry_in" in u for u in ups), "成功态不该说「Ns 后重试」"
+
+        state["down"] = True                           # 窗口内即便远端挂了也先沿用成功行
+        ctl.remote_probe()
+        assert state["n"] == [] and all(u["up"] for u in ctl.remote_probe())
+        state["n"].clear()
+        time.sleep(0.45)
+        ups = ctl.remote_probe()                       # 窗口过了才现探，这才看得见失败
+        assert len(state["n"]) == 3 and all(not u["up"] for u in ups)
+        state["n"].clear()
+        ctl.remote_probe(force=True)
+        assert len(state["n"]) == 3, "force（r 键 / CLI doctor）要绕过 TTL"
+        ctl._NO_CACHE = True
+        try:
+            state["n"].clear()
+            ctl.remote_probe()
+            assert len(state["n"]) == 3, "旁路时 TTL 必须失效"
+        finally:
+            ctl._NO_CACHE = False
 
 
 # --------------------------------------------------------------------------- 体检缓存
@@ -429,8 +471,59 @@ def test_health_cache_ttl_force_and_isolation():
         assert set(ctl._HEALTH_CACHE) == {"ts", "checks", "extra"}, "clear_caches 写到了不存在的键"
         assert ctl._HEALTH_CACHE["checks"] == [] and ctl._HEALTH_CACHE["extra"] == {}
         assert ctl._TAIL_CACHE == {} and ctl._ANCHOR_CACHE["key"] is None
+        assert ctl._COLD_STATUS == {"ts": 0.0, "st": None}, "冷半屏没被 clear_caches 抹掉"
         ctl.doctor_cached(ttl=60.0)
         assert calls["n"] == 5, "clear_caches 后没现跑"
+
+
+def test_cold_half_is_reused_but_ledger_stays_hot():
+    """刷新调小之后贵的那半屏按 TTL 复用，台账（五段视图的证据）仍然每 tick 现读。"""
+    now = time.time()
+    d = log_dir()
+    write(os.path.join(d, "h3-shim.log"), line("shim", "heartbeat", now - 1, 1), mtime=now)
+    calls = {"doctor": 0, "status": 0}
+
+    def doctor_stub(force=False, probe_timeout=4.0):
+        calls["doctor"] += 1
+        return ([ck("补丁副本", ctl.OK)],
+                {"upstreams": [], "recent": [], "running": [], "rows": [], "bundles": []})
+
+    def status_stub(ups=None, bs=None, attempts=None):
+        calls["status"] += 1
+        return {"procs": {}, "bundles": [], "ports": {}, "attempts": attempts or [],
+                "comfy_jobs": [], "logs": {}, "upstreams": [], "design": {}}
+
+    task = os.path.join(tmpdir("tasks"), "a.json")
+    running = json.dumps({"attemptId": "a1", "ordinal": 1, "phase": "running",
+                          "createdAtMs": int((now - 30) * 1000)})
+    done = json.dumps({"attemptId": "a1", "ordinal": 1, "phase": "succeeded",
+                       "deliveredAtMs": int(now * 1000),
+                       "createdAtMs": int((now - 30) * 1000)})
+    with fake(doctor=doctor_stub, status=status_stub, TASKS=os.path.dirname(task)):
+        ctl.clear_caches()
+        write(task, running)
+        s1 = ctl.screen(since="30m", want=("shim",), health_ttl=ctl.COLD_TTL)
+        assert (calls["doctor"], calls["status"]) == (1, 1)
+        assert len(s1["extra"]["running"]) == 1, "第一屏就该看得见 running"
+
+        # 台账动了（提交 → 终态）：热半屏必须立刻跟上，冷半屏继续复用
+        write(task, done)
+        s2 = ctl.screen(since="30m", want=("shim",), health_ttl=ctl.COLD_TTL)
+        assert (calls["doctor"], calls["status"]) == (1, 1), "TTL 内重跑了冷半屏"
+        assert s2["extra"]["running"] == [], "台账没跟上：屏幕上还在报 running"
+        assert s2["extra"]["recent"][0]["phase"] == "succeeded"
+
+        # ttl<=0（snapshot 这类一次性命令）与 force（r 键）都不吃复用
+        ctl.screen(since="30m", want=("shim",), health_ttl=0.0)
+        assert (calls["doctor"], calls["status"]) == (2, 2), "snapshot 路径必须现跑"
+        ctl.screen(since="30m", want=("shim",), health_ttl=ctl.COLD_TTL, force_health=True)
+        assert (calls["doctor"], calls["status"]) == (3, 3), "r 键没作废冷半屏"
+        ctl._NO_CACHE = True
+        try:
+            ctl.screen(since="30m", want=("shim",), health_ttl=ctl.COLD_TTL)
+        finally:
+            ctl._NO_CACHE = False
+        assert (calls["doctor"], calls["status"]) == (4, 4), "旁路时冷半屏必须现跑"
 
 
 def test_screen_reads_each_file_once():

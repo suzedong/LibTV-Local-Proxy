@@ -267,7 +267,10 @@ def anchor_checks(bs: list[dict], force: bool = False) -> list[dict]:
 # 远端只读探测（rule 4：只读 /system_stats）。不可达时每次探测都要撞满 timeout（4 s），
 # 三台并行 = 每个体检周期白付 4 s，连着几个周期就是「数据显示得很慢」的主因；
 # 所以失败后退避（5→10→20→40→60 s），成功即清零。退避期间沿用上次失败行并注明重试时间。
+# 成功之后同样有复用窗口（REMOTE_TTL）：显存与版本的变化以分钟计，而 TUI 把刷新间隔调小之后，
+# 没有它就是把每个 tick 放大成三路远端请求 —— 「探测必须带 TTL」这条约定对体检一样成立。
 REMOTE_BACKOFF = (5.0, 10.0, 20.0, 40.0, 60.0)
+REMOTE_TTL = 30.0
 _REMOTE_CACHE: dict = {"rows": {}, "fail": {}, "until": {}, "last": {}}
 
 
@@ -281,7 +284,8 @@ def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
         if not force and prev is not None and now < c["until"].get(port, 0.0):
             row = dict(prev)
             row["cached_s"] = round(now - c["last"].get(port, now), 1)
-            row["retry_in"] = round(c["until"].get(port, now) - now, 1)
+            if not prev.get("up"):                   # 只有失败才谈「多久之后重试」
+                row["retry_in"] = round(c["until"].get(port, now) - now, 1)
             rows[port] = row
         else:
             todo.append((host, port))
@@ -292,7 +296,8 @@ def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
                 rows[port] = r
                 c["rows"][port], c["last"][port] = dict(r), now
                 if r["up"]:
-                    c["fail"][port], c["until"][port] = 0, 0.0
+                    c["fail"][port] = 0
+                    c["until"][port] = now + REMOTE_TTL
                 else:
                     n = c["fail"][port] = c["fail"].get(port, 0) + 1
                     c["until"][port] = now + REMOTE_BACKOFF[min(n, len(REMOTE_BACKOFF)) - 1]
@@ -691,6 +696,7 @@ def clear_caches() -> None:
     _ANCHOR_CACHE.update(key=None, ts=0.0, rows=[])
     _REMOTE_CACHE.update(rows={}, fail={}, until={}, last={})
     _HEALTH_CACHE.update(ts=0.0, checks=[], extra={})
+    _COLD_STATUS.update(ts=0.0, st=None)
     _TAIL_CACHE.clear()
 
 
@@ -2962,6 +2968,24 @@ def design_stage_json(st: dict | None) -> dict | None:
 
 
 _HEALTH_CACHE = {"ts": 0.0, "checks": [], "extra": {}}
+# 冷半屏的复用窗口：体检 + status() 里的「现场事实」（verify_patch、pgrep、lsof、launchctl、
+# 18188 的 /system_stats，实测 0.6 s）。TUI 的 --refresh 只管热半屏，这一层单独定 —— 它变的是
+# 「补丁有没有漂、服务在不在、远端显存多少」，不是「这次生成走到哪」。
+COLD_TTL = 30.0
+_COLD_STATUS: dict = {"ts": 0.0, "st": None}
+
+
+def status_cached(extra: dict, ttl: float, force: bool = False) -> dict:
+    """TUI 专用：ttl<=0（snapshot 这类一次性命令）一律现跑，force（按 r）绕过复用。"""
+    now = time.monotonic()
+    c = _COLD_STATUS
+    if (ttl > 0 and not force and not no_cache()
+            and c["st"] is not None and now - c["ts"] <= ttl):
+        return c["st"]
+    st = status(ups=extra["upstreams"], bs=extra.get("bundles"), attempts=extra.get("recent"))
+    c.update(ts=now, st=st)
+    return st
+
 
 def doctor_cached(ttl: float, force: bool = False) -> tuple[list[dict], dict, float]:
     """TUI 专用：整份体检按 ttl 缓存；锚点与远端探测另有更细的失效判据（指纹 / 退避）。"""
@@ -2994,8 +3018,8 @@ def screen(since: str = "30m", want: tuple = ("shim", "proxy", "main"),
         checks, extra, health_age = doctor_cached(health_ttl, force_health)
     else:
         checks, extra = doctor()
-    st = status(ups=extra["upstreams"], bs=extra.get("bundles"),   # 一屏只跑一次副本发现 / 台账读取 / 远端探测
-                attempts=extra.get("recent"))
+    # 一屏只跑一次副本发现 / 台账读取 / 远端探测
+    st = status_cached(extra, health_ttl, force_health)
     # 灯必须常亮：shim/proxy 两条流始终解析给心跳用，不受 --src / --level 过滤影响，
     # 否则「只看 main」会让 shim 灯变成「没证据」，看起来像挂了。
     files = sources(sorted(set(("shim", "proxy")) | set(want)))
@@ -3391,6 +3415,8 @@ def do_tui(args) -> int:
         # 取数搬进后台线程：一屏要读 30 MB 日志尾部、还要跑体检（实测 0.9–8.2 s，远端不可达
         # 时更久）。同步做就是把画面按在那里、按键只进缓冲 —— 那正是「数据显示得慢」。
         # 现在主线程只画最近一份快照，取数按 refresh 节奏自己跑，按键（r/f/w/n）直接把它叫醒。
+        # refresh 只管「热」的那半屏（日志游标 + 台账）；体检与进程/服务现场按 COLD_TTL 复用，
+        # 所以调小 refresh 不会把 verify_patch / lsof / launchctl / 远端探测按频率放大。
         refresh_every = max(2, args.refresh)
         lock = threading.Lock()
         # want/level/noise/ev_max 走闭包（取数时现读）；这里只放「连体检缓存也作废」的请求
@@ -3405,7 +3431,7 @@ def do_tui(args) -> int:
                 latest["busy"] = True          # 别只让第一帧知道自己还在取数
             try:
                 snap = screen(args.since, tuple(want), ev_max, level, noise,
-                              health_ttl=float(refresh_every), force_health=force_health)
+                              health_ttl=COLD_TTL, force_health=force_health)
             except Exception as exc:                       # noqa: BLE001 - 取数崩了别把界面带走
                 with lock:
                     latest.update(busy=False, err=f"取数失败：{type(exc).__name__}: {exc}")
@@ -3414,10 +3440,16 @@ def do_tui(args) -> int:
                 latest.update(s=snap, busy=False, err="")
 
         def worker() -> None:
+            # 绝对 deadline 排程：「取完再等 refresh」会让实际周期变成 refresh + 取数耗时，
+            # refresh 调小之后那点漂移就开始被眼睛看出来（10 s 的档上还看不出来）。
             while not stop.is_set():
                 fetch_once()
-                if wake.wait(refresh_every):               # 到点，或被按键提前叫醒
-                    wake.clear()
+                due = time.monotonic() + refresh_every
+                while not stop.is_set():
+                    left = due - time.monotonic()
+                    if left <= 0 or wake.wait(left):
+                        wake.clear()
+                        break
 
         threading.Thread(target=worker, name="h3-tui-fetch", daemon=True).start()
 
@@ -4900,9 +4932,10 @@ def main() -> int:
     tu.add_argument("--since", default="30m")
     tu.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
     tu.add_argument("--events", type=int, default=10)
-    tu.add_argument("--refresh", type=int, default=10,
-                    help="刷新间隔秒：取数在后台线程跑，界面不阻塞；锚点按内容指纹缓存、"
-                         "远端失败按退避，r 键全部作废重跑")
+    tu.add_argument("--refresh", type=int, default=3,
+                    help="热半屏（日志游标 + 台账）的刷新间隔秒，下限 2；取数在后台线程跑，"
+                         "界面不阻塞。体检与进程/服务现场按 COLD_TTL 复用，"
+                         "锚点按内容指纹缓存、远端按 TTL/退避，r 键全部作废重跑")
     tu.add_argument("--noise", action="store_true",
                     help="时间线不折叠 proxy 连接级事件（TUI 里 n 键随时切换）")
 
@@ -5034,7 +5067,7 @@ def main() -> int:
     stp.add_argument("--since", default="30m")
     stp.add_argument("--level", choices=["debug", "info", "warn", "error"], default="")
     stp.add_argument("--events", type=int, default=10)
-    stp.add_argument("--refresh", type=int, default=10, help="进 TUI 后的刷新间隔秒")
+    stp.add_argument("--refresh", type=int, default=3, help="进 TUI 后的刷新间隔秒（热半屏）")
     stp.add_argument("--dry-run", dest="dry_run", action="store_true")
 
     d = sub.add_parser("down", help="停 proxy；重载 shim 需显式 --shim 且 0 running")

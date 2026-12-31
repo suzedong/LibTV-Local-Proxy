@@ -76,7 +76,7 @@ python3 ctl.py tail    [--src shim,proxy,main,design --since 30m --level warn --
 python3 ctl.py explain [--json]     # 事件流 × 台账 × §7 失效表 → 根因候选（排查从这里开始）
 python3 ctl.py snapshot [--src shim,proxy,main,design --since 30m --level warn --events N --inspect N --noise --json]
                                     #   --json 带 `stage` 块（与 TUI 的五段视图同一份判定，别在别处再算一遍）
-python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：**五段视图（一次生成卡在哪一段、是不是超时）**+ 三盏灯
+python3 ctl.py tui [--refresh 3]   # curses 版 snapshot：**五段视图（一次生成卡在哪一段、是不是超时）**+ 三盏灯
                                     #   + Design 18188 + 合流时间线 + 1-0 钻取（↑↓/jk 滚动）
                                     #   + n 折叠/展开心跳与高频轮询 + f 切到 design（Design 视图收起 LibTV 明细；有 ERR 则 exit 1）
                                     #     Design 屏的主角是**四段**（① 会话素材 ② 会话提交 ③ 远端执行 ④ 产物回传）：
@@ -98,7 +98,9 @@ python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：**五段视图（一
                                     #   ① 没有起点时画 `─`（复用 runtime）不假装 0 秒；
                                     #   空闲那一屏复盘上次 attempt（全程 vs 同类 p50/p90、慢在哪段），别留空判断行
                                     #   取数在后台线程（一屏 = 日志尾部 + 体检，首屏最坏几秒），主线程只画最近快照，
-                                    #   体检按 --refresh 复用、锚点按内容指纹缓存、远端失败按退避、日志按游标只读新增字节
+                                    #   --refresh 只管热半屏（日志游标 + 台账，每 tick 现读）；体检与进程/服务现场
+                                    #   按 COLD_TTL(30s) 复用、锚点按内容指纹缓存、远端按 REMOTE_TTL/退避；
+                                    #   ③ 段的证据来自 shim 的 30s 心跳 → 刷得再快它也不会更早动，别去轮询 /queue
                                     #   （r = 体检类缓存全部作废现跑；--no-cache / H3_CTL_NO_CACHE=1 连日志游标一起绕过）
 python3 ctl.py smoke [--since 3h --attempt N --json]  # --since 默认 3h；要覆盖最近 4h 可显式传 4h
                        # 真跑一次之后的冒烟判定（只读）：事件链齐全 / 两侧失败码缺席 / 台账终态 /
@@ -118,7 +120,7 @@ python3 ctl.py build   [--deploy [--seed]] [--bundle APP] [--no-shim]
                        [--orig ORIG.asar] [--seed-from APP]
                        # --orig/--seed-from 用于官方新版尚未装入 /Applications 时从下载产物构建；
                        # orig 的同名 .unpacked 必须配对
-python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once] [--refresh 10] [--dry-run]
+python3 ctl.py start   [--no-proxy | --no-app] [--bundle APP --wait SEC] [--once] [--refresh 3] [--dry-run]
                        # 一键：通路 2 端口齐了 / 补丁副本在跑了就跳过，缺什么补什么，然后直接进 TUI
                        #   常驻 proxy 副本过期（doctor 的「常驻 proxy 副本 == 工作区」）会自动同步 + 重启服务，
                        #   不必再手工 install-service --force
