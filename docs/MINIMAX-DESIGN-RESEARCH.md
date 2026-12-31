@@ -838,3 +838,37 @@ run 结束后还有一条 `/history/<id>` 超时，产物已在 56 s 前交付�
    （`launchctl list` 里没有该 label、18188 没在听，`design-proxy.err.log` 只有旧手写进程的 KeyboardInterrupt）；
    重跑同一条命令即挂上（pid 8655、`state = running`、18188 LISTEN），随后 `doctor` 0 ERR。
    下次别只看命令的退出码，要 `launchctl print` + `lsof -iTCP:18188` 复核。
+
+### 2026-12-31：真跑两次（图像 + 视频）—— 帧的有无、探针的必要性、`/api/view` 断管
+
+判据在 `MINIMAX-DESIGN.md` §2，这里只记台账与定性过程。
+
+**前提：本机不在那个局域网**（`en0` = 192.168.11.63，到 10.203.3.52 的 RTT 80 ms+）。
+所以本节的耗时数字（3.4 s / 373.5 s / 376.9 s）**不作数**；「有没有帧」与延迟无关，那部分有效。
+台账里那 2 行 `submit` 是跨网脏样本，**留着并标注**（离 cohort 门槛「同 sig 满 3 次」还差 2 次，不会污染预算）。
+
+| | 第一次（图像） | 第二次（视频） |
+| --- | --- | --- |
+| prompt_id | `2f58d568-…` | `707833a6-2309-464b-96ad-fd961e81c52c` |
+| 上游 | 10.203.3.52:8000 | 10.203.3.52:8002 |
+| sig / nodes | `51c5d5222a5b88a5` / 15 | `469bbe24e49a944e` / 28 |
+| `ws.probe_open` | ✅ via=design-probe | ✅ via=design-probe（开在跑图那台） |
+| `ws.probe_closed` | why=idle bytes=702 frames=5 secs=330.7 | why=idle bytes=0 frames=0 secs=300.3 |
+| `remote.*` | 只有 2 条 `status`（queue 1→0） | 只有 1 条 `status`（queue=1） |
+| 浏览器 WS 挂在哪 | 8002（图在 8000） | 8001（图在 8002） |
+| 产物 | 出片，t+33 s 有 `/view 200` | `橘猫窗台打盹.mp4` 2,705,135 B |
+
+1. **远端执行期间只推 `status`**，不推 `progress`/`executing`。不是归属没匹配上 —— 两次都解析出了 `status`
+   （证明 `_WS_MARKS` 里带空格的 `b'"type": "status"'` 能匹配），且字节数只有 702 B / 0 B；
+   `on_frame` 在节流与去重之前、`progress` 节流计时器初值为 0（第一帧必发），也排除了「被吃掉」。
+   读 `bytes`/`frames` 时注意它们只数 101 之后 recv 循环里的帧，**不含**握手响应尾巴上一起到达的首帧
+   —— 那条首帧恰好就是 `remote.status`，所以 `bytes=0` 不等于「一帧都没收到」。
+2. **浏览器那条 WS 两次都挂在与图不同的上游** → 隧道旁路结构上收不到我们这次的帧。独立探针是必需件（两次实证）。
+3. **`/api/view` 的 11 条 `Broken pipe` 是客户端取消，不是上游故障**。它们挤在提交前后 4.5 s 内，
+   其中第一条**早于**提交 0.4 s —— 内嵌前端加载时批量拉预览、重渲染时中断在途下载，与提交无关。
+   代码上只可能出在客户端那一侧：`_upstream()` 每个请求新建 `HTTPConnection`（新 socket 上写小请求头不会 EPIPE），
+   读上游只会 EOF / `RemoteDisconnected`；`_send_response` 里唯一写 socket 的地方是 `self.wfile`。
+   同窗口 160 条 `/api/history`、`/queue`、静态资源全部 200，上游那条链是好的。
+   → 不是转发缺陷，是**事件名把客户端断管记成了上游故障**，观察层再照单全收 → 一次成功的生成被判 ERR。
+   修法（`client.disconnected`，info）与回归见 `MINIMAX-DESIGN.md` §2。首次出现 12-28 06:00:55Z，
+   比探针接线早三天，与本文「18188 上的失败路径」那节记的噪声同源。

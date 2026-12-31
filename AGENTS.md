@@ -268,6 +268,9 @@ python3 ctl.py smoke --since 4h        # 仅在真跑过一次之后有意义；
   bootout 通路 2 的 LaunchAgent，恢复用 `ctl install-service --force`；删掉 sidecar = 回到内置三实例（`policy=vram_free`）。
   `policy=fixed` 时 shim **不发** `route.selected`，在台账时间窗里查不到选路事件不是丢日志（#28–#32 就是这样）。
 - 本机 Python 是 3.9：注解要 `from __future__ import annotations`，别用 3.10+ 运行时语法。
+- Design 屏上 `/api/view` 的 `Broken pipe` **不是上游故障、别去修转发**：内嵌前端重渲染时中断在途预览下载，
+  断的是我方写客户端那一头（上游每请求新建连接，读上游只会 EOF）。`design_proxy` 因此记
+  `client.disconnected`（info）而不是 `upstream.error`；混在一起会把一次成功的生成染成 ERR。
 - `history` 归一化的「多键」现象不是 ComfyUI bug，而是 LibTV 硬校验（`is()`）与远端 0.49.3 原生响应不匹配；outputs 允许集对 `LoadVideo`/`GetVideoComponents` 的放行还会让它们额外产生输出项（LibTV-DESIGN §3.6）。
 - `ctl up` **不能**用 `nohup … &`：那只挡 SIGHUP，proxy 仍在调用方进程组里，AI 的 Shell 一收尾就被整组杀掉
   （症状：当场三端口在听、几分钟后 `doctor` 又报没在听；pid 4531 / 42093 两次都这样）。

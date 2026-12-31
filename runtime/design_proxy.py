@@ -1561,7 +1561,18 @@ class Handler(BaseHTTPRequestHandler):
             data = resp.read() if buffer_response else None
             if data is not None:
                 self.server.router.remember(self.command, route_path, query, request_json, resp.status, data)
-            self._send_response(resp, data)
+            try:
+                self._send_response(resp, data)
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                # 客户端提前取消：新版前端的 <img>/<video> 预览被重渲染打断（/api/view 这类
+                # MiB 级响应最容易撞上）。上游那条连接是好的 —— 每次请求都用新建的
+                # HTTPConnection，小请求头不可能 EPIPE，读上游只会 EOF/RemoteDisconnected。
+                # 混进 upstream.error 会把一次成功的生成染成 ERR，所以分开记。
+                ev("client.disconnected", {"path": path, "err": str(exc),
+                                           "upstream": f"{upstream[0]}:{upstream[1]}",
+                                           "status": resp.status}, "info")
+                self.close_connection = True
+                return
             event = {"method": self.command, "path": path or "/",
                      "status": resp.status, "upstream": f"{upstream[0]}:{upstream[1]}"}
             if self.command == "POST" and route_path == "/prompt" and data and self.server.router.state_dir:

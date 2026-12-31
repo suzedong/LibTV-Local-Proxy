@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -506,6 +507,89 @@ def test_truncated_view_closes_promptly_and_proxy_survives():
         status, _, raw = request(proxy_port, "POST", "/prompt", b'{"client_id":"c1"}',
                                  {"Content-Type": "application/json"})
         assert status == 200 and json.loads(raw)["prompt_id"] == "p-ok"
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+        pt.join(timeout=3)
+        ut.join(timeout=3)
+
+
+class BigViewUpstream(BaseHTTPRequestHandler):
+    """大响应 + 客户端半路消失：真实事故里内嵌前端就是这么断的。
+
+    慢慢灌（20 ms 一块）：内核收发缓存能吞掉好几 MiB，一次性写完会让反代在 RST 到达
+    之前就「成功」收工，测不到取消那条路径。
+    """
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(200 * 65536))
+        self.end_headers()
+        try:
+            for _ in range(200):
+                self.wfile.write(b"\0" * 65536)
+                self.wfile.flush()
+                time.sleep(0.02)
+        except OSError:
+            self.close_connection = True
+
+
+def _design_events():
+    out = []
+    try:
+        with open(d.LOG_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def test_client_abort_on_view_is_not_an_upstream_error():
+    """客户端取消预览下载 ≠ 上游故障：不能记 upstream.error（那会把成功的生成染成 ERR）。"""
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), BigViewUpstream)
+    upstream.daemon_threads = True
+    upstream_port = upstream.server_address[1]
+    ut = threading.Thread(target=upstream.serve_forever, daemon=True)
+    ut.start()
+    proxy = d.DesignHTTPServer(
+        ("127.0.0.1", 0), d.Router([("127.0.0.1", upstream_port)]), "/tmp/userdata")
+    proxy_port = proxy.server_address[1]
+    pt = threading.Thread(target=proxy.serve_forever, daemon=True)
+    pt.start()
+    try:
+        before = len(_design_events())
+        sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=5)
+        sock.sendall(b"GET /view?filename=out.png&type=output HTTP/1.1\r\n"
+                     b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        time.sleep(0.3)                      # 让反代真的开始往回灌字节
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()                         # RST：对端再写就是 EPIPE / ECONNRESET
+
+        fresh = []
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            fresh = _design_events()[before:]
+            if any(e.get("msg") == "client.disconnected" for e in fresh):
+                break
+            time.sleep(0.05)
+        msgs = [e.get("msg") for e in fresh]
+        assert "client.disconnected" in msgs, f"客户端取消没有被记下来：{msgs}"
+        assert "upstream.error" not in msgs, f"客户端取消被误判成上游故障：{msgs}"
+        hit = next(e for e in fresh if e.get("msg") == "client.disconnected")
+        assert hit["lvl"] == "info" and hit["data"]["status"] == 200, hit
     finally:
         proxy.shutdown()
         proxy.server_close()

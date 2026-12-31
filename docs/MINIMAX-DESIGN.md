@@ -155,8 +155,21 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   `emit=ev`、`stats=None`、`mine={prompt_id: True}`、`on_frame=_gen_frame`。
   于是浏览器那条 WS 一断（换页、关标签、Design 自己收流），③ 仍有采样与收线帧；
   两条源都调 `_gen_finish`，但 `GEN_ACTIVE` 的 pop 在锁里 → **台账只落一行 `finish`**，帧事件会重复但归属不重复。
-- 仍未做的：远端是否真会往这两条流推 `progress`（还是只推 `executing/status`）**要真跑一次 Design 生成才知道**，
-  合成测试只证明接线与归属，不证明线上有帧。
+- **浏览器那条 WS 常常挂在与图不同的上游**：12-31 两次真跑都是如此（图在 8000 而浏览器流在 8002、
+  图在 8002 而浏览器流在 8001）。隧道旁路结构上就收不到我们这次的帧 → 提交后自开探针是**必需件**，
+  不是「浏览器那条断了才用」的兜底。
+- 远端在执行期间**只推 `status`**，不推 `progress`/`executing`（12-31 两次真跑实测）：一次图像
+  探针收线 `bytes=702 frames=5 secs=330.7`、一次视频 `bytes=0 frames=0 secs=300.3`，全程事件只有
+  提交后那几条 `remote.status`（`queue_remaining`）。真在推采样进度的话字节数是几十 KB 量级。
+  → ③ 段在 Design 这条线上可得的证据就是 `queue_remaining`，`rsamp`/`rnode`/`done_at` 必然为空，
+  **别把它当成探针坏了**。读 `ws.probe_closed` 时注意 `bytes`/`frames` 只数握手 101 之后 recv 循环里的帧，
+  **不含**紧跟在 101 响应尾巴上一起到达的首帧（首帧恰好就是那条 `status`）。
+- 客户端取消**不是**上游故障：内嵌前端边跑边拉 `/api/view` 预览，重渲染时中断在途下载 →
+  反代写 `wfile` 得到 `EPIPE`/`ECONNRESET`。上游那条连接每个请求都新建、小请求头不可能 EPIPE，
+  读上游只会 EOF / `RemoteDisconnected`，所以这类断管一律记 **`client.disconnected`（info）**，
+  不再混进 `upstream.error`。混在一起会把一次完全成功的生成染成 ERR（12-31 那次 11 条就是）。
+  回归 = `tests/test_design_proxy.py::test_client_abort_on_view_is_not_an_upstream_error`
+  （上游慢慢灌 + 客户端 RST；一次性写完会撞进内核收发缓存，测不到取消那条路径）。
 - 真实日志里 `18188` 上只有 `ctl doctor` 自己打的 `/system_stats`，没有 Design 生成流量 → 四态屏用合成事件覆盖
   （`test_design_stage_covers_the_four_states`），真日志只验「渲染不崩 + 老实说没有正在跟的这次」。
 
