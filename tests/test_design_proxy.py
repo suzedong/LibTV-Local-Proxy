@@ -485,6 +485,121 @@ def test_queue_fanout_merges_running_and_pending_from_every_instance():
             upstream.server_close()
 
 
+def run_queue_prompt_race(inflight: bool):
+    class QueueRaceUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] not in ("/queue", "/api/queue"):
+                self.send_error(404)
+                return
+            with self.server.state_lock:
+                self.server.queue_seen += 1
+                block = (inflight and self.server.idx == 0
+                         and self.server.queue_seen == 1)
+                prompt_id = self.server.accepted_pid
+            body = json.dumps({
+                "queue_running": [[1, prompt_id]] if prompt_id else [],
+                "queue_pending": [],
+            }).encode()
+            if block:
+                self.server.read_started.set()
+                self.server.release_read.wait(5)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path.split("?", 1)[0] != "/prompt":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            with self.server.state_lock:
+                self.server.accepted_pid = "p-new"
+            body = b'{"prompt_id":"p-new","number":1,"node_errors":{}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    old_ttl = d.QUEUE_CACHE_TTL
+    d.QUEUE_CACHE_TTL = 30
+    servers = []
+    proxy = None
+    old_query = None
+    try:
+        for idx in range(2):
+            upstream = ThreadingHTTPServer(("127.0.0.1", 0), QueueRaceUpstream)
+            upstream.idx = idx
+            upstream.queue_seen = 0
+            upstream.accepted_pid = None
+            upstream.state_lock = threading.Lock()
+            upstream.read_started = threading.Event()
+            upstream.release_read = threading.Event()
+            servers.append(upstream)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = d.DesignHTTPServer(
+            ("127.0.0.1", 0),
+            d.Router([("127.0.0.1", s.server_address[1]) for s in servers]),
+            "/tmp/managed-userdata")
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        port = proxy.server_address[1]
+        path = "/api/queue?clientId=race"
+
+        if not inflight:
+            status, _, raw = request(port, "GET", path)
+            assert status == 200 and b"p-new" not in raw, (status, raw[:500])
+
+        if inflight:
+            # 让第一轮 fan-out 留在上游；POST 必须能在旧读取尚未结束时完成。
+            old_query = threading.Thread(target=request, args=(port, "GET", path), daemon=True)
+            old_query.start()
+            assert servers[0].read_started.wait(5), "旧 queue 读取没有进入阻塞点"
+
+        status, _, raw = request(
+            port, "POST", "/prompt",
+            body=json.dumps({"client_id": "race", "prompt": {"1": {"class_type": "X"}}}).encode(),
+            headers={"Content-Type": "application/json"})
+        assert status == 200, (status, raw[:500])
+
+        if inflight:
+            servers[0].release_read.set()
+            old_query.join(5)
+            assert not old_query.is_alive(), "旧 queue 读取没有结束"
+
+        status, _, raw = request(port, "GET", path)
+        queue = json.loads(raw)
+        running = [row[1] for row in queue.get("queue_running", [])]
+        assert status == 200 and "p-new" in running, (
+            "inflight" if inflight else "cached", status, running)
+        assert [s.queue_seen for s in servers] == [2, 2], [s.queue_seen for s in servers]
+    finally:
+        for upstream in servers:
+            upstream.release_read.set()
+        if old_query is not None:
+            old_query.join(5)
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
+        for upstream in servers:
+            upstream.shutdown()
+            upstream.server_close()
+        d.QUEUE_CACHE_TTL = old_ttl
+
+
+def test_queue_cached_snapshot_is_invalidated_by_successful_prompt():
+    run_queue_prompt_race(False)
+
+
+def test_queue_inflight_snapshot_cannot_refill_cache_after_prompt():
+    run_queue_prompt_race(True)
+
+
 def test_queue_fanout_returns_502_when_any_instance_fails():
     class QueueUpstream(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1252,7 +1367,9 @@ def test_generation_tally_and_ws_tap_are_read_only():
         stat = [e for e in evs if e["msg"] == "remote.status"]
         assert len(stat) == 1 and stat[0]["data"]["queue_remaining"] == 2
         done = [e for e in evs if e["msg"] == "remote.executing"]
-        assert len(done) == 1 and done[0]["data"]["node"] is None, done
+        # 多个 WS frame 可能被 TCP 合并或拆开，诊断事件条数不固定；收线归属与 finish 台账才是判据。
+        assert done and done[-1]["data"]["node"] is None, done
+        assert all(e["data"]["prompt_id"] == "p1" for e in done), done
         fin = _rows(d.generations_path(data), 2)[1:]
         assert len(fin) == 1 and fin[0]["ev"] == "finish" and fin[0]["phase"] == "executed"
         assert fin[0]["promptId"] == "p1" and fin[0]["sig"] == sig

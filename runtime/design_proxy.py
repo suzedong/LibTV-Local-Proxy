@@ -1505,10 +1505,16 @@ class DesignHTTPServer(ThreadingHTTPServer):
         self.router = router
         self.userdata = userdata
         self.queue_lock = threading.Lock()
-        self.queue_cache: tuple[float, str, bytes] | None = None
+        self.queue_epoch_lock = threading.Lock()
+        self.queue_epoch = 0
+        self.queue_cache: tuple[float, str, bytes, int] | None = None
         super().__init__(address, Handler)
         self.stats_cache = SystemStatsCache(
             router.upstreams, userdata, self.server_address[1], state_dir)
+
+    def note_prompt_accepted(self) -> None:
+        with self.queue_epoch_lock:
+            self.queue_epoch += 1
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1713,8 +1719,11 @@ class Handler(BaseHTTPRequestHandler):
         # gateway 用 /queue 判断 prompt 是否还活着；只返回某一台会把其他卡上的任务误判为丢失。
         # 锁同时承担单飞：并发查询等待同一份结果，TTL 内不再重复打三台。
         with self.server.queue_lock:
+            with self.server.queue_epoch_lock:
+                epoch = self.server.queue_epoch
             cached = self.server.queue_cache
-            if cached and cached[1] == self.path and time.monotonic() - cached[0] <= QUEUE_CACHE_TTL:
+            if (cached and cached[1] == self.path and cached[3] == epoch
+                    and time.monotonic() - cached[0] <= QUEUE_CACHE_TTL):
                 body = cached[2]
                 cached_queue = True
             else:
@@ -1750,7 +1759,9 @@ class Handler(BaseHTTPRequestHandler):
                         elif key not in merged:
                             merged[key] = value
                 body = json.dumps(merged, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                self.server.queue_cache = (time.monotonic(), self.path, body)
+                with self.server.queue_epoch_lock:
+                    if epoch == self.server.queue_epoch:
+                        self.server.queue_cache = (time.monotonic(), self.path, body, epoch)
                 cached_queue = False
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -1801,6 +1812,8 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(self.command, self.path, body=body or None, headers=self._headers())
             resp = conn.getresponse()
             data = resp.read() if buffer_response else None
+            if self.command == "POST" and route_path == "/prompt" and resp.status == 200:
+                self.server.note_prompt_accepted()
             if data is not None:
                 self.server.router.remember(self.command, route_path, query, request_json, resp.status, data)
             try:

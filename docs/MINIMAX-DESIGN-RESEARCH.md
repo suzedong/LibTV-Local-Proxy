@@ -1149,9 +1149,9 @@ TUI 本轮不再改：`[`/`]` 任务切换与 `tasks[]` 已覆盖进入 gateway 
 **fal 首跑误判没有被“retry 成功”抹掉。** 两个首次 prompt 都是 `/prompt` 200，远端继续执行；
 约 0.6 s 后 gateway 报 `PROVIDER_FAILED: ComfyUI no longer has this task in its queue or history`，
 并记录 `PROVIDER_OUTCOME_UNKNOWN`。gateway 的判定顺序是 history 为空后检查 `/queue`，再复查 history；
-代理 `/queue` 已有 0.5 s 缓存和单飞。当前只能说“提交后首次状态读取与 queue/history 快照存在竞争”
-符合全部日志，**具体是哪一份陈旧快照尚未证实**。本轮未再修改 queue 一致性；两次成功只证明 retry
-可恢复，不证明首跑误判已修复。
+代理 `/queue` 已有 0.5 s 缓存和单飞。当时只能说“提交后首次状态读取与 queue/history 快照存在竞争”；
+后续逐毫秒归因、孤儿产物核对、WS 定性与工作区修复见本节末 **2026-12-31 后续：fal 首跑误判**。
+两次 retry 成功只证明可恢复，不证明首跑误判已修复。
 
 **取消必须走新 task resolve，不是旧的 no-op 或 agent 停止。** 对 4.0.25 实测：
 
@@ -1175,3 +1175,80 @@ TUI 本轮不再改：`[`/`]` 任务切换与 `tasks[]` 已覆盖进入 gateway 
 收尾时 `ctl doctor` 显示正在生成任务 0、Design 服务副本与工作区一致；只有三实例显存吃紧的既有 WARN。
 全部 `tests/test_*.py` 通过，`git diff --check` 通过。仍未覆盖 IR 2K、其他图片 edit、其余未选模板，
 也未真实停掉任一远端 upstream 来做 queue 故障注入；单上游 502 目前是合成回归。
+
+### 2026-12-31 后续：fal 首跑误判、孤儿产物与 queue epoch
+
+**逐毫秒归因。** R2V 首跑 `dbc699a9…` / 8000 在 `08:13:00.568Z` 被接受；`00.477Z` 完成的
+`/queue` fan-out 已写入空缓存。`00.889Z` 首次 history 为空后，`00.891Z` queue `hit` 复用该快照
+（年龄约 414 ms），`01.058Z` 复查 history 仍空，随后失败；`03.126Z` 新 fan-out 已见
+`queueRunning=2`。因此 R2V 证实是**提交前已完成的缓存**。I2V 首跑 `fd16434b…` / 8002 在
+`08:09:51.134Z` 被接受，`51.209Z` queue `miss` 完成；`51.426Z` history 空，`51.428Z` queue `hit`，
+`51.754Z` 复查 history 空后失败，`54.237Z` 新快照见 `queueRunning=2`。I2V 的缓存完成晚于 POST，
+现有日志没有各上游开始读取时间和响应体，故只能确认 queue 不含新 pid，不能区分“在途旧读取在 POST
+后完成”与“上游短暂 queue 可见性延迟”。更早三次失败则已核实是聚合前的跨实例 queue 漂移，不属于
+本次 0.5 s 缓存样本。
+
+**孤儿产物核对。** 两个首跑最终都 success：I2V `Local H3_00026_.mp4`（1,122,286 B，
+sha256 `3e875e90cf7830c89f499a5a4c7eb5b5ef1c762b76f1c9cdd50e9d6f2f724007`），R2V
+`Local H3_00028_.mp4`（1,722,881 B，sha256
+`69171f1cf710d989fbb6d53f978ad760d639fd95bd6ba1b8eadb8e3a6b315537`）。按大小＋内容哈希扫描
+`~/Movies/Hub` 全部 882 个文件及 `.hub`、`@hilo` 数据目录，均无这两个产物；本地只有 retry 的
+`00027/00029`，并分别与 store 同 inode、同哈希。gateway 只对 retry pid 记录 collect，proxy 带
+pid 的 `/view` 也只对应 retry。两个项目的 tasks 表各一行、生成视频资源各一个、画布 task-output
+节点各一个；首跑 pid 只在 `attempts`，failed/completed 是同一 task 的两条已发布 outbox 事件。
+结论：没有本地重复素材或第二张输出卡；远端两个孤儿文件仍保留，未删除。
+
+**WS 测试定性。** 正常 TCP 拆包会让 `executing(node=12)` 与 `node=null` 产生两条诊断事件，
+但每帧的 `_gen_frame` 都执行，finish 仍恰好一次。原测试把“只发最后一条诊断”误当成确定条件；
+已改为允许同属本 prompt 的多条事件、要求末条为 null，并继续严格断言一次 finish。另用受控切分
+确认：若 `node=null` 自身跨 recv 碎开，共享扫描器不重组，会漏 finish 并留下 active；这是独立的
+观察层限制，不影响转发、gateway 判定或产物。
+
+**工作区修复与边界。** `DesignHTTPServer` 新增 queue epoch：成功 `POST /prompt` 立即递增；
+缓存项绑定 epoch，旧 fan-out 只有世代未变才能回填。`cached` 与 `inflight` 两个黑盒 HTTP 用例
+在旧代码上均先失败，修复后通过；原有 queue 合并/502 与全部 `tests/test_*.py` 通过（Design 36 项），
+`git diff --check` 通过。随后经授权执行 `design-install-service --force`：首次 `launchctl bootstrap`
+在 bootout 切换窗口返回 exit 1，单独再次执行 bootstrap 成功；新 launchd pid 64075，18188 `/queue`
+200 且三实例 running/pending 均为 0，`design_proxy.py`/`shim.py` 工作区与 service 副本 sha256 一致，
+`drift=[]`，doctor 退出 0 且 Design 三项均 OK，err 日志无新增。
+
+### 2026-12-31 真实复验：fal I2V/R2V 修复后首跑均单次通过
+
+经用户明确授权，在已运行的 Design 上各发起一次全新生成；没有重试、复用旧视频、重启服务或触碰远端
+`launch_comfyui`/`stop_comfyui`。时代理仍为 pid 64075，`design_proxy.py` sha256
+`1a91a146b937d4ead079908b3a947eb6e32589c3bcf8f76c8380d1a0a6afb709`。
+
+- **I2V**：task `tsk_8a98c80aae5d`，submission `tsk_8a98c80aae5d:generate:0:1`，prompt
+  `7aede366-882c-4b80-9ddd-ec266006d042`，8001，30 nodes，sig `ea0dfedaf76d54eb`。
+  `11:27:08.122Z` accepted，`11:28:51.287Z` gateway `provider.collect.end`（1 output）；
+  DB 最终 `completed` revision 19，且始终只有这一次 attempt，状态 `succeeded/running`。
+  history `status_str=success`，实际图包含 `h3-realism-people-t2v-i2v-r2v.safetensors` 与本次
+  `LoadImage` `h3-22794f93…png`；该远端 input `/view` 与项目原图均为 sha256
+  `1c69a754b8e1727f24ad42c8880b335d7131d9f9070e62603636972d3f6a8af3`。
+  产物 `Local H3_00033_.mp4`，1,138,208 B，sha256
+  `cc4461de95797999c2b332131cc173ab1e7c521f0b218cddbb626a0a638a570a`；`/view`、
+  `store/ver_da426331f018.mp4` 与新 assets `FalI2V queue-epoch 修复后首跑.mp4` 同哈希且后两者同
+  inode。版本 `ver_da426331f018` / resource `res_3198aa0d0f8e` ready，outbox 已发布，画布成员
+  `mem_c80a24e1e02f` 已在 `cmp_dfdcdf341f54` 落库。
+- **R2V**：task `tsk_99806e1f89fe`，submission `tsk_99806e1f89fe:generate:0:1`，prompt
+  `49bfc3c8-9fb7-42a1-b9cc-dec14d8eaaca`，8000，31 nodes，sig `8cf53c338c09465c`。
+  `11:34:55.513Z` accepted，`11:36:47.353Z` gateway `provider.collect.end`（1 output）；
+  DB 最终 `completed` revision 19，同样只有一次 attempt。history success，实际图命中同一 fal
+  realism LoRA，且唯一 `ref_image_0` 接本次 `LoadImage` `h3-3782eae4…png`；远端 input `/view`、
+  `store/ver_afa09bac6074.png` 与项目原图均为上述 `1c69a754…a8af3`。
+  产物 `Local H3_00034_.mp4`，1,285,178 B，sha256
+  `dd9d21a9ecf673d0a436abdcbde72c593a8ad8378c84a801b6c18b70ff561903`；`/view`、
+  `store/ver_e455bb318ffe.mp4` 与新 assets `FalR2V queue-epoch 修复后首跑.mp4` 同哈希且后两者同
+  inode。版本 `ver_e455bb318ffe` / resource `res_98c7265969fe` ready，outbox 已发布，画布成员
+  `mem_5da6215b8134` 已在 `cmp_84e818b4056d` 落库。
+
+两个新 task 的 gateway 日志均未再出现 `COMFYUI_PROMPT_LOST` 或 `PROVIDER_OUTCOME_UNKNOWN`，也没有
+第二次生成 attempt。由此可把 queue epoch 修复记为“I2V/R2V 各一次真实全新首跑复验通过”；但样本不能
+证明所有上游短暂可见性延迟都已消失，I2V 历史首次故障本身仍不能进一步细分。两次
+`design-generations.jsonl` 都只有 submit、没有 finish；这与既有 WS 观察层缺口一致，本次只记录现象，
+没有改扫描器或把缺帧算作生成失败，gateway collect、DB/outbox 和画布成员是本次终态依据。
+
+复验时全部 `tests/test_*.py`（含 Design 36 项）及 `git diff --check` 通过；`ctl doctor` 退出 0，
+仅远端 Mac 无 NVIDIA 探测对应的既有 `vram_headroom_skipped` WARN；`design-status` 为 responding、
+`drift=[]`，工作区与 service 的 `design_proxy.py`/`shim.py` 哈希一致。画面美学是否符合创作预期不在
+自动哈希与状态验收内，未代替用户作主观判断。
