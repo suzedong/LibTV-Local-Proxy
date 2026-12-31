@@ -105,8 +105,11 @@ launchd 每 15 s 重试 → `ctl tail --src design --level warn` 一眼可见（
 client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
 代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。`/queue` 在多上游时由代理并发查询并
 合并 `queue_running` / `queue_pending`（0.5 s 单飞缓存），任一上游不可用就返回 502，而不是给出
-可能漏掉任务的残缺队列；`/history/{prompt_id}` 仍按精确亲和转发。这套部署的 input/output 目录由
-三台共享，因此不复制上传；换部署若目录不共享，需另补素材 fan-out。
+可能漏掉任务的残缺队列；`/history/{prompt_id}` 仍按精确亲和转发。三台远端的 input/output 目录虽由
+当前部署共享，Mac gateway 暂存的 `<hub-data>/userdata/input` 却不会自动出现在远端：`/prompt` 选定
+上游后，代理会检查 `LoadImage` / `LoadVideo` / `LoadAudio` 的输入引用，缺失时从本机输入目录流式补传
+到**本次选中的上游**并记录 input 亲和。只接受该目录内的普通文件，忽略 output/temp、绝对路径与 `..`；
+这不是三实例全量 fan-out，换非共享远端目录时已有 output 的跨实例读取仍需另做同步。
 **客户端还有独立并发闸**：4.0.25 gateway 的 `LOCAL_TASK_LIMIT=2`，本地任务最多两个执行槽，第三个
 在 gateway 队列等待；代理的三实例容量不能突破这个常量。`SharedComputeCapacityAdapter` 把 H3、Qwen
 等所有本地模型统一归入 `local-processing`，所以**不是每个模型各 2 槽**；canvas 与 agent（日志
@@ -289,16 +292,20 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 | BF16 满血 T2I（12-29） | 实际采样成功，证明新补的 BF16 权重可用，不只是 `/object_info` 可见 | 不代表 BF16 turbo、其他图片/音频模板都已采样 |
 | 12-31 图像/视频真跑 | 验证 WS 旁路、独立探针与四段观察链；三次台账均无 `finish`，③ 仍走首个 `/view` 回退 | 不扩大上述模板采样矩阵 |
 | 12-31 旧卡片 `/run` 复核 | 已确证断在 Design 4.0.25 renderer：gateway 发 `openPlugin/pluginOpenRequest` 并等 90 s ack，但 renderer 未消费 `openPlugin`；与 18188 反代无关。决定不改第三方，状态 WONTFIX-UPSTREAM | 不能宣称 `/run` 已修复；也不能把它等同于聊天/internal 入口或普通模板提交 |
+| 12-31 完整可测矩阵 | BF16 turbo T2I、标准 I2V/R2V、fal T2V/I2V/R2V、图片＋视频混合均真实 success，并核对 history 的实际 loader/LoRA/素材、store 校验和与 assets；排队取消、运行态取消及真实 `provider_running` 取消均到 `cancelled`。queue 单上游失败整体 502 由合成回归覆盖，逐项 task/pid 见 RESEARCH §2 | fal 卡片名里的 BF16 不代表实际 UNET 是 BF16；fal I2V/R2V 各有一次首跑被 gateway 误判失败、重试成功，不能记成一次通过或竞争已修复；未采样模板仍不能外推 |
 
 **仍未验证 / 不再作为我方修复项**：
 
 - 旧画布卡片 `/run` → workflow `/run` → gateway ack 是**上游 4.0.25 协议断链**，已按用户决策明确
   不 patch 第三方；它不是我方 proxy 的待修项，也不表示「所有画布提交都到不了 `/prompt`」。
   证据与升级后的复查方法见 RESEARCH §2 末节。
-- I2V/R2V、三种 fal LoRA、BF16 turbo 独立采样与混合素材仍缺真跑；多编辑器/多 client 的状态一致性
-  不在当前承诺内。并发 `/queue` 聚合已由 12-31 三任务与 agent 三模型真跑覆盖；单上游故障时返回 502、
-  取消流程读取合并队列尚未做故障注入/取消真跑。
-- 28 个模板的本地 `ready` 与远端权重齐全，都不能代替逐图采样验证。
+- 仍未逐模板采样：IR 2K、其他图片 edit、本轮未选的音频/图片/视频变体与 28 模板其余组合；
+  多编辑器/多 client 的状态一致性也不在当前承诺内。本地 `ready` 与远端权重齐全不能代替真跑。
+- fal I2V/R2V 的首次提交均 `/prompt` 200、远端继续执行，却被 gateway 以 “no longer has this task
+  in its queue or history” 判失败；同一 task 重试后成功。提交与首次状态读取之间的 queue/history
+  快照竞争仍未定位，本轮没有再改 queue 一致性，也不能宣称该误判已经消失。
+- 并发 `/queue` 聚合已由真实多任务覆盖；单上游故障返回 502 只有合成回归，未真实停远端进程。
+  取消已覆盖 gateway 客户端排队、远端排队和真实执行中三种状态；`/run` 卡片本身仍属上述上游断链。
 - Design 画布不导出 AX，输入条 Return 是换行；图片文本节点聚焦后用 **Cmd+Return** 提交，底部 `⊕/箭头` 是工具栏。
   `ctl generate` 的 AppleScript/AX 驱动**不适用于第三条线**。
 
@@ -313,7 +320,8 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
   冷启动三台取首个 200、上游全失败仍返回最后成功体）；client/prompt/file/name 亲和与
-  运行中任务的重启恢复；CORS/PNA 与跨站头剥离在 HTTP/WS 假上游往返中覆盖；
+  运行中任务的重启恢复；`/prompt` 本地图片/视频/音频引用的安全路径、HEAD、缺失上传、二次跳过与
+  input 亲和；queue 三上游合并、单飞缓存及单上游失败整体 502；CORS/PNA 与跨站头剥离在 HTTP/WS 假上游往返中覆盖；
   流式 `/view` 提前 EOF 时关闭连接且代理存活；28 变体 installs 的双哈希/幂等/可逆、
   未知官方图与用户改过的文件拒绝覆盖、`ref2va` 派生与 int8 保持不变、
   预检 marker 只删自有文件；服务化 3 项（plist 指状态根副本而非仓库路径、RunAtLoad/KeepAlive/
@@ -332,7 +340,7 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 
 **缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
 都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6），
-I2V/R2V/LoRA 等组合仍待采样。
+IR 2K、其他图片 edit 与其余模板仍待采样，fal 首跑状态误判也尚未收口。
 
 ---
 

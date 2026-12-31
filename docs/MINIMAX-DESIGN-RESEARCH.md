@@ -1088,3 +1088,90 @@ TUI 本轮不再改：`[`/`]` 任务切换与 `tasks[]` 已覆盖进入 gateway 
 `resource:"local"`，再调用同一个 `GenerationQueueService.tryAcquireTask()`；`LOCAL_TASK_LIMIT=2`
 对该组生效。agent 只把 `source` 标成 `agent`，没有绕过容量闸。云端自定义/模型任务仍按 provider
 或原 model 分组，不能把这里的结论套到云端额度。
+
+#### 完整可测矩阵：本地素材补传、七组真跑与两类取消（2026-12-31 15:41–16:38）
+
+本轮按用户选定的完整矩阵执行，参考素材只用本轮生成的图片/视频，没有批量读取“安妮的夏天-2”。
+验收不只看模板名或 `ready`：每项都核对 gateway task、proxy `/prompt`、history 实际节点与输出，
+再核对项目 `store/` 的 sha256 和 `assets/` 物化。
+
+**先修真实阻断：Mac 本地参考图没有自动到远端。** 标准 I2V 首次 task `tsk_2336e9af1c16` 被远端
+以 `LoadImage 114` 的 `h3-0f32517c….png` 无效/缺失拒绝（HTTP 400）；该文件在 Mac 的
+`<hub-data>/userdata/input` 存在，三台远端当时均 404。随后 `design_proxy.py` 增加 prompt 媒体暂存：
+只识别 `LoadImage.image`、`LoadVideo.file/video`、`LoadAudio.audio/file`，拒绝 output/temp、绝对路径和
+`..`；在选定上游后逐个 `HEAD /view?type=input`，仅 200 视为存在，缺失才流式 `POST /upload/image`，
+成功后记录 input 亲和。它不是三实例全量 fan-out。第一次上传使用长 multipart boundary 时远端稳定 500，
+改成 `LibTVH3` + 16 位 hex 的短 boundary 后真实上传成功；只能确认相关性，不能断言远端解析的具体原因。
+`test_design_proxy.py` 增至 34 项并全部通过；经用户明确授权后执行 `design-install-service --force`。
+后续七次 `/prompt` 前的 `prompt.media` 均按选中上游补传，第二次相同引用可跳过。
+
+成功样本如下。prompt 是 task `input_json.request.prompt` 原文；upstream 是 proxy 实际 POST `/prompt`
+的实例，不是事后按模板推测。
+
+1. **BF16 turbo T2I**：`tsk_e3c808dd907f` / `e7fb7bbf-2efa-4ba1-beab-e098ea287054` / 8002。
+   prompt：“BF16验收：一个戴红色围巾的女孩，半身像，简洁纯色背景，方形构图。” history 的
+   `UNETLoader=qwen_image_2.1_turbo_bf16.safetensors`，不是只看 capability 名称；输出
+   `Local H3_00022.png`（1024×1024），项目 `Qwen Image 2.1 Turbo-2` 的
+   `store/ver_c3c93d1e28d0.png` 与 `assets/0-Local_H3_00022.png` 均存在。
+2. **标准 I2V**：`tsk_2336e9af1c16` / `0e77f7e0-6778-4156-b10b-7e292ea16a02` / 8002。
+   prompt：“I2V验收：女孩轻轻微笑并转头看向镜头，红色围巾随微风摆动，镜头缓慢推进，保持人物与背景一致。”
+   实际走 `minimax_h3_int8_i2v`，`LoadImage 114=h3-7c51dae4….png` 由本轮补传；输出
+   `Local H3_00023_.mp4`，`H3轻量版-首尾帧工作流` 的 store 校验和匹配，assets 为
+   `0-Local_H3_00023_.mp4`。
+3. **标准 R2V**：`tsk_5a1b4670d38b` / `a3a5b291-d871-493f-b1a7-c15c8ecfaa6a` / 8001。
+   prompt：“R2V验收：参考图中的女孩轻轻转身并微笑，红色围巾自然摆动，镜头缓慢推进，保持人物、服装和背景一致。”
+   实际走 `minimax_h3_int8_r2v`，参考图 `h3-85b03362….png` 补传成功；输出
+   `Local H3_00024_.mp4`，`H3轻量版-多参考工作流` 的 store/assets 物化通过。
+4. **fal T2V**：`tsk_9ba322e0e1af` / `9eb9d03b-2c75-48bf-accd-d3a0f35d084e` / 8000。
+   prompt：“FalT2V验收：一只白色小鸟掠过平静湖面，翅膀带起细小水花，晨光柔和，镜头跟随小鸟，电影感，音画同步。”
+   history 见 `h3-realism-people-t2v-i2v-r2v.safetensors`、strength 1.0；实际 UNET 是
+   `minimax_h3_fl2va_pruned_int8_convrot.safetensors`，不能记成 BF16 底座。输出
+   `Local H3_00025_.mp4`，`H3满血版-fal LoRA-文生视频工` 的 store/assets 通过。
+5. **fal I2V retry**：同一 task `tsk_5885cd81c04e`，首次 pid
+   `fd16434b-60fb-47bc-85c0-db7d3d41eaf3`（8002）被 gateway 过早判失败；成功 retry pid
+   `53ed39f8-7867-4897-8878-06c5b61532c2` / 8001。
+   prompt：“FalI2V验收：参考图中的女孩轻轻微笑，红色围巾随风摆动，镜头缓慢推进，保持人物与背景一致。”
+   retry 的 realism LoRA、I2V 入口和 `LoadImage=h3-34241cd8….png` 均在 history；输出
+   `Local H3_00027_.mp4`，`H3满血版-fal LoRA-首尾帧工作` 的 store/assets 通过。
+6. **fal R2V retry**：同一 task `tsk_e5c82c8697a2`，首次 pid
+   `dbc699a9-4c80-4d24-9d8a-71023c9bad33`（8000）同样被过早判失败；成功 retry pid
+   `200904e7-9e22-43ae-b858-30aa3adff30b` / 8001。
+   prompt：“FalR2V验收：参考图中的女孩轻轻转身微笑，红色围巾自然摆动，镜头缓慢推进，保持人物、服装和背景一致。”
+   retry 的 R2V 节点、realism LoRA 和参考图 `h3-342b29d4….png` 均正确；输出
+   `Local H3_00029_.mp4`，`H3满血版-fal LoRA-多参考工作` 的 store/assets 通过。
+7. **图片＋视频混合素材**：`tsk_ed77b87f3ac8` / `cbedbd87-196d-4b3a-9f8f-98488e09329a` / 8000。
+   prompt：“混合素材验收：以第一张图片作为人物形象，参考第二段视频的轻微转身和镜头运动，让女孩保持红围巾与背景一致，动作自然，音画同步。”
+   两个引用分别是本轮 BF16 PNG `h3-9aae107c….png` 和标准 I2V MP4
+   `h3-ec4c31cc….mp4`，`prompt.media uploaded` 同时包含二者；history 的 `LoadImage` 与
+   `LoadVideo` 分别引用它们。输出 `Local H3_00030_.mp4`，项目 `H3轻量版-多参考工作流-2`
+   的主输出和随任务保存的参考视频均有 store 文件，主视频与 assets 物化通过。
+
+**fal 首跑误判没有被“retry 成功”抹掉。** 两个首次 prompt 都是 `/prompt` 200，远端继续执行；
+约 0.6 s 后 gateway 报 `PROVIDER_FAILED: ComfyUI no longer has this task in its queue or history`，
+并记录 `PROVIDER_OUTCOME_UNKNOWN`。gateway 的判定顺序是 history 为空后检查 `/queue`，再复查 history；
+代理 `/queue` 已有 0.5 s 缓存和单飞。当前只能说“提交后首次状态读取与 queue/history 快照存在竞争”
+符合全部日志，**具体是哪一份陈旧快照尚未证实**。本轮未再修改 queue 一致性；两次成功只证明 retry
+可恢复，不证明首跑误判已修复。
+
+**取消必须走新 task resolve，不是旧的 no-op 或 agent 停止。** 对 4.0.25 实测：
+
+- `POST /api/generation-queue/cancel` 只读取 `node_id`；只传 `taskId` 返回
+  `201 {"ok":true,"paused":false}`，实际没有取消。
+- `POST /api/generation/cancel` 是旧画布入口，需要真实 canvas `node_id`；新 v3 任务不一定把该 ID
+  放在 task input 中。agent 停止按钮只中断 agent 等待，不会取消已提交的远端任务。
+- 新 v3 画布使用 `POST /api/v3/tasks/{taskId}/resolve`，body 为
+  `{requestId, expectedRevision, action:"stop"}`。写请求需要与该 workspace 匹配的
+  `x-hilo-workspace`、`x-hilo-workspace-instance`、`x-hilo-workspace-generation`；端口和 claim
+  每个 workspace 不同，应从进程/现场发现，不能把 8015 等临时端口写死成架构契约。
+
+三项取消证据：
+
+| 状态 | task / pid | 结果 |
+| --- | --- | --- |
+| gateway 客户端排队，尚无 provider attempt | `tsk_2e3b5c39727f`（`H3轻量版-文生视频工作流-3`） | 08:18:38Z resolve；最终 `cancelled`，attempts=0、无 pid，预留输出文件不存在 |
+| 已提交，远端 `provider_queued` | `tsk_ff2b65c566d3` / `496727ef-84fd-4625-99fe-1eb78ebc514c` / 8002 | 08:34:35Z stop；proxy `POST /api/jobs/496727ef…/cancel` 200，gateway `provider.cancel=cancelled`、task `cancelled`；history 为空，聚合 queue 无 pid |
+| 真实 `provider_running`（此前 agent stop 遗留） | `tsk_d7b4d551e1b6` / `e62af2fc-684e-432f-8ac0-1cd325f00047` / 8002 | 08:36:51Z stop；远端 cancel 多次 200，08:37:00Z gateway `cancelled`。history 保留 `status_str=error, completed=false`，消息明确为 `execution_interrupted`（`VAEDecodeAudio 105:23`），`outputs={}`，queue 无 pid；这是预期中断，不是模型计算失败 |
+
+收尾时 `ctl doctor` 显示正在生成任务 0、Design 服务副本与工作区一致；只有三实例显存吃紧的既有 WARN。
+全部 `tests/test_*.py` 通过，`git diff --check` 通过。仍未覆盖 IR 2K、其他图片 edit、其余未选模板，
+也未真实停掉任一远端 upstream 来做 queue 故障注入；单上游 502 目前是合成回归。

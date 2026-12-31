@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("H3_LOG_DIR", os.path.join(tempfile.gettempdir(), "h3_test_logs"))
@@ -1367,6 +1369,115 @@ def test_probe_is_the_second_eye_when_the_browser_ws_is_gone():
         d.shim._probes.update(real_probes)
         proxy.shutdown()
         proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_prompt_media_refs_only_accepts_loader_inputs_and_safe_local_paths():
+    request_json = {"prompt": {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "h3-ref.png"}},
+        "2": {"class_type": "LoadVideo", "inputs": {"file": "h3-ref.mp4"}},
+        "3": {"class_type": "LoadAudio", "inputs": {"audio": "h3-ref.wav"}},
+        "4": {"class_type": "UNETLoader", "inputs": {"unet_name": "model.safetensors"}},
+        "5": {"class_type": "LoadImage", "inputs": {"image": "../../outside.png"}},
+        "6": {"class_type": "LoadImage", "inputs": {"image": "clip.png [output]"}},
+    }}
+    assert d.prompt_media_refs(request_json) == [
+        "h3-ref.png", "h3-ref.mp4", "h3-ref.wav"]
+    with tempfile.TemporaryDirectory() as root:
+        os.makedirs(os.path.join(root, "input"))
+        assert d.local_media_path(root, "h3-ref.png") == ""
+        outside = os.path.join(os.path.dirname(root), os.path.basename(root) + "-outside.png")
+        with open(outside, "wb") as fh:
+            fh.write(b"outside")
+        try:
+            assert d.local_media_path(root, "../../outside.png") == ""
+        finally:
+            os.remove(outside)
+
+
+def test_prompt_stages_local_gateway_media_before_forwarding_and_skips_existing():
+    class MediaUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _json(self, status, value):
+            raw = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+
+        def do_HEAD(self):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            name = (query.get("filename") or [""])[0]
+            self.server.head_requests.append(name)
+            self._json(200 if name in self.server.media else 404, {})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            if path == "/upload/image":
+                match = re.search(br'name="image"; filename="([^"]+)"', raw)
+                assert match, raw[:500]
+                name = match.group(1).decode()
+                self.server.uploads.append((name, raw))
+                self.server.media.add(name)
+                self._json(200, {"name": name, "subfolder": "", "type": "input"})
+                return
+            assert path == "/prompt", path
+            self.server.prompts += 1
+            self._json(200, {"prompt_id": "p-media", "number": 1, "node_errors": {}})
+
+    root = tempfile.mkdtemp(prefix="h3_design_media_")
+    userdata = os.path.join(root, "userdata")
+    input_dir = os.path.join(userdata, "input")
+    os.makedirs(input_dir)
+    payloads = {"h3-ref.png": b"PNG-TEST", "h3-ref.mp4": b"MP4-TEST", "h3-ref.wav": b"WAV-TEST"}
+    for name, payload in payloads.items():
+        with open(os.path.join(input_dir, name), "wb") as fh:
+            fh.write(payload)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), MediaUpstream)
+    upstream.daemon_threads = True
+    upstream.media = set()
+    upstream.uploads = []
+    upstream.head_requests = []
+    upstream.prompts = 0
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    proxy = None
+    try:
+        router = d.Router([("127.0.0.1", upstream.server_address[1])])
+        proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        prompt = {"1": {"class_type": "LoadImage", "inputs": {"image": "h3-ref.png"}},
+                  "2": {"class_type": "LoadVideo", "inputs": {"file": "h3-ref.mp4"}},
+                  "3": {"class_type": "LoadAudio", "inputs": {"audio": "h3-ref.wav"}},
+                  "4": {"class_type": "LoadImage", "inputs": {"image": "remote-only.png"}}}
+        body = json.dumps({"client_id": "c-media", "prompt": prompt}).encode()
+        headers = {"Content-Type": "application/json"}
+        status, _, raw = request(proxy.server_address[1], "POST", "/prompt", body, headers)
+        assert status == 200, raw[:500]
+        assert [name for name, _ in upstream.uploads] == list(payloads)
+        assert all(payload in upload_raw for (name, upload_raw), payload
+                   in zip(upstream.uploads, payloads.values()))
+        assert upstream.prompts == 1
+        assert router.files[("input", "", "h3-ref.png")] == 0
+
+        status, _, raw = request(proxy.server_address[1], "POST", "/prompt", body, headers)
+        assert status == 200, raw[:500]
+        assert len(upstream.uploads) == 3, "HEAD 已确认存在的素材不应重复上传"
+        assert upstream.prompts == 2
+        assert upstream.head_requests.count("remote-only.png") == 0, "本地没有的文件交给上游判定"
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
         upstream.shutdown()
         upstream.server_close()
 

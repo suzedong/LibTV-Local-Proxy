@@ -1183,6 +1183,60 @@ def parse_addr(value: str) -> tuple[str, int]:
     return host, int(port)
 
 
+MEDIA_LOADER_INPUTS = {
+    "LoadImage": ("image",),
+    "LoadVideo": ("file", "video"),
+    "LoadAudio": ("audio", "file"),
+}
+
+
+def prompt_media_refs(request_json) -> list[str]:
+    """返回 prompt 中引用的 input 相对路径；远端已有的文件可忽略本地副本。"""
+    if not isinstance(request_json, dict):
+        return []
+    prompt = request_json.get("prompt")
+    if not isinstance(prompt, dict):
+        return []
+    refs: list[str] = []
+    seen: set[str] = set()
+    for node in prompt.values():
+        if not isinstance(node, dict):
+            continue
+        keys = MEDIA_LOADER_INPUTS.get(node.get("class_type"))
+        if not keys:
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for key in keys:
+            value = inputs.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            match = re.match(r"^(.*) \[(input|output|temp)\]$", value)
+            if match:
+                if match.group(2) != "input":
+                    continue
+                value = match.group(1)
+            value = value.replace("\\", "/")
+            if not value or value.startswith("/") or ".." in value.split("/"):
+                continue
+            if value in seen:
+                continue
+            seen.add(value)
+            refs.append(value)
+    return refs
+
+
+def local_media_path(userdata: str, ref: str) -> str:
+    root = os.path.realpath(os.path.join(userdata, "input"))
+    path = os.path.realpath(os.path.join(root, *ref.split("/")))
+    try:
+        inside = os.path.commonpath((root, path)) == root
+    except ValueError:
+        inside = False
+    return path if inside and os.path.isfile(path) else ""
+
+
 class Router:
     """client/prompt/file 到固定上游的映射，可原子恢复到同一组上游。"""
 
@@ -1418,6 +1472,11 @@ class Router:
                 changed = True
         return changed
 
+    def remember_input(self, subfolder: str, name: str, idx: int) -> None:
+        with self.lock:
+            if self._remember_file("input", subfolder, name, idx):
+                self._save_locked()
+
     def _learn_files(self, value, idx: int, prompt_id: str = "") -> bool:
         changed = False
         if isinstance(value, dict):
@@ -1491,6 +1550,81 @@ class Handler(BaseHTTPRequestHandler):
         host, port = self.server.router.upstreams[idx]
         conn = http.client.HTTPConnection(host, port, timeout=300)
         return conn, (host, port)
+
+    def _input_exists(self, idx: int, subfolder: str, name: str) -> bool:
+        query = urllib.parse.urlencode({"filename": name, "type": "input", "subfolder": subfolder})
+        conn, _ = self._upstream(idx)
+        try:
+            conn.request("HEAD", "/view?" + query)
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status == 200
+        finally:
+            conn.close()
+
+    def _upload_input(self, idx: int, path: str, subfolder: str, name: str) -> None:
+        boundary = "LibTVH3" + hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+        host, port = self.server.router.upstreams[idx]
+        file_size = os.path.getsize(path)
+        head = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="type"\r\n\r\ninput\r\n'
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="subfolder"\r\n\r\n'
+            f"{subfolder}\r\n"
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="image"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("ascii")
+        conn = http.client.HTTPConnection(host, port, timeout=300)
+        try:
+            conn.putrequest("POST", "/upload/image")
+            conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            conn.putheader("Content-Length", str(len(head) + file_size + len(tail)))
+            conn.endheaders()
+            conn.send(head)
+            with open(path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            conn.send(tail)
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status != 200:
+                raise OSError(f"参考素材上传 {host}:{port} 失败：HTTP {resp.status} "
+                              + data[:300].decode("utf-8", "replace"))
+            try:
+                result = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                result = {}
+            if result.get("name") != name or result.get("subfolder", "") != subfolder:
+                raise OSError(f"参考素材上传后的名称不一致：{result!r}，原路径 {subfolder}/{name}")
+        finally:
+            conn.close()
+
+    def _stage_prompt_media(self, idx: int, request_json) -> None:
+        uploaded: list[str] = []
+        existing: list[str] = []
+        for ref in prompt_media_refs(request_json):
+            path = local_media_path(self.server.userdata, ref)
+            if not path:
+                continue
+            subfolder, _, name = ref.rpartition("/")
+            if self._input_exists(idx, subfolder, name):
+                existing.append(ref)
+            else:
+                self._upload_input(idx, path, subfolder, name)
+                uploaded.append(ref)
+            self.server.router.remember_input(subfolder, name, idx)
+        if uploaded or existing:
+            host, port = self.server.router.upstreams[idx]
+            ev("prompt.media", {"upstream": f"{host}:{port}",
+                                "uploaded": uploaded, "existing": existing})
 
     def _send_response(self, resp, data: bytes | None) -> None:
         self.send_response(resp.status, resp.reason)
@@ -1661,6 +1795,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         conn = None
         try:
+            if self.command == "POST" and route_path == "/prompt":
+                self._stage_prompt_media(idx, request_json)
             conn, upstream = self._upstream(idx)
             conn.request(self.command, self.path, body=body or None, headers=self._headers())
             resp = conn.getresponse()
