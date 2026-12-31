@@ -39,6 +39,8 @@ DEFAULT_DATA_DIR = (os.environ.get("HUB_PLUGIN_DATA_DIR")
                     or os.path.expanduser("~/.hub/plugin-data/comfyui"))
 DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundled-plugins/comfyui"
 DEFAULT_UPSTREAMS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
+QUEUE_FETCH_TIMEOUT = 10
+QUEUE_CACHE_TTL = 0.5
 DEFAULT_PORT = 18188
 DEFAULT_GATEWAY = "http://127.0.0.1:8001"
 H3_MODEL_SWAPS = {
@@ -1192,6 +1194,7 @@ class Router:
         self.clients: dict[str, int] = {}
         self.prompts: dict[str, int] = {}
         self.files: dict[tuple[str, str, str], int] = {}
+        self.file_prompts: dict[tuple[str, str, str], set[str]] = {}
         self.names: dict[str, int] = {}
         self.rr = 0
         self.last: int | None = None
@@ -1300,6 +1303,21 @@ class Router:
         kind = (query.get("type") or [""])[0]
         return self.files.get((kind, subfolder, name), self.names.get(name))
 
+    def view_prompt_id(self, path: str, query: dict) -> str:
+        if path != "/view" or not query.get("filename"):
+            return ""
+        name = query["filename"][0]
+        with self.lock:
+            if "subfolder" in query and "type" in query:
+                subfolder = (query.get("subfolder") or [""])[0]
+                kind = (query.get("type") or [""])[0]
+                prompt_ids = self.file_prompts.get((kind, subfolder, name), set())
+            else:
+                prompt_ids = {pid
+                              for (kind, subfolder, filename), pids in self.file_prompts.items()
+                              if filename == name for pid in pids}
+        return next(iter(prompt_ids)) if len(prompt_ids) == 1 else ""
+
     def choose(self, method: str, path: str, query: dict, request_json=None) -> int:
         client = self._client(query, request_json)
         prompt_id = self._prompt_id(path, query)
@@ -1377,7 +1395,7 @@ class Router:
                         if self.prompts.get(history_id) != idx:
                             self.prompts[history_id] = idx
                             changed = True
-                        if self._learn_files(entry.get("outputs"), idx):
+                        if self._learn_files(entry.get("outputs"), idx, history_id):
                             changed = True
             if changed:
                 self._save_locked()
@@ -1400,19 +1418,22 @@ class Router:
                 changed = True
         return changed
 
-    def _learn_files(self, value, idx: int) -> bool:
+    def _learn_files(self, value, idx: int, prompt_id: str = "") -> bool:
         changed = False
         if isinstance(value, dict):
             name = value.get("filename")
             if isinstance(name, str):
-                changed = self._remember_file(
-                    value.get("type") or "output", value.get("subfolder") or "", name, idx)
+                kind = value.get("type") or "output"
+                subfolder = value.get("subfolder") or ""
+                changed = self._remember_file(kind, subfolder, name, idx)
+                if prompt_id and isinstance(kind, str) and isinstance(subfolder, str):
+                    self.file_prompts.setdefault((kind, subfolder, name), set()).add(prompt_id)
             for child in value.values():
-                if self._learn_files(child, idx):
+                if self._learn_files(child, idx, prompt_id):
                     changed = True
         elif isinstance(value, list):
             for child in value:
-                if self._learn_files(child, idx):
+                if self._learn_files(child, idx, prompt_id):
                     changed = True
         return changed
 
@@ -1424,6 +1445,8 @@ class DesignHTTPServer(ThreadingHTTPServer):
     def __init__(self, address, router: Router, userdata: str, state_dir: str | None = None):
         self.router = router
         self.userdata = userdata
+        self.queue_lock = threading.Lock()
+        self.queue_cache: tuple[float, str, bytes] | None = None
         super().__init__(address, Handler)
         self.stats_cache = SystemStatsCache(
             router.upstreams, userdata, self.server_address[1], state_dir)
@@ -1529,6 +1552,86 @@ class Handler(BaseHTTPRequestHandler):
             if refresh:
                 threading.Thread(target=cache.refresh, daemon=True).start()
 
+    def _queue_one(self, idx: int) -> tuple[dict | None, str]:
+        host, port = self.server.router.upstreams[idx]
+        name = f"{host}:{port}"
+        conn = http.client.HTTPConnection(host, port, timeout=QUEUE_FETCH_TIMEOUT)
+        try:
+            headers = self._headers()
+            headers["Accept-Encoding"] = "identity"
+            conn.request("GET", self.path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                return None, f"{name}: HTTP {resp.status}"
+            data = json.loads(raw.decode("utf-8"))
+            if (not isinstance(data, dict)
+                    or not isinstance(data.get("queue_running"), list)
+                    or not isinstance(data.get("queue_pending"), list)):
+                return None, f"{name}: invalid queue response"
+            return data, ""
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            return None, f"{name}: {type(exc).__name__}: {exc}"
+        finally:
+            conn.close()
+
+    def _handle_queue(self, path: str) -> None:
+        # gateway 用 /queue 判断 prompt 是否还活着；只返回某一台会把其他卡上的任务误判为丢失。
+        # 锁同时承担单飞：并发查询等待同一份结果，TTL 内不再重复打三台。
+        with self.server.queue_lock:
+            cached = self.server.queue_cache
+            if cached and cached[1] == self.path and time.monotonic() - cached[0] <= QUEUE_CACHE_TTL:
+                body = cached[2]
+                cached_queue = True
+            else:
+                results: list[tuple[dict | None, str] | None] = [None] * len(self.server.router.upstreams)
+
+                def fetch(idx: int) -> None:
+                    results[idx] = self._queue_one(idx)
+
+                threads = [threading.Thread(target=fetch, args=(idx,), daemon=True)
+                           for idx in range(len(results))]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                queues = []
+                errors = []
+                for result in results:
+                    data, error = result or (None, "missing result")
+                    if data is not None:
+                        queues.append(data)
+                    if error:
+                        errors.append(error)
+                if errors or len(queues) != len(results):
+                    detail = "; ".join(errors) or "queue fanout incomplete"
+                    ev("upstream.error", {"path": path, "err": detail}, "error")
+                    self.send_error(502, "queue upstream unavailable")
+                    return
+                merged: dict = {}
+                for data in queues:
+                    for key, value in data.items():
+                        if key in ("queue_running", "queue_pending"):
+                            merged.setdefault(key, []).extend(value)
+                        elif key not in merged:
+                            merged[key] = value
+                body = json.dumps(merged, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.server.queue_cache = (time.monotonic(), self.path, body)
+                cached_queue = False
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+        ev("http.request", {
+            "method": "GET", "path": path, "status": 200,
+            "upstream": "all", "upstreams": [f"{h}:{p}" for h, p in self.server.router.upstreams],
+            "queueCache": "hit" if cached_queue else "miss",
+            "queueRunning": len(merged.get("queue_running", [])) if not cached_queue else None,
+        })
+
     def _handle(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -1547,6 +1650,9 @@ class Handler(BaseHTTPRequestHandler):
                 request_json = None
         if self.command == "GET" and route_path == "/system_stats":
             self._handle_system_stats(path)
+            return
+        if self.command == "GET" and route_path == "/queue" and len(self.server.router.upstreams) > 1:
+            self._handle_queue(path)
             return
         idx = self.server.router.choose(self.command, route_path, query, request_json)
         buffer_response = (
@@ -1575,6 +1681,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             event = {"method": self.command, "path": path or "/",
                      "status": resp.status, "upstream": f"{upstream[0]}:{upstream[1]}"}
+            if self.command == "GET" and route_path == "/view":
+                prompt_id = self.server.router.view_prompt_id(route_path, query)
+                if prompt_id:
+                    event["prompt_id"] = prompt_id
             if self.command == "POST" and route_path == "/prompt" and data and self.server.router.state_dir:
                 try:
                     resp_json = json.loads(data.decode("utf-8", "ignore"))

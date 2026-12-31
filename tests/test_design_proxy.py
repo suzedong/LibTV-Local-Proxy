@@ -287,6 +287,25 @@ def test_router_persists_and_restores_running_task_affinity():
             {"filename": "out-b.png", "subfolder": "", "type": "output"}]}}}}).encode()
         query = {"client_id": ["c-b"]}
         first.remember("GET", "/history/p1", query, None, 200, history)
+        view_query = {"filename": ["out-b.png"], "subfolder": [""], "type": ["output"]}
+        assert first.view_prompt_id("/view", view_query) == "p1"
+        assert first.view_prompt_id(
+            "/view", {"filename": ["out-b.png"], "type": ["output"]}) == "p1"
+        assert first.view_prompt_id("/view", {"filename": ["missing.png"]}) == ""
+        assert first.view_prompt_id("/history/p1", view_query) == ""
+
+        history2 = json.dumps({"p2": {"outputs": {"9": {"images": [
+            {"filename": "out-b.png", "subfolder": "other", "type": "output"}]}}}}).encode()
+        first.remember("GET", "/history/p2", query, None, 200, history2)
+        assert first.view_prompt_id("/view", view_query) == "p1"
+        assert first.view_prompt_id(
+            "/view", {"filename": ["out-b.png"], "type": ["output"]}) == ""
+
+        history3 = json.dumps({"p3": {"outputs": {"9": {"images": [
+            {"filename": "out-b.png", "subfolder": "", "type": "output"}]}}}}).encode()
+        first.remember("GET", "/history/p3", query, None, 200, history3)
+        assert first.view_prompt_id("/view", view_query) == "", "同名产物属于多个 prompt 时不得猜"
+
         route_path = os.path.join(state_dir, "router-routes.json")
         assert os.path.isfile(route_path)
         assert os.stat(route_path).st_mode & 0o777 == 0o600
@@ -295,8 +314,8 @@ def test_router_persists_and_restores_running_task_affinity():
         assert restored.clients == {"c-a": 0, "c-b": 1}
         assert restored.prompts["p1"] == 1
         assert restored.choose("GET", "/history/p1", query) == 1
-        view_query = {"filename": ["out-b.png"], "subfolder": [""], "type": ["output"]}
         assert restored.choose("GET", "/view", view_query) == 1
+        assert restored.view_prompt_id("/view", view_query) == ""
         assert restored.choose("POST", "/prompt", {}, body) == 1
 
         changed = d.Router([("a", 8000), ("b", 9001)], state_dir)
@@ -412,6 +431,124 @@ def request(port: int, method: str, path: str, body=None, headers=None):
     return result
 
 
+def test_queue_fanout_merges_running_and_pending_from_every_instance():
+    class QueueUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] not in ("/queue", "/api/queue"):
+                self.send_error(404)
+                return
+            prompt_id = self.server.prompt_id
+            body = json.dumps({
+                "queue_running": [[1, prompt_id + "-running"]],
+                "queue_pending": [[2, prompt_id + "-pending"]],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    servers = []
+    proxy = None
+    try:
+        for pid in ("q0", "q1", "q2"):
+            upstream = ThreadingHTTPServer(("127.0.0.1", 0), QueueUpstream)
+            upstream.prompt_id = pid
+            servers.append(upstream)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        router = d.Router([("127.0.0.1", s.server_address[1]) for s in servers])
+        proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, "/tmp/managed-userdata")
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+        status, _, raw = request(proxy.server_address[1], "GET", "/api/queue?clientId=c1")
+        assert status == 200, (status, raw[:500])
+        queue = json.loads(raw)
+        running = [row[1] for row in queue["queue_running"]]
+        pending = [row[1] for row in queue["queue_pending"]]
+        assert running == ["q0-running", "q1-running", "q2-running"], running
+        assert pending == ["q0-pending", "q1-pending", "q2-pending"], pending
+
+        # 0.5 s 内的并发/连续轮询复用同一聚合体，不改变 gateway 看到的数组结构。
+        status, _, raw2 = request(proxy.server_address[1], "GET", "/api/queue?clientId=c1")
+        assert status == 200 and json.loads(raw2) == queue
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
+        for upstream in servers:
+            upstream.shutdown()
+            upstream.server_close()
+
+
+def test_queue_fanout_returns_502_when_any_instance_fails():
+    class QueueUpstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.split("?", 1)[0] not in ("/queue", "/api/queue"):
+                self.send_error(404)
+                return
+            self.server.queue_seen += 1
+            if self.server.queue_status != 200:
+                self.send_error(self.server.queue_status)
+                return
+            prompt_id = self.server.prompt_id
+            body = json.dumps({
+                "queue_running": [[1, prompt_id + "-running"]],
+                "queue_pending": [[2, prompt_id + "-pending"]],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    for failure in ("http500", "unreachable"):
+        servers = []
+        proxy = None
+        try:
+            upstreams = []
+            for idx in range(3):
+                if failure == "unreachable" and idx == 2:
+                    # 关闭预留端口：连接会立即被拒绝，模拟其中一台不可达。
+                    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    reserved.bind(("127.0.0.1", 0))
+                    unreachable = reserved.getsockname()
+                    reserved.close()
+                    upstreams.append(unreachable)
+                    continue
+                upstream = ThreadingHTTPServer(("127.0.0.1", 0), QueueUpstream)
+                upstream.prompt_id = f"{failure}-q{idx}"
+                upstream.queue_status = 500 if failure == "http500" and idx == 2 else 200
+                upstream.queue_seen = 0
+                servers.append(upstream)
+                upstreams.append(upstream.server_address)
+                threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+            router = d.Router(upstreams)
+            proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, "/tmp/managed-userdata")
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+            status, _, raw = request(proxy.server_address[1], "GET", "/api/queue?clientId=c1")
+            assert status == 502, (failure, status, raw[:500])
+            assert b"-running" not in raw and b"-pending" not in raw, (failure, raw[:500])
+            healthy = [s for s in servers if s.queue_status == 200]
+            assert len(healthy) == 2
+            assert all(s.queue_seen == 1 for s in healthy), (
+                failure, [(s.prompt_id, s.queue_seen) for s in servers])
+        finally:
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
+            for upstream in servers:
+                upstream.shutdown()
+                upstream.server_close()
+
+
 def test_http_and_websocket_roundtrip():
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream_port = upstream.server_address[1]
@@ -450,8 +587,18 @@ def test_http_and_websocket_roundtrip():
         status, _, _ = request(proxy_port, "GET", "/api/history/p1")
         assert status == 200
         assert ("output", "", "out.png") in proxy.router.files
+        before_view_events = len(_design_events())
         status, _, raw = request(proxy_port, "GET", "/api/view?filename=out.png&type=output")
         assert status == 200 and raw == b"PNG-DATA"
+        view_event = None
+        deadline = time.time() + 2
+        while time.time() < deadline and view_event is None:
+            view_event = next((e for e in _design_events()[before_view_events:]
+                               if e.get("msg") == "http.request"
+                               and e.get("data", {}).get("path") == "/api/view"), None)
+            if view_event is None:
+                time.sleep(0.02)
+        assert view_event is not None and view_event["data"]["prompt_id"] == "p1", view_event
         status, _, raw = request(proxy_port, "POST", "/api/upload/image", b"multipart-body",
                                  {"Content-Type": "multipart/form-data; boundary=x"})
         assert status == 200 and json.loads(raw)["name"] == "in.png"

@@ -864,7 +864,8 @@ def _design_screen(evs: list[dict], now: float, design: dict | None = None,
     d.update(design or {})
     return {"ts": now, "status": {"design": d}, "extra": {"rows": []},
             "checks": checks if checks is not None else [], "design_evs": evs,
-            "events": [], "hb": [], "noise": [], "hidden_noise": 0, "stage_evs": [],
+            "design_gw_evs": [], "events": [], "hb": [], "noise": [], "hidden_noise": 0,
+            "stage_evs": [],
             "level": ctl.OK, "want": ("design",), "ev_max": 10}
 
 
@@ -1114,6 +1115,189 @@ def test_design_stage_remote_error_is_err_not_a_slow_run():
                        {"promptId": "p3", "phase": "error", "remote_s": 42.0, "sig": sig,
                         "err": "OutOfMemory"})], now))
     assert fin["level"] == ctl.ERR and "远端报错" in fin["why"], fin["why"]
+
+
+def test_design_gateway_preprompt_failure_replaces_an_old_prompt():
+    """gateway 的 60 s 前端初始化超时没有 POST /prompt：也要显示最新任务，不能被旧成功顶掉。"""
+    now = time.time()
+    d = tmpdir("gateway_logs")
+    path = os.path.join(d, "gateway-2026-12-31.log")
+    task, sid = "tsk_test_preprompt", "tsk_test_preprompt:generate:0:1"
+
+    def diag(stage: str, t: float, **extra) -> str:
+        data = {"schema": 1, "stage": stage, "task_id": task, "submission_id": sid,
+                "capability_id": "generate_image:local:minimax-h3-image-t2i", **extra}
+        msg = "[generation-diagnostic] " + json.dumps(data, ensure_ascii=False)
+        return json.dumps({"level": "info", "msg": msg, "timestamp": stamp(t)},
+                          ensure_ascii=False) + "\n"
+
+    body = "".join([
+        diag("provider.submit.begin", now - 400),
+        diag("comfy.compile.begin", now - 399, elapsed_ms=1254),
+        diag("comfy.failed", now - 339, phase="compile.begin", elapsed_ms=61807,
+             code="LOCAL_MODEL_PREPARATION_FAILED", message={"length": 15}),
+        diag("provider.submit.end", now - 339, outcome="rejected",
+             code="LOCAL_MODEL_PREPARATION_FAILED"),
+        json.dumps({"level": "warn", "timestamp": stamp(now - 339),
+                    "msg": f"[task] failed id={task} code=LOCAL_MODEL_PREPARATION_FAILED "
+                           "retries=0: ComfyUI 前端初始化超时"}, ensure_ascii=False) + "\n",
+        # 无关任务与普通 gateway HTTP 行都不能混入
+        json.dumps({"level": "info", "timestamp": stamp(now - 338),
+                    "msg": "[generation-diagnostic] " + json.dumps(
+                        {"stage": "comfy.failed", "task_id": "tsk_other"})}) + "\n",
+        json.dumps({"level": "info", "timestamp": stamp(now - 338),
+                    "msg": "<- GET /api/v3/tasks/whatever 1ms"}) + "\n"])
+    write(path, body)
+    with fake(GATEWAY_LOGS=d):
+        files = ctl.sources(["gateway"])["gateway"]
+        gw_evs = ctl.parse_events(files, 0.0)
+    assert [e["msg"] for e in gw_evs].count("gateway.task.failed") == 1, gw_evs
+    assert len(gw_evs) == 6, "只保留诊断/失败行，普通 gateway HTTP 不进缓存"
+
+    old = [_dreq("POST", "/prompt", 200, now - 7200, extra={"prompt_id": "p-old"}),
+           _dreq("GET", "/history", 200, now - 7190)]
+    scr = _design_screen(old, now)
+    scr["design_gw_evs"] = gw_evs
+    st = ctl.design_stage_state(scr)
+    assert st["cur"] == "d2" and st["level"] == ctl.ERR, (st["cur"], st["why"])
+    assert st["gateway"]["task_id"] == task and st["gateway"]["code"] == \
+        "LOCAL_MODEL_PREPARATION_FAILED", st["gateway"]
+    assert st["segs"]["d2"]["state"] == "fail" and st["segs"]["d3"]["state"] == "wait"
+    assert 60 < st["total"] < 62, st["total"]
+    assert "ComfyUI 前端初始化超时" in st["why"] and "没有 POST /prompt" in st["why"], st["why"]
+    lines = ctl.design_stage_lines(st, 118, detail=True)
+    assert any(task in ln and "未到 POST /prompt" in ln for ln in lines), lines
+    assert any("comfy.compile.begin" in ln and "gateway 诊断" in ln for ln in lines), lines
+    cols = _seg_cols(lines)
+    assert len(cols) == 4 and len(set(cols)) == 1, (cols, lines)
+    j = ctl.design_stage_json(st)
+    assert j["preflight"] is True and j["task_id"] == task
+    assert j["gateway"]["message"] == "ComfyUI 前端初始化超时"
+
+    # 只有 begin/compile、还没有终态：同一位置显示进行中，不伪造失败。
+    active = [e for e in gw_evs if (e.get("_t") or 0) <= now - 399]
+    scr_active = _design_screen(old, now)
+    scr_active["design_gw_evs"] = active
+    running = ctl.design_stage_state(scr_active)
+    assert running["live"] is True and running["segs"]["d2"]["state"] == "cur"
+    assert "尚未 POST /prompt" in running["why"]
+
+    # 更新的 proxy /prompt 属于后续任务：proxy 四段优先，别让旧 gateway 失败盖住它。
+    newer = old + [_dreq("POST", "/prompt", 200, now - 100, extra={"prompt_id": "p-new"}),
+                   _dreq("GET", "/history", 200, now - 95)]
+    scr_new = _design_screen(newer, now)
+    scr_new["design_gw_evs"] = gw_evs
+    newer_st = ctl.design_stage_state(scr_new)
+    assert not newer_st.get("gateway") and newer_st["att"]["prompt_id"] == "p-new"
+
+    # submit.end 的 outcome 才区分「已交出」与「另一种失败」，不能只看有没有 end 行。
+    begin_ev = next(e for e in gw_evs if e["msg"] == "gateway.provider.submit.begin")
+    end_ev = next(e for e in gw_evs if e["msg"] == "gateway.provider.submit.end")
+    accepted = dict(end_ev, data={**end_ev["data"], "outcome": "accepted"})
+    assert ctl.design_gateway_attempt([begin_ev, accepted])["reached_prompt"] is True
+    failed_end = dict(end_ev, data={**end_ev["data"], "outcome": "failed"})
+    failed_attempt = ctl.design_gateway_attempt([begin_ev, failed_end])
+    assert failed_attempt["reached_prompt"] is False and failed_attempt["end_at"] == end_ev["_t"]
+
+
+def test_design_concurrent_tasks_are_independent_and_selectable():
+    """同卡重叠的两个 prompt：上传/history/错误/view 各归各的，选择旧任务不会被新任务顶掉。"""
+    now = time.time()
+    pa, pb = "pid-a-concurrent", "pid-b-concurrent"
+    ta, tb = "tsk_a_concurrent", "tsk_b_concurrent"
+
+    def gw(stage: str, t: float, task: str, pid: str = "", outcome: str = "",
+           code: str = "") -> dict:
+        data = {"stage": stage, "task_id": task, "submission_id": task + ":0:1",
+                "provider_task_id": pid or None, "outcome": outcome or None, "code": code or None}
+        return {"src": "gateway", "msg": f"gateway.{stage}", "_t": t, "data": data}
+
+    prompt_a = _dreq("POST", "/prompt", 200, now - 390,
+                     extra={"prompt_id": pa, "sig": "sig-a"})
+    prompt_b = _dreq("POST", "/prompt", 200, now - 369,
+                     extra={"prompt_id": pb, "sig": "sig-b"})
+    view_b = _dreq("GET", "/view?filename=b.png", 200, now - 310,
+                   extra={"prompt_id": pb, "durationMs": 1200})
+    evs = [
+        _dreq("POST", "/upload/image", 200, now - 395),
+        prompt_a,
+        _dreq("GET", f"/history/{pa}", 200, now - 380),
+        _dreq("GET", "/history", 200, now - 379),       # 同卡并发时裸 history 不可归属
+        _dreq("POST", "/upload/image", 200, now - 375),
+        prompt_b,
+        _dreq("GET", f"/history/{pb}", 200, now - 350),
+        _dreq("GET", f"/history/{pb}", 500, now - 330,
+              extra={"prompt_id": pb, "message": "belongs to B"}),
+        view_b,
+        _dreq("GET", "/view?filename=unknown.png", 200, now - 305),  # 旧日志无 prompt_id
+    ]
+    gw_evs = [
+        gw("provider.submit.begin", now - 400, ta),
+        gw("provider.submit.end", now - 389, ta, pa, "accepted"),
+        gw("provider.status", now - 340, ta, pa, "failed", "PROVIDER_FAILED"),
+        gw("provider.submit.begin", now - 380, tb),
+        gw("provider.submit.end", now - 368, tb, pb, "accepted"),
+        gw("provider.status", now - 320, tb, pb, "computed"),
+    ]
+    scr = _design_screen(evs, now)
+    scr["design_gw_evs"] = gw_evs
+    latest = ctl.design_stage_state(scr)
+    assert latest["prompt_id"] == pb and latest["task_id"] == tb, latest["task_key"]
+    assert len(latest["tasks"]) == 2
+    assert latest["att"]["uploads"] == 1 and latest["polls"] == 1
+    assert latest["views"] == 1, "只有带 B prompt_id 的 view 能算 B；无 id 的不能猜"
+    assert latest["done_at"] == now - 320
+    assert latest["segs"]["d4"]["state"] == "done"
+
+    scr_a = _design_screen(evs, now)
+    scr_a["design_gw_evs"] = gw_evs
+    scr_a["design_select"] = ta
+    a = ctl.design_stage_state(scr_a)
+    assert a["prompt_id"] == pa and a["task_id"] == ta
+    assert a["att"]["uploads"] == 1 and a["polls"] == 1 and a["views"] == 0
+    assert a["level"] == ctl.ERR and a["key"] == "d3", (a["key"], a["why"])
+    assert "PROVIDER_FAILED" in a["why"] and "belongs to B" not in a["why"]
+    assert a["segs"]["d4"]["state"] == "wait"
+    assert a["total"] and 48 < a["total"] < 58, a["total"]
+    assert a["tasks"][1]["selected"] and a["tasks"][0]["task_id"] == tb
+    lines = ctl.design_stage_lines(a, 118)
+    assert any("任务 2/2" in ln and "[ / ]" in ln for ln in lines), lines
+    assert any("prompt " + pa[:8] in ln for ln in lines)
+    j = ctl.design_stage_json(a)
+    assert j["task_id"] == ta and len(j["tasks"]) == 2 and j["preflight"] is False
+
+    # 新 proxy 还没给 view 打 pid 时，同卡重叠期间所有无 id view 都只能标 unknown。
+    view_b["data"].pop("prompt_id")
+    scr_unknown = _design_screen(evs, now)
+    scr_unknown["design_gw_evs"] = gw_evs
+    unknown = ctl.design_stage_state(scr_unknown)
+    assert unknown["views"] == 0 and unknown["views_ambiguous"] is True
+    assert unknown["segs"]["d4"]["state"] == "hole"
+    assert "无法把产物唯一归属" in unknown["why"], unknown["why"]
+
+
+def test_design_older_task_stops_before_the_next_prompt():
+    """即使两次提交相隔很久，旧任务也不能把下一次提交后的聚合轮询、view 或错误算进来。"""
+    now = time.time()
+    p1, p2 = "pid-old-session", "pid-new-session"
+    evs = [
+        _dreq("POST", "/prompt", 200, now - 1000, extra={"prompt_id": p1}),
+        _dreq("GET", "/history", 200, now - 900),
+        _dreq("GET", "/view?filename=old.png", 200, now - 850),
+        _dreq("POST", "/prompt", 200, now - 500, extra={"prompt_id": p2}),
+        _dreq("GET", "/history", 200, now - 450),
+        _dreq("GET", "/view?filename=new.png", 200, now - 400),
+        {"src": "design", "msg": "upstream.error", "lvl": "error", "_t": now - 350,
+         "data": {"path": "/api/view", "err": "late B failure", "upstream": DES_UP}},
+    ]
+    scr = _design_screen(evs, now)
+    scr["design_select"] = p1
+    old = ctl.design_stage_state(scr)
+    assert old["prompt_id"] == p1 and old["polls"] == 1 and old["views"] == 1
+    assert old["level"] == ctl.OK, old["why"]
+    new = ctl.design_stage_state(_design_screen(evs, now))
+    assert new["prompt_id"] == p2 and new["polls"] == 1 and new["views"] == 1
+    assert new["level"] == ctl.ERR and "late B failure" in new["why"]
 
 
 def test_render_design_view_shows_four_stages():

@@ -1,6 +1,7 @@
 # MiniMax Design 调研与现场记录
 
-> 日期：2026-12-28（12-29 复验与服务化见 §2） · 状态：调研已收敛；画布 `/run` → `/prompt` 的断点仍 REOPENED
+> 日期：2026-12-28（12-29 复验与服务化见 §2） · 状态：调研已收敛；画布 `/run` 断点已定性为
+> 4.0.25 上游 renderer 未消费 `openPlugin`，12-31 决定不打第三方补丁（WONTFIX-UPSTREAM）
 > 配套规格：`MINIMAX-DESIGN.md`（L1/L2 契约、运维入口、当前状态与判据）；本文只放调研、取证、逐次复验与调试过程。
 > 来源：`LibTV-RESEARCH.md` 原 §6（6.0–6.6 → 本文 §1.1–1.7）与原 `docs/debug-design-session-binding.md` 全文（→ 本文 §2）。
 > 后续新取证写本文；稳定结论回写 `MINIMAX-DESIGN.md`，别两处重复。
@@ -181,7 +182,7 @@ python.ensureEnv("comfyui") → install-backend.py --info → 未安装则 --sta
 
 | 层 | 范围 | 需要的东西 | 状态 |
 | --- | --- | --- | --- |
-| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟢 direct run 已完成排队、远端执行、`/view` 与 v3 画布回流；画布卡片 `/run` 的 ack 断链仍在，普通 UI 箭头未验收 |
+| **L1 后端可达** | 插件 iframe 编辑器打开、排队、看进度、经 `/view` 预览结果 | 18188 HTTP/WS 反代、`system.argv` 改写、`current.json` + `.ready` + `backend-state.json`、插件脚本 venv | 🟢 direct run 已完成排队、远端执行、`/view` 与 v3 画布回流；普通模板提交已多次到 `/prompt`；旧卡片 `/run` 后定性为上游 renderer 缺陷，不修（§2 末节） |
 | **L2 画布 `comfyui_local`** | 画布「本地工作流模型」经 `/api/v3/capabilities?source=model` 出现，可提交，任务状态与产物回到画布 | L1 + 官方 workflow 清单/readiness + gateway 的任务与资源回流约定 | 🔶 featured installs 与桌面预检已通过：`installed/selectable=true`、`readiness=ready`；`/run` 只创建节点并等待队列超时，未验证编译提交与任务回流 |
 
 实施要点（L1 已按此落地，代码为 `runtime/design_proxy.py`）：
@@ -409,8 +410,9 @@ python3 ctl.py design-down --purge-state  # 额外只删 managedBy=libtv-local-p
 > 原 `debug-design-session-binding.md` 全文并入（12-28），标题整体降一级；状态与证据路径保持原文。
 > 后续复验直接追加在本章，不再另开文件。
 
-- **Status**: [REOPENED]（`backend.begin` 那道拦截已解；`/run` 的入口确证仍未完成）
-- **progress_status**: two-prompts-reached-18188-entry-point-unconfirmed（2026-12-29 14:30/14:35 本地）
+- **Status**: [WONTFIX-UPSTREAM]（`backend.begin` 已解；`/run` 已确证断在 4.0.25 renderer 漏接
+  `openPlugin`，不是 18188 反代；2026-12-31 用户决定不修改第三方前端）
+- **progress_status**: root-cause-confirmed-renderer-ignores-openPlugin（2026-12-31；可用入口见文末）
 - **proxy 形态**: LaunchAgent `com.libtv.design-proxy` 常驻（2026-12-29 16:32 起；pid 链
   7832 → 53183 → 53286 → 53496 → 72255，17:2x 现值）
 - **Issue**: Design 4.0.24 workspace gateway 的 ComfyUI `/run` 两次均 `delivered=true` 并创建节点草稿，但 90 秒后等待队列超时；可见 resource_v3 画布未打开 ComfyUI 编辑器，18188 未收到新 `/prompt`。
@@ -804,7 +806,7 @@ run 结束后还有一条 `/history/<id>` 超时，产物已在 56 s 前交付�
 ### Final Evidence Gate
 - **Evidence Sources**: gateway 运行日志 + 两次响应 + 只读 SQLite + asar/bundled-plugin 静态代码 + 既有 18188/远端观察。
 - **progress_status**: root-cause-located
-- **Hypothesis Conclusions**（原始门禁）: A 部分确认但投错会话未证实；B 当时记为 CONFIRMED；C/E REJECTED；D INCONCLUSIVE。**B 已在 §2026-12-28 复验修正中降级为 INCONCLUSIVE，当前以顶部 REOPENED 状态为准。**
+- **Hypothesis Conclusions**（原始门禁）: A 部分确认但投错会话未证实；B 当时记为 CONFIRMED；C/E REJECTED；D INCONCLUSIVE。**B 已在 §2026-12-28 复验修正中降级为 INCONCLUSIVE；最终定性以顶部状态与 §2 末节（12-31）为准。**
 - **Post-fix Verification**: 未做。没有修改第三方 app 或业务代码，也没有再次生成。
 - **Cleanup**: 临时 Debug Server（pid 52414）已停止；证据文件保留，未删除节点、workflow 或其他用户文件。
 
@@ -899,3 +901,190 @@ run 结束后还有一条 `/history/<id>` 超时，产物已在 56 s 前交付�
    一直在走「退回第一个 `/view`」那条回退路。这不是缺陷（回退本就是设计好的），但**别指望台账里有 `finish`**，
    也别把「没有 finish」当成丢事件。
 3. 第三个样本再次坐实帧量级：594 B / 4 帧 / 368.7 s（前两次 702 B / 5 帧、0 B / 0 帧）。
+
+### 2026-12-31（第三次）：旧卡片 `/run` 收口 —— 根因是 renderer 漏接 `openPlugin`，决定不改第三方
+
+**结论先行**：旧 `/run` 的 ack 不是被 18188 反代、`backend.begin` 或网络拖死的，而是
+**gateway 与 renderer 的协议在 4.0.25 对不上**。gateway 发出的打开请求在 renderer 里没有消费者，
+ComfyUI 插件 iframe 因此不会带 `hubWorkflowRequestId` 自动打开，bootstrap 也就不会为这次请求发 ack。
+用户已明确选择**不修改 Design 第三方代码**，故状态改为 WONTFIX-UPSTREAM，不再列为我方待修缺陷。
+
+**调用面取证（先纠正「箭头是唯一入口」的旧假设）**：
+
+- 12-29、12-31 两天的 gateway 日志里，`POST /api/comfyui/workflows/{id}/run` 与
+  `POST /api/comfyui/commands/{id}/ack` 实际均为 **0**；12-28 出现过的 ack 是
+  `plugin-<nodeId>:user:<workflow>:0` 形式，对应**手动打开插件**时 bootstrap 自己的请求 id，
+  不是 gateway `dispatch()` 生成、放在 `pendingCommands` 里的 UUID requestId，不能拿来证明 `/run` 已通。
+- 12-29 两次成功提交走的是
+  `POST /api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow`（`source:"frontend"`），
+  随后 `LocalModelProviderService` 完成 dependencies → backend → media → adapt → compile → prompt →
+  submit → history → collect；12-31 三次真跑则全部是聊天入口
+  （`[handleChatMessage]` + `selectedMediaModels=comfyui-workflow:template:…`）。
+  **这些成功都不等于旧卡片 `/run` 成功。**
+- 当前 H3 项目 `state.sqlite` rev31 里，旧生成卡仍是 `727e177c-c512-4eac-804b-6cdac38a0fc5`
+  （白猫提示词、`tsk_66fdc1a10f88`），但画布上选中其已完成视频时工具条是
+  「截帧 / 水印 / 音频分离 / 存为资产」，没有旧的运行箭头；本次 GUI 选中、缩放与跳转只产生
+  canvas/content 与资源读取，没有发出 `/run`。另一个仍保留 `plugin-4b9845ba…` 插件节点的
+  `design-h3-i2v工作流` 已不在「全部创作」注册表中。GUI 现状进一步说明：**不要把历史卡片的
+  `/run` 当成当前普通生成的主路径。**
+
+**静态证据（4.0.25，本次钉版）**：
+
+- `app.asar` sha256 `6898f15d207aeba2e1cfeb569860c6a978621e2d76fd4ebf1b23c53024382a23`；
+  `gateway/dist/main.js` sha256
+  `35cfd1f61e00a0a0996617827ead9788c61fee89d9e6098cd2ad4a53fe5cb9f2`。
+- gateway `ComfyUiWorkflowUseService.dispatch()`：创建 draft node 后生成 UUID `requestId`，向
+  renderer 发 `type:"canvas_focus"`，同时带 `openPlugin: openEditor` 与
+  `pluginOpenRequest:{requestId,command,workflow,workflowId,target}`；随后把
+  `{resolve,timer,endActivity}` 放进 `pendingCommands`，超时 `COMMAND_ACK_TIMEOUT_MS = 9e4`
+  （90 s）。`comfyui:run-workflow` 超时文案是
+  `Timed out waiting for ComfyUI to queue workflow`，`comfyui:load-workflow` 是
+  `Timed out waiting for ComfyUI to load workflow`。
+- 解包 `app.asar` 后全量检索 `out/`：**`openPlugin` 0 命中**；`pluginOpenRequest` 只出现在
+  `viewer-router-BiToQ31g.js` 与 `connector-reference-rTnwE6-i.js`。前者定义 fullscreen store、
+  `usePluginOpenRequest()`，并在 iframe URL 上写 `hubWorkflowRequestId / hubWorkflowCommand /
+  hubWorkflowId / hubWorkflowTarget`；后者消费该请求并加载/排队工作流。
+  **但没有任何 canvas-focus 处理把 gateway 消息里的 `pluginOpenRequest` 传给这个 store**，
+  所以链路断在「消息已到 renderer → 打开动作」之间，而不是插件加载失败。
+- 插件侧 `hub-bootstrap.js` 的 ack 实现仍完整：`acknowledgeWorkflow()` POST
+  `/api/comfyui/commands/{workflowRequestId}/ack`（L420-436），只有
+  `backendReady → loadRequestedWorkflow → apply graph → queueLoadedWorkflow` 成功后才发
+  `queued`（带 `prompt_id`）或 `loaded`（L1201-1210），失败也会发 `failed`。
+  没有 `hubWorkflowRequestId` 时 `acknowledgeWorkflow()` 直接 resolve，不发请求。
+  因此「gateway 收不到 ack」与「iframe 根本没带这次请求自动打开」互为印证。
+
+**边界与后续**：
+
+- 我方 `design_proxy` 只承载 18188 的 HTTP/WS 与安装态伪装，无法替 renderer 补这个打开动作；
+  在 proxy 里伪造 ack 也不能让工作流真正加载/排队，故不做。
+- 不 patch `app.asar`、不 patch gateway、不伪造成功响应。客户端升级后若要复查，先在新 asar
+  里检索 `openPlugin` 是否重新出现并确认它接到了 `HtmlFullscreenStore.enter(nodeId, request)`；
+  若上游修复，再用一次干净的 `/run` 对照 gateway requestId、ack、18188 `/prompt` 与 `/view`。
+- 当前可用入口仍是：聊天/媒体模型选择入口，以及 agent/internal 的
+  `run-comfyui-workflow`；普通模板画布的 Cmd+Return/提交箭头也已多次验证能到 `/prompt`。
+  对外不要宣称「旧卡片 `/run` 已修复」，准确说法是**上游缺陷已定位并明确不修**。
+
+### 2026-12-31（第四次）：手动文生图停在 gateway 编译前 —— 60 s 前端初始化超时，TUI 补观测
+
+用户在聊天/媒体模型入口手动提交「一个女孩」（MiniMax H3 Image 文生图），画布显示「本地模型生成失败」。
+任务 `tsk_3c05b38477bf`（submission `…:generate:0:1`，capability
+`generate_image:local:minimax-h3-image-t2i`）的 gateway 时间线：
+
+| 时刻（UTC） | 事件 |
+| --- | --- |
+| 05:26:57.309 | `provider.submit.begin` |
+| 05:26:58.564 | `comfy.compile.begin`（elapsed 1254 ms） |
+| 05:27:59.117 | `comfy.failed`，phase=`compile.begin`，code=`LOCAL_MODEL_PREPARATION_FAILED`，elapsed 61807 ms |
+| 05:27:59.156 | `[task] failed … retries=0: ComfyUI 前端初始化超时` |
+
+同期 18188 只有 `/system_stats`、`/api/userdata` 404、global subgraphs/扩展静态资源与 WS，
+**没有 POST `/prompt`**，`design-generations.jsonl` 也没有新 `submit`。因此这次没有进入 ③ 远端执行，
+不能归因于三张 4090、队列或权重采样；直接原因是 gateway 等待内嵌 ComfyUI 前端初始化/编译超时。
+此前成功样本的同段约 10–16 s，重试可能吃到已变暖的前端缓存，但本次未获授权自动重试，未验证该假设。
+
+旧 TUI 只从 proxy 事件找 `/prompt` 与 `/upload/image`，所以纯文生图卡在编译前时 `design_attempt=None`，
+并可能把几小时前的最近一次 `/view` 当成「最近一次」。本次在 `ctl.py` 增加 gateway 诊断解析与
+`submission_id` 归属：最新任务未交出到 `/prompt` 且没有更新 proxy 提交时，② 显示进行中或失败、
+① 边界未知、③④ 等待；若已有更新 `/prompt`，仍以 proxy 四段为准。真实
+`snapshot --src design --json` 已显示 `preflight=true`、`task_id=tsk_3c05b38477bf`、
+`level=ERR`、`total≈61.85 s` 与上述中文失败原因；判据见 `MINIMAX-DESIGN.md` §2。
+
+### 2026-12-31（第五次）：两个生成重叠提交 —— 旧屏只盯最后一次，改为任务目录与独立归属
+
+用户在前一个任务未结束时又提交了后一个。gateway/proxy 对上的两路是：
+
+| gateway task | prompt_id | upstream | 实测结局 |
+| --- | --- | --- | --- |
+| `tsk_b362c18b63ab` | `d76e96c0-c404-4b54-9e50-6bc543a3db49` | 8000 | 13:49:49 `provider.status=failed` / `PROVIDER_FAILED`，无 `/view` |
+| `tsk_126e12c8a773` | `01e80f81-5517-406e-891b-f533847d7a0e` | 8001 | 13:49:47 accepted，13:50:33 `computed`，随后 1 个 `/view` |
+
+旧四段只有一份「最近一次」状态，因此默认只显示后者；前者的失败不会进入判断。本次把每次
+`provider.submit.begin` 与每个 `/prompt` 合成任务目录，以 `provider_task_id == prompt_id` 连接，
+默认最新且可用 `[`/`]` 或 `--task` 切换。真实只读复核：默认选中 `01e80f81` /
+`tsk_126e12c8a773` 并显示产物已回传；`--task d76e96c0` 选中 `tsk_b362c18b63ab`，
+`level=ERR`、主角落 ③、原因为 `PROVIDER_FAILED`，不再落到 ④。`tasks[]` 同时给出另一路的
+级别与判断。
+
+两个任务的 upstream 不同，所以这次真实日志没有证明同 upstream 的 `/view` 已串；它暴露的是
+**观察层只显示最后一次**。同 upstream 并发由合成双任务回归覆盖：上传、`/history/{pid}`、
+带 pid 的错误与 `/view` 隔离，裸 `/history` 和无 id `/view` 在区间重叠时不猜归属；旧任务在
+下一次 `/prompt` 后也不能继续吞聚合轮询和通用错误。另从 gateway `computed` 给 ③ 增加终点，
+因为这次仍没有 `generation.finish`；**没有证据把缺少 finish 归因于并发**。
+
+`design_proxy.py` 已能从 `/history` 学习文件名到 prompt 的内存映射并给新 `/view` 事件补
+`prompt_id`，同名对应多个 prompt 时保持未知。获得用户明确授权后已刷新常驻服务；首次安装命令
+受执行沙箱限制未完成 launchd bootstrap，在沙箱外执行同一条 `launchctl bootstrap` 后正常拉起
+（pid 82140）。`design-status` 与 `doctor` 均确认服务已加载、18188 响应、运行副本与工作区
+`drift=[]`；此后新 `/view` 才带 id，旧日志仍按无 id 规则处理。
+
+### 2026-12-31（第六次）：三个任务确实并行算出，但 `/queue` 随最后一次提交漂移导致前两个被误判丢失
+
+用户在 Design 客户端连续提交三个任务，观察到“上一个还没完，下一个提交后上一个就报错”。
+14:42 的 proxy 事件证明 `/prompt` 已分流，并非三实例都堵在一个 client 上：
+
+| 提交时间 | gateway task | prompt_id | upstream | gateway 结果 |
+| --- | --- | --- | --- | --- |
+| 14:42:31 | `tsk_b362c18b63ab` | `6e2c2297-8eac-41e0-b96e-cfd142c2a407` | 8000 | 14:42:32 failed |
+| 14:42:31 | `tsk_64956ac0f245` | `85a1087f-e169-4be8-ae1b-a373ab96d6cf` | 8001 | 14:42:40 failed |
+| 14:42:39 | `tsk_b95986611b6b` | `cd97ec89-5edc-41d4-b0ac-3b9cc9cac9d0` | 8002 | 14:43:46 computed |
+
+前两个错误均为 `PROVIDER_FAILED: ComfyUI no longer has this task in its queue or history;
+retry to generate again`。但同一时间窗里 `/history/{pid}` 一直精确回到各自原实例；`/queue`
+却没有 prompt 身份，随代理的当前上游变化：A 失败前的 `/queue` 全部在 8001；B 在 8001 查询时
+曾得到 `provider.status=pending`，C 于 8002 提交后，B 的 `/queue` 也切到 8002，随后失败。
+
+事后直接只读查询原实例：
+
+- 8000 `/history/6e2c2297…`：存在，`status_str=success`、`completed=true`，产物
+  `Local H3_00011.png`。
+- 8001 `/history/85a1087f…`：存在，`status_str=success`、`completed=true`，产物
+  `Local H3_00010.png`。
+
+因此“任务不存在”是**跨实例查询视图造成的误判**，不是 4090 计算失败，也不是 prompt 被代理丢弃。
+三台 `/system_stats` 的 `--input-directory` 与 `--output-directory` 均为同一个 Windows 路径
+`C:\Users\Lenovo\Documents\ComfyUI\input|output`，所以至少这套部署的素材/产物目录跨进程共享；
+各实例 `/queue` 则各自只有本机队列。
+
+另有独立的客户端上限：4.0.25 `gateway/dist/main.js` 中 `LOCAL_TASK_LIMIT=2`，`tryAcquireTask`
+对 `resource=local` 使用该值，因此第三个本地任务会在 `GenerationQueueService` 等待。它不能通过
+design_proxy 的选路或 `/queue` 聚合改变；若要让单个 Design 客户端同时提交 3 个，只能另行明确
+授权评估第三方 gateway 补丁/升级兼容，不能把它与本次“前两个被误判丢失”混为一个问题。
+用户明确选择保持 `LOCAL_TASK_LIMIT=2`、不修改第三方。queue 聚合实现后全量测试通过，并重载
+Design 服务（launchd pid 522，`drift=[]`）；线上只读 `GET /api/queue` 返回 200，事件为
+`upstream=all, queueCache=miss`。下一次真实双任务仍需观察 gateway 是否不再报 `COMFYUI_PROMPT_LOST`。
+4.0.25 `gateway/dist/main.js` 的 `LocalComfy...query` 逻辑与日志完全吻合：先 `/history/{id}`，
+再检查 `/queue` 两个数组里的 `row[1] === prompt_id`；都没有后复查 history，仍为空即抛
+`COMFYUI_PROMPT_LOST`。取消流程也用同一 `/queue` 判断 `pending/queued`。因此代理层返回三台
+队列的并集即可保持 gateway 契约，不需要 patch 第三方。
+
+#### 修复后真实并发 + 排队验证（2026-12-31 15:17–15:19，收口）
+
+用户再次连续提交三个任务，确认客户端并发与排队均恢复正常；只读日志与该反馈一致：
+
+| gateway task | prompt_id | upstream | `/prompt` 2xx | `provider.status=computed` |
+| --- | --- | --- | --- | --- |
+| `tsk_74e99a53cec2` | `de455e56-7869-44e9-acd4-061bc83a5dfd` | 8001 | 15:18:02 | 15:18:49 |
+| `tsk_f7123bd7e8dd` | `c4db40b0-4996-49d7-86c6-023a062df441` | 8002 | 15:18:03 | 15:19:05 |
+| `tsk_54b1a8ce868c` | `96d2893b-621c-4fa6-9ae5-7eb4d0d87301` | 8000 | 15:18:52 | 15:19:28 |
+
+前两个先占满两个本地槽；第三个的 `provider.submit.begin` 出现在 15:18:50，距第一个
+`computed` 约 1 s，随后与仍在执行的第二个重叠，符合 `LOCAL_TASK_LIMIT=2` 的“先排队、再补位”。
+三个任务全部 `computed`，15:13:40 重载后未再出现 `COMFYUI_PROMPT_LOST`。同窗口 60 次 `/queue`
+全部 HTTP 200，事件均为 `upstream=all`：34 次 cache miss、26 次 cache hit，单飞缓存确实合并了轮询。
+
+TUI 本轮不再改：`[`/`]` 任务切换与 `tasks[]` 已覆盖进入 gateway submit/proxy `/prompt` 的任务。
+第三个任务在等待客户端执行槽时尚无上述事件，因此不伪造第二段进度或“正在远端排队”；这一客户端
+等待态不属于当前 proxy 证据链，已作为明确边界写入 `MINIMAX-DESIGN.md` §1 与 §2 的任务目录说明。
+
+#### agent 模式三模型同样共享 2 个本地槽（2026-12-31 15:23–15:24）
+
+用户在 agent 模式要求 H3 Image、Qwen Image 2.1、Qwen Image 2.1 Turbo 同时生成。日志中三个任务的
+`source=agent`，但节奏仍是先两个、后补位：H3 `tsk_058f418f572d` 15:23:32 begin，Turbo
+`tsk_4b845fa95cc0` 15:23:34 begin；Turbo 15:23:56 `computed` 的同一秒，Qwen 2.1
+`tsk_8307fafaa7ce` 才 begin。最终三者均 `computed`。
+
+源码确认这不是“每个模型独立 2 槽”：`SharedComputeCapacityAdapter.input()` 对
+`subtask.resource==="local"` 或 `BACKEND_COMFYUI_LOCAL` 一律设置 `model:"local-processing"`、
+`resource:"local"`，再调用同一个 `GenerationQueueService.tryAcquireTask()`；`LOCAL_TASK_LIMIT=2`
+对该组生效。agent 只把 `source` 标成 `agent`，没有绕过容量闸。云端自定义/模型任务仍按 provider
+或原 model 分组，不能把这里的结论套到云端额度。

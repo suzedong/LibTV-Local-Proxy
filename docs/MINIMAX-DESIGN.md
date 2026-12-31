@@ -1,8 +1,9 @@
 # MiniMax Design（第三条线）设计与运维
 
 > 日期：2026-12-28（12-31 文档治理） · 状态：L1 反代与 L2 安装链已落地，LaunchAgent
-> `com.libtv.design-proxy` 常驻；画布图片提交与 direct T2V 均已到达 `/prompt` 并物化产物，
-> 但旧画布卡片 `/run` 的 gateway ack 断链仍未收口，模板采样覆盖见 §6
+> `com.libtv.design-proxy` 常驻；画布图片提交与 direct T2V 均已到达 `/prompt` 并物化产物。
+> 旧画布卡片 `/run` 已定性为 4.0.25 上游 renderer 漏接 `openPlugin`，按 12-31 决策不打第三方
+> 补丁（WONTFIX-UPSTREAM）；模板采样覆盖见 §6
 > 适用版本：MiniMax Design 4.0.24 / 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 > 前置阅读：`MINIMAX-DESIGN-RESEARCH.md` §1（兼容调研与取证，本文不重复推导）；画布 `/run` 断链现场见同文 §2
 > 从 `LibTV-DESIGN.md` §8.7 拆出（12-28）。**本文只放判据与规格；Design 的逐次实测写
@@ -102,8 +103,15 @@ launchd 每 15 s 重试 → `ctl tail --src design --level warn` 一眼可见（
 生成台账为 `<data-dir>/design-generations.jsonl`（0600，同目录的 `submit`/`finish` 两类行，见下面四段视图），
 它是「同类实测」预算与 ③ 收线终点的来源，不是任务状态机——Design 侧仍然没有 attempt 台账。
 client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
-代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。它仍不聚合 `/queue`、不复制上传，
-当前承诺边界是单 Design 编辑器/单 client。
+代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。`/queue` 在多上游时由代理并发查询并
+合并 `queue_running` / `queue_pending`（0.5 s 单飞缓存），任一上游不可用就返回 502，而不是给出
+可能漏掉任务的残缺队列；`/history/{prompt_id}` 仍按精确亲和转发。这套部署的 input/output 目录由
+三台共享，因此不复制上传；换部署若目录不共享，需另补素材 fan-out。
+**客户端还有独立并发闸**：4.0.25 gateway 的 `LOCAL_TASK_LIMIT=2`，本地任务最多两个执行槽，第三个
+在 gateway 队列等待；代理的三实例容量不能突破这个常量。`SharedComputeCapacityAdapter` 把 H3、Qwen
+等所有本地模型统一归入 `local-processing`，所以**不是每个模型各 2 槽**；canvas 与 agent（日志
+`source=frontend/agent`）共用同一容量组，云端模型才按各自 model/resource 限额分组。未 patch 第三方时，
+Design 单客户端的承诺是 **2 个并行 + 后续排队**，第三张 4090 可服务 H3 通路，不代表 Design 能同时跑 3 个。
 
 ### TUI 的 Design 四段视图（`ctl tui` 按 `f` 那一屏）
 
@@ -114,13 +122,39 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
 也没有「入库」信号**，所以这一段是**观察层从事件流现推**的四段，判据只在 `ctl.design_stage_state()` 一处
 （`design_stage_lines` 排版、`design_stage_json` 序列化、`snapshot --json` 的 `design_stage` 块同源）。
 
-| 段 | 起点 → 终点（全部来自 `http.request`） | 说明 |
+| 段 | 起点 → 终点（常规边界来自 `http.request`；编译前失败另见 gateway 例外） | 说明 |
 | --- | --- | --- |
 | ① 会话素材 | 链式会话起点 → 最后一次 `/upload/image` 尝试 | 起点沿 `/upload*` + `/object_info` 往回串，间隔 > `DSEG_START_GAP`(120 s) 就断；静态资源与 `/system_stats` 不算，免得把浏览时间算进 ① |
-| ② 会话提交 | → `POST /prompt 2xx` | 失败上传也算 ① 的终点（卡在这段的证据就在 ① 里） |
-| ③ 远端执行 | 提交 → **远端收线帧**（台账里的 `generation.finish`），没台账才退回**第一个 `/view 2xx`** | 收线帧 = `executing:{node:null}`，才是「远端真算完」；`/history 2xx` 只当活性证据，**不是终点**。**现网实际一直走回退那条**：远端执行期只推 `status`（见下），收线帧从没到过，三次真跑台账 0 行 `finish` |
+| ② 会话提交 | → `POST /prompt 2xx`；或 gateway 的编译前失败/结束 | 失败上传也算 ① 的终点（卡在这段的证据就在 ① 里）；gateway 已接单但未到 `/prompt` 时，① 标 `边界未知`、② 标进行中/失败，③④ 等待 |
+| ③ 远端执行 | 提交 → **远端收线帧**（台账里的 `generation.finish`）→ gateway `provider.status=computed` → 第一个 `/view 2xx`，按可得性依次回退 | 收线帧 = `executing:{node:null}`，才是「远端真算完」；`/history 2xx` 只当活性证据，**不是终点**。现网多次没有 `finish`，可用 gateway 的 `computed` 收 ③；两者都没有才退回 `/view`，不能把缺少 `finish` 本身当成故障 |
 | ④ 产物回传 | 第一个 `/view` → 最后一个 `/view` | `el` = 各 `/view` 的 `durationMs` **求和**（真传输秒数），`span` 另存两路相隔 |
 
+- **gateway 观测（例外源也是任务身份源）**：读取最近两个 `~/Library/Application Support/@hilo/desktop/logs/gateway/gateway-*.log`
+  （测试设置 `H3_LOG_DIR` 时改读 `$H3_LOG_DIR/gateway/`），只解析 `[generation-diagnostic]` 里的
+  `provider.submit.begin` / `comfy.compile.begin` / `comfy.submit.begin` / `comfy.failed` /
+  `provider.submit.end` / `provider.status` 与 `[task] failed`，普通 HTTP 行不进缓存。每次 begin 按
+  `task_id + submission_id` 独立成记录；`provider.submit.end.accepted` 的 `provider_task_id` 就是
+  proxy 的 `prompt_id`，后续 `provider.status` 必须同时匹配 `task_id + provider_task_id`，避免同 task
+  重试把别的 attempt 状态接过来。只有尚未交出 `/prompt` 的记录才走 gateway 专属 ② 屏；其预算是
+  `DESIGN_GATEWAY_BUDGET`（p50 12 s / max 60 s，包含内嵌前端初始化与编译，**不能**套用纯 HTTP 的 1/4 s），
+  JSON 给 `preflight=true` 与 `gateway{phase,code,message,…}`。
+- **并发任务目录与切换**：`design_task_entries()` 按 `prompt_id`（其次 gateway `task_id/submission_id`）
+  合并所有 `/prompt` 与 gateway begin，默认选中最新一次；`s['design_select']`、`snapshot --task` 与
+  `tui --task` 接受完整 id 或前缀。TUI 在 Design 屏按 `[` 看更新任务、`]` 看更旧任务并循环；主四段只画
+  选中任务，任务行显示 `i/N`，其他任务只摘要仍在跑或近 30 min 内 ERR/WARN 的项。`design_stage_json()`
+  同步给 `task_key/task_id/prompt_id/tasks[]`，每项含选中标记、级别、判断、活性与 gateway 状态。
+  任务目录从 gateway `provider.submit.begin` 或 proxy `/prompt` 起算；第三个任务在拿到客户端执行槽前的
+  `generation-queue` 等待没有这些事件，因此**不伪造第三个四段任务，也不另加客户端排队屏**（2026-12-31
+  真实双任务 + 排队验证后收口）。
+- **每个任务的证据边界**：上传按「上一次同 upstream `/prompt` 之后、本次 `/prompt` 之前」切分；
+  `/history/{prompt_id}`、带 id 的远端帧与 `/view` 只归匹配任务。较早任务遇到下一个同 upstream
+  `/prompt` 后，不再吃后面的裸 `/history`、无 id `/view` 或通用错误。同 upstream 两个任务的 gateway
+  存活区间重叠（缺终态时保守按开始时间相差 ≤ `DSEG_LIVE`）时，裸 `/history` 与无 id `/view` 一律视为
+  **不可归属**；若已有 `computed`/收线结论，④ 标 `边界未知`，不得猜给其中一个任务。
+- **`/view` 精确归因（需新版 proxy 运行副本）**：`design_proxy` 从 `/history` 响应学习
+  `(type, subfolder, filename) → prompt_id`，只存内存、不进路由持久化文件；同一名对应多个 prompt
+  或身份不足时返回空 id。随后 `/view` 的 `http.request` 增加 `data.prompt_id`，转发、选路和响应不变。
+  旧运行副本没有这个字段时，ctl 按上一条保守处理；`doctor` 的副本一致性是漂移判据。
 - 占位词汇与五段屏完全同一套，**不许自造**：`█/░`（已用 / 等待或边界未知）、`▓`×12（已超该段 p50）、
   `─`×12 只属于 LibTV ①（复用 runtime）；未走到的段画 `░░░░░░░░░░░░  等待`。
 - 列对齐按**显示宽度**（`ctl.cells/pad/cut`，CJK=2）：四段屏与五段屏的条形起点都在第 12 格、说明列起点都在第 48 格。
@@ -170,8 +204,14 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   不再混进 `upstream.error`。混在一起会把一次完全成功的生成染成 ERR（12-31 那次 11 条就是）。
   回归 = `tests/test_design_proxy.py::test_client_abort_on_view_is_not_an_upstream_error`
   （上游慢慢灌 + 客户端 RST；一次性写完会撞进内核收发缓存，测不到取消那条路径）。
-- 真实日志里 `18188` 上只有 `ctl doctor` 自己打的 `/system_stats`，没有 Design 生成流量 → 四态屏用合成事件覆盖
-  （`test_design_stage_covers_the_four_states`），真日志只验「渲染不崩 + 老实说没有正在跟的这次」。
+- 没有 `/prompt`/`upload` 时仍可能有 gateway 编译前任务，两种「没有 attempt」必须分开：前者显示 ② 的
+  gateway 进度或失败，后者才说「没有正在跟的这次」。四态、编译前例外、同卡并发切换与旧任务右边界由
+  合成事件覆盖（`test_design_stage_covers_the_four_states`、
+  `test_design_gateway_preprompt_failure_replaces_an_old_prompt`、
+  `test_design_concurrent_tasks_are_independent_and_selectable`、
+  `test_design_older_task_stops_before_the_next_prompt`）；proxy 侧另有 `/queue` 三实例合并、同名冲突
+  与 HTTP 往返 `/view` 归因测试。真实双任务日志另验默认选中新任务、`--task` 选回旧失败任务，以及
+  JSON `tasks[]`；修复后的真实 2 并行 + 第 3 个排队见 RESEARCH §2026-12-31 第六次。
 
 ---
 
@@ -244,16 +284,20 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 | 路径 | 结论 | 不能外推成什么 |
 | --- | --- | --- |
 | internal direct T2V（12-28） | `/prompt` → 远端 success → `/view` → v3 画布 MP4/视频节点物化，全链已验证 | 不证明画布卡片 `/run` 的 gateway ack 已通，也不覆盖 I2V/R2V/LoRA |
-| 经 18188 的两次完整生成（12-29） | 代理侧 `POST /prompt` → `/history` → `/view` 200，曾被 `backend.begin` 拦下的 client 也已继续 | 未对上 gateway requestId/ack，不能据此判旧卡片箭头验收通过 |
+| 经 18188 的两次完整生成（12-29） | 代理侧 `POST /prompt` → `/history` → `/view` 200，曾被 `backend.begin` 拦下的 client 也已继续 | 与旧 `/run` 的 gateway requestId/ack 不是同一条链，不能据此判 `/run` 验收通过 |
 | 4.0.25 画布 Qwen Turbo T2I（12-29） | 我方明确点击提交箭头，`/prompt` → `/view` → PNG 进入项目 `assets/` 与 `store/`；画布提交可达 `/prompt` 已确证 | 仅限该图片模板；不代表所有模板或旧 `/run` 链 |
 | BF16 满血 T2I（12-29） | 实际采样成功，证明新补的 BF16 权重可用，不只是 `/object_info` 可见 | 不代表 BF16 turbo、其他图片/音频模板都已采样 |
 | 12-31 图像/视频真跑 | 验证 WS 旁路、独立探针与四段观察链；三次台账均无 `finish`，③ 仍走首个 `/view` 回退 | 不扩大上述模板采样矩阵 |
+| 12-31 旧卡片 `/run` 复核 | 已确证断在 Design 4.0.25 renderer：gateway 发 `openPlugin/pluginOpenRequest` 并等 90 s ack，但 renderer 未消费 `openPlugin`；与 18188 反代无关。决定不改第三方，状态 WONTFIX-UPSTREAM | 不能宣称 `/run` 已修复；也不能把它等同于聊天/internal 入口或普通模板提交 |
 
-**仍未收口 / 未验证**：
+**仍未验证 / 不再作为我方修复项**：
 
-- 旧画布卡片 `/run` → workflow `/run` → gateway ack / `pluginOpenRequest` 链仍未对上，不能改判收口；
-  但也别把「旧 `/run` ack 未收口」说成「所有画布提交都到不了 `/prompt`」。
-- I2V/R2V、三种 fal LoRA、BF16 turbo 独立采样、多 client `/queue` 聚合与混合素材仍缺真跑。
+- 旧画布卡片 `/run` → workflow `/run` → gateway ack 是**上游 4.0.25 协议断链**，已按用户决策明确
+  不 patch 第三方；它不是我方 proxy 的待修项，也不表示「所有画布提交都到不了 `/prompt`」。
+  证据与升级后的复查方法见 RESEARCH §2 末节。
+- I2V/R2V、三种 fal LoRA、BF16 turbo 独立采样与混合素材仍缺真跑；多编辑器/多 client 的状态一致性
+  不在当前承诺内。并发 `/queue` 聚合已由 12-31 三任务与 agent 三模型真跑覆盖；单上游故障时返回 502、
+  取消流程读取合并队列尚未做故障注入/取消真跑。
 - 28 个模板的本地 `ready` 与远端权重齐全，都不能代替逐图采样验证。
 - Design 画布不导出 AX，输入条 Return 是换行；图片文本节点聚焦后用 **Cmd+Return** 提交，底部 `⊕/箭头` 是工具栏。
   `ctl generate` 的 AppleScript/AX 驱动**不适用于第三条线**。
@@ -287,7 +331,8 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
   `ready` 和桌面依赖状态见 §5，不在此重复。
 
 **缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
-都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链仍未收口，I2V/R2V/LoRA 等组合仍待采样。
+都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6），
+I2V/R2V/LoRA 等组合仍待采样。
 
 ---
 
