@@ -787,6 +787,8 @@ python3 ctl.py explain [--json]   # 事件流 × 任务台账 × §7 失效表 �
 2. `_progress_probe()`：`POST /prompt` 成功后对**跑这张图的那台**开一条 `GET /ws?clientId=h3-probe-<pid8>`，
    收线条件 `prompt_done`（`node:null`）/ `max_life` 900 s / `idle` 300 s / 对端关闭；并发上限 `PROBE_MAX=4`，
    握手拿不到 `101` 就一条 warn 收工。LibTV 关掉自己的 `/ws` 之后，③ 段的活性就全靠它。
+   这条探针已泛化成共用件（`emit`/`stats`/`prefix`/`via`/`on_frame`/`mine` 参数）：第三条线的
+   `design_proxy.probe_generation()` 用它换口 `h3d-probe-*`，默认参数即通路 1 原有行为。
 
 **别为了「看进度」去轮询 `/queue`**：它的响应带整张 prompt 图（MiB 级），而主进程每 ~2 s 已经在打 `/history`；
 探测只许读 WS 帧 + 心跳带出的计数（契约红线：探测只读、必须带 TTL，§11.1）。
@@ -868,9 +870,14 @@ python3 ctl.py rollback [--bundle APP | --all] [--allow-running] [--purge --i-kn
 台账、没有托管启动段、也没有「入库」信号：段边界由 `ctl.design_attempt()` 从 `http.request` 现推，
 判据集中在 `ctl.design_stage_state()`（`design_stage_lines` / `design_stage_json` / `snapshot --json` 的
 `design_stage` 块同源）。占位词汇与上面五段**同一套**，两屏的条形起点与说明列起点都在第 12/48 格
-（`SEG_TAIL` 按显示宽度补，不按字符数）。③ 的终点是**第一个 `/view`**、④ 用 `/view` 的 `durationMs` 求和，
-预算是内置经验（`budget_source="builtin"`）；措辞只说「产物已回传」，不替 Design 宣布交付。
-完整判据与未做的 `[帧]`/`[账]` 两档见 `docs/MINIMAX-DESIGN.md` §2，开发前的原型在 `docs/Design-TUI-PROTOTYPE.html`。
+（`SEG_TAIL` 按显示宽度补，不按字符数）。③ 的终点优先用**远端收线帧**（台账 `generation.finish`），没台账才退回
+**第一个 `/view`**；④ 用 `/view` 的 `durationMs` 求和。帧与台账都已落地（`[帧]`/`[账]`）：`design_proxy._ws_tunnel`
+复用 `shim._ws_note()` 做只读旁路（转写字节不改、归属 = 我方 `prompt_id`，**不写通路 1 的 `STATS`**），
+`<data-dir>/design-generations.jsonl` 的 `submit`/`finish` 行给出 `remote_s` 与工作流签名 `sig`；
+同签名满 3 次后 ③ 的预算换成同类实测（`budget_source="cohort"`），否则内置经验。
+措辞只说「产物已回传」，不替 Design 宣布交付。
+完整判据见 `docs/MINIMAX-DESIGN.md` §2，开发前的原型在 `docs/Design-TUI-PROTOTYPE.html`（原型里的
+`[现]/[帧]/[账]` 标注已全部落地，且 `[帧]` 已比原型多一条源：Design 侧也自开了 `h3d-probe-*` 只读探针）。
 
 ### 8.7 MiniMax Design —— 已单独立档
 
@@ -1320,6 +1327,11 @@ full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入
 - **③ 段的两条证据必须是只读旁路**（§8.6.1）：不改转写字节、不进亲和表、不碰远端队列；事件按 2 s 节流、
   单次 attempt 封顶 120 条，计数改由 30 s 心跳带出。**别为看进度去轮询 `/queue`**（响应带整张图，MiB 级）。
   生产第一次真跑后要认 `ws.probe_closed` 的 `why`：只有 `prompt_done` 才说明远端真的向我们推过帧，`no_101` 则说明探针没通道。
+- **同一份 WS 扫描器给第三条线复用时，归属要在「选帧」时判掉**：`_ws_note` 每种帧在一个块里只留最后一帧，
+  别人 job 的帧排在后面就会把我们那一帧整个顶掉（进度与收线信号一起丢）；收线后该 `prompt_id` 也**不能立刻**从归属表里删 ——
+  同块里紧接着的 `status` 会被当成「不是我们的」（实测：少了一条 `remote.status`）。Design 侧调用必须传 `stats=None`
+  （否则两条通路往同一个 `STATS` 里写数），`stats` 的缺省用哨兵对象、调用时才解析成 `STATS`（测试会整体换掉那个字典）。
+  记账（`observe_prompt`）在 `_send_response` **之后** —— 观察不许拖慢转发，代价是读台账/事件要轮询等待。
 - `launchctl bootstrap` 在受限上下文里回 `Bootstrap failed: 5`，代码退回 `load -w`；改 plist 前先 `bootout`。
 
 ---

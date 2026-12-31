@@ -796,8 +796,8 @@ def _seg_cols(lines: list[str]) -> list[tuple[int, int]]:
         if ln[:1] not in "①②③④⑤" or not any(c in ln for c in "█░▓─"):
             continue
         bar = next(j for j, c in enumerate(ln) if c in "█░▓─")
-        exp = next((p for p in (ln.find("预算 p50"), ln.find("内置经验"), ln.find("同类 p50"))
-                    if p >= 0), None)
+        exp = next((p for p in (ln.find("预算 p50"), ln.find("内置经验"), ln.find("同类实测 p50"),
+                                ln.find("同类 p50")) if p >= 0), None)
         if exp is not None:
             out.append((ctl.cells(ln[:bar]), ctl.cells(ln[:exp])))
     return out
@@ -910,6 +910,117 @@ def test_design_stage_without_proxy_or_without_attempt():
         [], now, design={"responding": True, "managed": False, "managedBy": "official"},
         checks=[{"name": "Design 归属", "level": ctl.WARN, "detail": "managedBy=official"}]))
     assert other["health_level"] == ctl.WARN and "不是我方" in other["health"], other["health"]
+
+
+def _dfr(msg: str, t: float, data: dict, lvl: str = "info") -> dict:
+    """[帧]：design_proxy 在浏览器那条 WS 上顺路读到的远端帧（src=design，没有 attempt sid）。"""
+    return {"src": "design", "msg": msg, "lvl": lvl, "_t": t, "data": dict(data)}
+
+
+def test_design_stage_frames_replace_the_view_guess():
+    """[帧]：有远端收线帧就别再拿首个 /view 当 ③ 的终点；别人 job 的帧不算我们的进度。"""
+    now = time.time()
+    sig = "ab12cd34ef56ab78"
+    evs = ([_dreq("POST", "/upload/image", 200, now - 126),
+            _dreq("POST", "/prompt", 200, now - 120, extra={"prompt_id": "p1", "sig": sig}),
+            _dreq("GET", "/history", 200, now - 112)] + _polls(now - 112, now - 2)
+           + [_dfr("remote.executing", now - 118,
+                   {"node": "12", "prompt_id": "p1", "via": "design-tunnel"}),
+              _dfr("remote.progress", now - 100,
+                   {"value": 3, "max": 20, "node": "12", "prompt_id": "p1"}),
+              # 同一条流上别人 job 的进度：prompt_id 对不上 → 不许混进这次的采样
+              _dfr("remote.progress", now - 95, {"value": 9, "max": 10, "prompt_id": "other"}),
+              _dfr("remote.status", now - 90, {"queue_remaining": 2, "via": "design-tunnel"}),
+              _ev("design", "generation.finish", now - 30, None,
+                  {"promptId": "p1", "phase": "executed", "remote_s": 90.0, "sig": sig,
+                   "samples": [3, 20], "node": "12"}),
+              _dreq("GET", "/view", 200, now - 20, extra={"durationMs": 3100})])
+    st = ctl.design_stage_state(_design_screen(evs, now))
+    assert st["att"]["prompt_id"] == "p1" and st["att"]["sig"] == sig, st["att"]
+    assert abs(st["done_at"] - (now - 30)) < 1e-6, st["done_at"]
+    # 3 帧 = 执行 + 我们那帧采样 + 队列（status 不带 prompt_id，见 _mine）；other 那帧被剔掉
+    assert st["frames"] == 3 and st["rsamp"] == (3, 20) and st["rnode"] == "12", st["frames"]
+    assert st["rqr"] == 2, st["rqr"]
+    assert abs(st["segs"]["d3"]["el"] - 90.0) < 1.0, st["segs"]["d3"]   # 收线帧，不是 /view
+    det = ctl.design_stage_lines(st, 118, detail=True)
+    assert any("远端帧 ×3" in ln and "采样 3/20 @ 12" in ln for ln in det), det
+    assert any("收线帧" in ln and "远端收线" in ln for ln in det), det
+    assert not any("缺的" in ln for ln in det), "帧与台账都在，就别再挂那条「没有帧」的提醒"
+
+
+def test_design_stage_frames_from_the_probe_still_count():
+    """[帧] 有两条只读源：浏览器那条 WS 断了（Design 换页），探针那条还在推帧。
+
+    观察层不认源只认归属（prompt_id）——否则 ③ 会退回「只有轮询」那句，
+    明明有采样却说不知道算到哪一步。真 progress 帧不带节点名 → 措辞也不能留半截「@ 」。"""
+    now = time.time()
+    sig = "55aa55aa55aa55aa"
+    evs = ([_dreq("POST", "/prompt", 200, now - 90, extra={"prompt_id": "p4", "sig": sig}),
+            _dreq("GET", "/history", 200, now - 85)] + _polls(now - 85, now - 2)
+           + [_ev("design", "ws.closed", now - 80, None, {"client": "c1"}),
+              _dfr("remote.executing", now - 62, {"node": "9", "prompt_id": "p4",
+                                                  "via": "design-probe"}),
+              _dfr("remote.progress", now - 60, {"value": 11, "max": 20, "prompt_id": "p4",
+                                                 "via": "design-probe"}),
+              _dfr("remote.status", now - 58, {"queue_remaining": 0, "via": "design-probe"})])
+    st = ctl.design_stage_state(_design_screen(evs, now))
+    assert st["cur"] == "d3" and st["frames"] == 3, (st["cur"], st["frames"])
+    assert st["rsamp"] == (11, 20) and st["rnode"] == "", st["rsamp"]
+    assert "远端在跑（采样 11/20）" in st["why"], st["why"]
+    det = ctl.design_stage_lines(st, 118, detail=True)
+    assert any("远端帧 ×3" in ln for ln in det), det
+    assert not any("11/20 @" in ln for ln in det), det   # 没节点就别留半截「@ 」
+
+
+def test_design_stage_cohort_budget_needs_three_runs():
+    """[账]：同签名历史满 3 次才换实测 p50/p90；两条不算分布，继续用内置经验。"""
+    now = time.time()
+    sig = "ff00ee11dd22cc33"
+
+    def scr(ledger):
+        return _design_screen(
+            [_dreq("GET", "/object_info", 200, now - 104),
+             _dreq("POST", "/upload/image", 200, now - 103),
+             _dreq("POST", "/prompt", 200, now - 100, extra={"prompt_id": "p2", "sig": sig}),
+             _dreq("GET", "/history", 200, now - 96)]
+            + _polls(now - 96, now - 2) + ledger, now)
+
+    rows = [_ev("design", "generation.finish", now - 400 + i * 30, None,
+                {"promptId": f"old{i}", "phase": "executed", "remote_s": v, "sig": sig})
+            for i, v in enumerate((60.0, 70.0, 95.0))]
+    st = ctl.design_stage_state(scr(rows))
+    assert st["cur"] == "d3" and st["budget_source"] == "cohort", (st["cur"], st["budget_source"])
+    assert st["cohort_n"] == 3 and st["exp"]["d3"] == (70.0, 95.0), st["exp"]
+    assert "同类实测" in st["why"], st["why"]
+    lines = ctl.design_stage_lines(st, 118)
+    assert any("同类实测 p50" in ln and "n=3" in ln for ln in lines), lines
+    cols = _seg_cols(lines)
+    assert len(cols) == 4 and len(set(cols)) == 1, (cols, lines)
+    # 别人的签名不许污染这次的经验
+    other = [_ev("design", "generation.finish", now - 300, None,
+                 {"promptId": "x", "phase": "executed", "remote_s": 5.0, "sig": "0000000000000000"})]
+    assert ctl.design_stage_state(scr(rows[:2] + other))["budget_source"] == "builtin"
+    assert ctl.design_stage_state(scr(rows[:2]))["cohort_n"] == 2
+
+
+def test_design_stage_remote_error_is_err_not_a_slow_run():
+    """远端把这张图判死了：ERR 要说「谁在哪一步报的」，不能拿「在跑」糊过去。"""
+    now = time.time()
+    sig = "1122334455667788"
+    evs = ([_dreq("POST", "/prompt", 200, now - 60, extra={"prompt_id": "p3", "sig": sig}),
+            _dreq("GET", "/history", 200, now - 55)] + _polls(now - 55, now - 2)
+           + [_dfr("remote.error", now - 20,
+                   {"node_id": "12", "node_type": "KSampler", "exception_type": "OutOfMemory",
+                    "prompt_id": "p3", "via": "design-tunnel"}, "warn")])
+    st = ctl.design_stage_state(_design_screen(evs, now))
+    assert st["level"] == ctl.ERR and st["rerr"] is not None, (st["level"], st["why"])
+    assert "KSampler" in st["why"] and "OutOfMemory" in st["why"], st["why"]
+    # 台账里那条 error 收线行同样是失败证据（帧已经断了的情况也能判红）
+    fin = ctl.design_stage_state(_design_screen(
+        evs[:1] + [_ev("design", "generation.finish", now - 18, None,
+                       {"promptId": "p3", "phase": "error", "remote_s": 42.0, "sig": sig,
+                        "err": "OutOfMemory"})], now))
+    assert fin["level"] == ctl.ERR and "远端报错" in fin["why"], fin["why"]
 
 
 def test_render_design_view_shows_four_stages():

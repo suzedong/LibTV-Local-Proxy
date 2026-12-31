@@ -29,7 +29,8 @@
   实现换成 WS `status` 帧的 `queue_remaining` + 只读 `/ws` 探针）。改五段语义时同步它顶部的「差异」框，别让它当第二份规格。
 - `docs/Design-TUI-PROTOTYPE.html` — Design（第三条线）四段视图**开发前的原型**：四屏 mock（排队 / 在跑 / 素材没上去 / 空闲复盘）
   + 每行证据标 `[现]/[帧]/[账]`。同样是 as-designed：判据与词汇以 `MINIMAX-DESIGN.md §2`「TUI 的 Design 四段视图」为准，
-  顶部 as-built 框记录已落地的是 `[现]` 那一档（`[帧]`/`[账]` 未做，要改 `design_proxy` 运行体）。
+  顶部 as-built 框记录三档**都已落地**（`[帧]`=design_proxy 的只读 WS 旁路 + 提交后的 `h3d-probe-*` 独立探针、
+  `[账]`=`design-generations.jsonl`），原型里剩下的差异只是「③ 的帧有两条源」。
 
 ## 两条通路（只有两条）
 
@@ -82,8 +83,12 @@ python3 ctl.py tui [--refresh 10]   # curses 版 snapshot：**五段视图（一
                                     #     Design 没有 attempt 台账、没有托管启动段、没有「入库」信号 → 段边界由
                                     #     `ctl.design_attempt()` 从 `http.request` 现推；判据只在 `ctl.design_stage_state()`
                                     #     一处（`design_stage_lines` 排版、`snapshot --json` 的 `design_stage` 块同源），
-                                    #     ③ 终点 = 第一个 `/view`、④ 用 `/view` 的 `durationMs` 求和、预算是内置经验
-                                    #     （`budget_source="builtin"`）；终点措辞只说「产物已回传」，**不写「已交付」**；
+                                    #     ③ 终点 = 台账里的远端收线帧（`generation.finish`），没台账才退回第一个 `/view`；
+                                    #     ④ 用 `/view` 的 `durationMs` 求和；③ 的预算：同签名（`sig`）历史满 3 次 → 同类实测
+                                    #     p50/p90（`budget_source="cohort"`），否则内置经验（`"builtin"`）；
+                                    #     采样 N/M、节点名、`queue_remaining` 来自 `design_proxy` 的只读 WS 旁路（`remote.*`）
+                                    #     与提交后自己开的 `h3d-probe-*` 探针（浏览器那条断了也还有帧）；
+                                    #     终点措辞只说「产物已回传」，**不写「已交付」**；
                                     #     `bind_failed` / `managedBy` 非我方 → 四段一律灰、先修反代（详见 MINIMAX-DESIGN §2）
                                     #   + d 切「明细页」：全量体检（含 OK/INFO，与页脚计数同源）+ 台账 / comfy job / 端口
                                     #     终端矮到装不下时底栏给「↕ a-b/c」，↑↓/jk、Home/End、PgUp/PgDn 滚正文（时间线先少显示几条、
@@ -191,9 +196,16 @@ python3 ctl.py design-install-service [--force] | design-uninstall-service
   条形起点第 12 格、说明列起点第 48 格（`SEG_TAIL` 用 `pad(cut(tail, …, ellipsis=False), SEG_TAIL)` 按**显示宽度**补，
   **别退回 `{tail:<22}`** —— 全角尾串（「边界未知（并入下一段）」「复用已在跑的 runtime」）会让说明列整体右移两格，
   `test_design_stage_columns_match_the_five_stage_screen` 锁这个不变量。
-  四段屏的 `el` 只从 `http.request` 现推（③ 终点 = 第一个 `/view`，④ = `/view` 的 `durationMs` 求和），
-  没接 `design_proxy` 之前**没有**采样 N/M、节点名、`queue_remaining`、同类 p50/p90（要改运行体 → 需授权 +
-  `design-install-service --force`）。
+  四段屏的 `el` 从 `http.request` 现推，但 ③ 的终点**优先**用台账里的收线帧（`generation.finish`），没收线帧才退回
+  第一个 `/view`；④ = `/view` 的 `durationMs` 求和。`[帧]`/`[账]` 已在运行体里，且 ③ 的帧有**两条只读源**：
+  `design_proxy._ws_tunnel`（浏览器那条流上顺路读）与 `design_proxy.probe_generation()`（提交后自己开
+  `GET /ws?clientId=h3d-probe-<pid8>`，复用泛化后的 `shim._progress_probe`，规矩与通路 1 同一条），
+  两处都复用 `shim._ws_note()`（**必须**传 `emit=ev, stats=None` —— 两条通路不许写同一个 `STATS`；
+  探针还要传 `mine={prompt_id: True}` 与 `on_frame=_gen_frame`），归属 = `GEN_ACTIVE ∪ GEN_ATTR`
+  （收线后 600 s 内仍算我们的，否则同块里紧接着的 `status` 帧会被当别人 job 丢掉），台账是
+  `<data-dir>/design-generations.jsonl`（0600，`submit`/`finish` 两类行，`sig` 用 `shim.workflow_signature`）；
+  两条源同时收线也只落**一行** `finish`（`GEN_ACTIVE.pop` 在锁里），观察层不必认源（`via` 只用于措辞）。
+  改这些要授权 + `design-install-service --force`；记账在 `_send_response` **之后**（观察不许拖慢转发）→ 读台账/事件要轮询等待。
 - 日志读法 = 按 (inode, 字节偏移) 的**游标**只读新增字节，解析结果按文件缓存，`--since` 只在缓存出的事件上现过滤
   （过滤条件进缓存 = 换窗口读到旧结果的空集）。判据：游标结果必须与「此刻冷读」及改动前实现**逐事件相等**；
   inode 变 / 文件被换小 / 被删 → 退回冷读。怀疑缓存藏住了真漂移就 `--no-cache`（或 `H3_CTL_NO_CACHE=1`），

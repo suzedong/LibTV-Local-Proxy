@@ -99,6 +99,8 @@ app 的 `bundled-plugins/comfyui`，不装也能先把三元组读出来比一�
 launchd 每 15 s 重试 → `ctl tail --src design --level warn` 一眼可见（只往 stderr 打就等于假装活着）。
 
 事件流为 `<data-dir>/design-proxy.jsonl`，stdout/stderr 为 `design-proxy.out.log`。
+生成台账为 `<data-dir>/design-generations.jsonl`（0600，同目录的 `submit`/`finish` 两类行，见下面四段视图），
+它是「同类实测」预算与 ③ 收线终点的来源，不是任务状态机——Design 侧仍然没有 attempt 台账。
 client/prompt/file/name 亲和及轮询位置原子持久化到 `<data-dir>/router-routes.json`（0600），
 代理重启后恢复；上游 `host:port` 列表变化时旧映射整份作废。它仍不聚合 `/queue`、不复制上传，
 当前承诺边界是单 Design 编辑器/单 client。
@@ -116,7 +118,7 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
 | --- | --- | --- |
 | ① 会话素材 | 链式会话起点 → 最后一次 `/upload/image` 尝试 | 起点沿 `/upload*` + `/object_info` 往回串，间隔 > `DSEG_START_GAP`(120 s) 就断；静态资源与 `/system_stats` 不算，免得把浏览时间算进 ① |
 | ② 会话提交 | → `POST /prompt 2xx` | 失败上传也算 ① 的终点（卡在这段的证据就在 ① 里） |
-| ③ 远端执行 | 提交 → **第一个 `/view 2xx`** | 隧道里没有「远端算完」的信号，首块产物是唯一替身；`/history 2xx` 只当活性证据，**不是终点** |
+| ③ 远端执行 | 提交 → **远端收线帧**（台账里的 `generation.finish`），没台账才退回**第一个 `/view 2xx`** | 收线帧 = `executing:{node:null}`，才是「远端真算完」；`/history 2xx` 只当活性证据，**不是终点** |
 | ④ 产物回传 | 第一个 `/view` → 最后一个 `/view` | `el` = 各 `/view` 的 `durationMs` **求和**（真传输秒数），`span` 另存两路相隔 |
 
 - 占位词汇与五段屏完全同一套，**不许自造**：`█/░`（已用 / 等待或边界未知）、`▓`×12（已超该段 p50）、
@@ -124,16 +126,37 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
 - 列对齐按**显示宽度**（`ctl.cells/pad/cut`，CJK=2）：四段屏与五段屏的条形起点都在第 12 格、说明列起点都在第 48 格。
   五段屏原先用 `{tail:<22}` 按字符数补齐，遇到「边界未知（并入下一段）」这类全角尾串会整体右移两格，已改成
   `pad(cut(tail, SEG_TAIL, ellipsis=False), SEG_TAIL)`；`tests/test_ctl_observability.py` 断言两个屏各自四/五行同列且互相同列。
-- ③ 的活性只认 `history` 轮询速率：`polls_rate > 0.2/s` 只证明**没被放弃**，不证明在算（与通路 1 同一条禁令）。
-  `DSEG_QUEUE`(30 s) 用来区分「多半在排队」与「已在出图量级」；措辞必须承认「没有帧 → 不知道在算还是排着」。
-- 预算是**内置经验**（`DESIGN_BUDGET`，③ 借同集群 LibTV cohort 的实测跨度），屏上标「内置经验…（借同集群 LibTV 实测）」，
-  JSON 里 `budget_source="builtin"`；Design 侧没有同类 p50/p90 台账之前，别把它当实测分布。
+- ③ 的活性：有远端帧就只认帧（`remote.*`），没帧才退到 `history` 轮询速率：`polls_rate > 0.2/s` 只证明
+  **没被放弃**，不证明在算（与通路 1 同一条禁令）。`DSEG_QUEUE`(30 s) 用来区分「多半在排队」与「已在出图量级」；
+  没帧时措辞必须承认「浏览器那条 WS 上没读到，或它已经断」。
+- 预算默认是**内置经验**（`DESIGN_BUDGET`，③ 借同集群 LibTV cohort 的实测跨度），屏上标「内置经验…（借同集群 LibTV 实测）」；
+  台账里同签名凑满 3 次后 ③ 换成**同类实测** p50/p90（见下），JSON `budget_source="cohort"`。
 - 措辞红线：终点写「产物已回传（/view ×N，传了 …s）」，**不写「已交付」**——入库信号只有 Design 侧有。
   `bind_failed` 或 `managedBy` 非我方 → 反代不健康：四段一律灰、不判段，先修反代。
-- 本轮只做到原型标 `[现]` 的那一档（纯观察层，`design_proxy.py` 一行没改、常驻反代没重启）。仍未做的两项要**改运行体**才能拿到：
-  `[帧]` ③ 的采样 N/M、节点名、`queue_remaining` → 要把只读 WS 旁路/探针接进 `runtime/design_proxy.py` 的 `_ws_tunnel`
-  （现在只有 `ws.open/ws.closed`，转写没有 `_ws_note`，也没有 `h3-probe-*` 探针）；
-  `[账]` 同类 p50/p90 → 要 Design 侧的轻量台账。两者都需要明确授权 + `ctl design-install-service --force`。
+- `[帧]`（已落地）：`_ws_tunnel` 在**上游→浏览器**那一向的 `pump` 上挂只读旁路，复用 `shim._ws_note()`
+  （共用件只有一份：转写字节一个不改、`sendall` 之后才顺路读、不发控制帧、不轮询 `/queue`、不进亲和表）。
+  归属 = `GEN_ACTIVE` ∪ `GEN_ATTR`（`design_proxy._Mine`）：只有我方 `POST /prompt` 换到的 `prompt_id` 才算我们的；
+  真 ComfyUI 的 `status` 帧**不带 prompt_id**（它是「这台卡前排了几路」）→ 落在会话窗口里就用，别因没身份就丢。
+  收线不等于归属结束：`_gen_finish` 把该 id 挪进 `GEN_ATTR`（TTL 600 s、上限 64）——立刻删掉会把同块里紧接着的
+  `status`/迟到帧当成别人 job 的丢掉（实测就是少了那条 `remote.status`）。
+  没有数据目录（裸 Router / 测试）时**干脆不旁路**：没台账就没归属，不归属的帧会把别人 job 的进度算到我们头上。
+- `[账]`（已落地）：`<data-dir>/design-generations.jsonl`（0600，>256 KiB 截尾留 64 KiB）两类行——
+  `submit`（`promptId/at/upstream/sig`）与 `finish`（`phase=executed|error/remote_s/samples/node/err`）。
+  `sig` = `shim.workflow_signature`（class_type 集合 + 模型名输入，**不含提示词**），与通路 1 同一条「同流同卡」判据。
+  记账发生在 `_send_response` **之后** → 观察不许拖慢转发（代价：读台账/事件要轮询等待，测试就是这么写的）。
+  `ctl.py` 侧：同 `sig` 且 `phase=="executed"` 的 `remote_s` 排序成 cohort，满 3 条才把 ③ 的 p50/p90 换成实测
+  （就近秩：p50=`same[n//2]`、p90=`same[ceil(0.9n)-1]`，只有 3 条时 p90 就是最大值，别拿中位数冒充上界）。
+- 共用的 `shim._ws_note(chunk, st, emit=None, stats=…)`：Design 传 `emit=ev, stats=None`——**不许**写通路 1 的
+  `STATS`（两条通路的计数器互相污染，③ 段的 `remote_value` 会变成别人的 job）。`stats` 缺省用哨兵对象、调用时
+  才解析成 `STATS`（测试会整体换掉那个字典，把默认值写在 `def` 上就会指向旧的那份）。
+- `[帧]` 的第二条源（已落地）：`design_proxy.probe_generation()` 在 `POST /prompt` 成功后复用
+  `shim._progress_probe()`（同一条规矩：握手后一个字节不发、不进亲和表、不重连、
+  寿命/空闲/并发都有硬上限），只是换口与换落笔处——`prefix="h3d-probe"`、`via="design-probe"`、
+  `emit=ev`、`stats=None`、`mine={prompt_id: True}`、`on_frame=_gen_frame`。
+  于是浏览器那条 WS 一断（换页、关标签、Design 自己收流），③ 仍有采样与收线帧；
+  两条源都调 `_gen_finish`，但 `GEN_ACTIVE` 的 pop 在锁里 → **台账只落一行 `finish`**，帧事件会重复但归属不重复。
+- 仍未做的：远端是否真会往这两条流推 `progress`（还是只推 `executing/status`）**要真跑一次 Design 生成才知道**，
+  合成测试只证明接线与归属，不证明线上有帧。
 - 真实日志里 `18188` 上只有 `ctl doctor` 自己打的 `/system_stats`，没有 Design 生成流量 → 四态屏用合成事件覆盖
   （`test_design_stage_covers_the_four_states`），真日志只验「渲染不崩 + 老实说没有正在跟的这次」。
 

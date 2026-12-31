@@ -806,3 +806,35 @@ run 结束后还有一条 `/history/<id>` 超时，产物已在 56 s 前交付�
 - **Hypothesis Conclusions**（原始门禁）: A 部分确认但投错会话未证实；B 当时记为 CONFIRMED；C/E REJECTED；D INCONCLUSIVE。**B 已在 §2026-12-28 复验修正中降级为 INCONCLUSIVE，当前以顶部 REOPENED 状态为准。**
 - **Post-fix Verification**: 未做。没有修改第三方 app 或业务代码，也没有再次生成。
 - **Cleanup**: 临时 Debug Server（pid 52414）已停止；证据文件保留，未删除节点、workflow 或其他用户文件。
+
+---
+
+### 2026-12-31：`[帧]`/`[账]` 接线时的三处现场调试
+
+判据与契约在 `MINIMAX-DESIGN.md` §2，这里只记账与踩坑过程（合成上游 `tests/test_design_proxy.py:FrameUpstream`，
+六帧同一个 chunk 到达；不是真跑，真跑仍未做）。
+
+1. **同块帧互相顶掉**：`shim._ws_note()` 每种帧在一个块里只留最后一帧 —— 别的 job 的 `progress`/`executing` 排在
+   我们那帧后面，就把它整个顶掉（现象：台账 `generation.finish` 有，但 `remote.progress`/`remote.status`/
+   `remote.executing` **一条都没有**、`samples`/`node` 空）。修法 = 归属过滤挪到选帧阶段 + 逐帧 `on_frame` 回调
+   （不受节流与去重影响）+ `st["shadow_node"]`（带节点那帧的节点名记下来，`node:null` 才不会被当「没头没尾」丢掉）。
+2. **收线不等于归属结束**：`_gen_finish` 把 prompt_id 从 `GEN_ACTIVE` 弹出后，同一块里紧接着的 `status` 帧
+   （它带着我们的 prompt_id）就被判成别人 job 的 → 少一条 `remote.status`。修法是第二张表 `GEN_ATTR`
+   （TTL 600 s、上限 64），归属视图 `_Mine = GEN_ACTIVE ∪ GEN_ATTR`。
+3. **记账在响应之后**的竞态：`_handle` 先 `_send_response` 再 `observe_prompt`（观察不许拖慢转发），测试立刻读台账
+   → 时而 `FileNotFoundError`、时而断言空列表。单进程逐步 repro 证明写入确实发生，只是读得太早；测试改成
+   `_rows(path, want)` / `_evs()` 轮询等待。**别为此把记账挪到转发前。**
+4. 共用扫描器泛化后 `stats` 缺省不能写死成 `STATS`（`def` 时绑定的是旧字典，测试会整体换掉它）→ 哨兵对象 + 调用时解析。
+   Design 侧必须 `stats=None`，否则两条通路的计数器互相污染。
+5. **`[帧]` 的第二条源（同日追加）**：浏览器那条 WS 说断就断（换页/关标签/Design 自己收流），断掉后 ③ 只剩轮询。
+   于是 `design_proxy.probe_generation()` 复用泛化后的 `shim._progress_probe(...)`，换口 `h3d-probe-<pid8>`、
+   `emit=ev, stats=None, via="design-probe", mine={prompt_id: True}, on_frame=_gen_frame`。
+   踩到的坑：探针内部的 `ws.probe_open` 当时仍写死 `ev(...)`（= 通路 1 那份日志），Design 事件流里只有
+   `probe_closed` 没有 `probe_open` —— **复用件里每一处落笔都要换 emit**，光换帧那条不够（测试用
+   `all(e["src"] == "design")` 锁住）。两条源都收线时台账仍只有一行 `finish`（`GEN_ACTIVE.pop` 在锁里）。
+   顺带修措辞：真 `progress` 帧不带节点名，③ 那句会显示成「采样 11/20 @ 」半截话。
+6. 部署台账：`ctl build`（shim 部署 + verify_patch 复检 + 自动跑测试）→ `install-service --force` →
+   `design-install-service --force`。第一次 design 装服务**打印了同步/写 plist/bootstrap 但服务没挂上**
+   （`launchctl list` 里没有该 label、18188 没在听，`design-proxy.err.log` 只有旧手写进程的 KeyboardInterrupt）；
+   重跑同一条命令即挂上（pid 8655、`state = running`、18188 LISTEN），随后 `doctor` 0 ERR。
+   下次别只看命令的退出码，要 `launchctl print` + `lsof -iTCP:18188` 复核。

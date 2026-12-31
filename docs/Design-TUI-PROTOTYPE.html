@@ -84,9 +84,16 @@ td.c{font-family:var(--mono);font-size:12.6px;white-space:nowrap}
   <code>ctl tui</code> 按 <code>f</code> 换屏、<code>ctl snapshot --json</code> 带 <code>design_stage</code> 块；
   四屏占位词汇与列对齐（条形起点第 12 格、说明列起点第 48 格）与 LibTV 五段屏同源。
   原型里的 <span class="tag info">帧</span>（③ 的采样 N/M、节点名、<code>queue_remaining</code>）与
-  <span class="tag new">账</span>（同类 p50/p90）<b>未做</b>：那要改 <code>runtime/design_proxy.py</code>
-  并重装常驻副本（<code>ctl design-install-service --force</code>），属运行体改动。
-  实现与原型的一处口径差异：③ 的终点是<b>第一个 <code>/view 2xx</code></b>（原型曾写「第一次 <code>/history</code>」），
+  <span class="tag new">账</span>（同类 p50/p90）<b>已落地</b>（2026-12-31）：
+  <code>design_proxy._ws_tunnel</code> 在「上游→浏览器」那一向挂只读旁路，复用 <code>shim._ws_note()</code>
+  （转写字节不改、归属只认我方 <code>POST /prompt</code> 换到的 <code>prompt_id</code>、不写通路 1 的 <code>STATS</code>）；
+  台账是 <code>&lt;data-dir&gt;/design-generations.jsonl</code>（0600，<code>submit</code>/<code>finish</code> 两类行，
+  <code>sig</code> = 工作流签名），同签名满 3 次后 ③ 的预算换成同类实测（<code>budget_source="cohort"</code>）。
+  与原型仍有两处差异：③ 的帧实际有<b>两条</b>只读源（隧道旁路 + 提交后自开的 <code>h3d-probe-*</code> 探针，
+  比原型多一条，前端断流也还有采样）；
+  空闲那一屏的「同类」只喂给 ③ 的预算，<b>没有</b>整次全程的 cohort 复盘（Design 没有 attempt 台账）。
+  实现与原型的一处口径差异：③ 的终点<b>优先</b>是远端收线帧（台账 <code>generation.finish</code>），
+  没台账才退回<b>第一个 <code>/view 2xx</code></b>（原型曾写「第一次 <code>/history</code>」），
   <code>/history</code> 只当活性证据；④ 的 <code>el</code> 用各 <code>/view</code> 的 <code>durationMs</code> 求和，
   另存两路相隔的 <code>span</code>。</div>
 
@@ -271,7 +278,8 @@ const SPECS = {
   亲和计数（router-routes）    clients / prompts / files / names / last  → 不是段证据，只是「路由表长什么样」
 
   现推得出：段边界、每段耗时、段内失败码、history 轮询速率、这次落在哪台。
-  现推不出：采样 N/M、节点名、queue_remaining（要 [帧]）；同类 p50/p90、跨次的「这次换了台」（要 [账]）。`,
+  现推不出：采样 N/M、节点名、queue_remaining（要 [帧]）；同类 p50/p90、跨次的「这次换了台」（要 [账]）。
+  ↑ 这一栏是当时的边界：[帧] 与 [账] 已于 2026-12-31 落地（见顶部 as-built 框），跨次复盘仍未做。`,
 2: `与通路 1 共用 / 各留什么（避免两套判据）
 
   共用（同一份代码，别复制）

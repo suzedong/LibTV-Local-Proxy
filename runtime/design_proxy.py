@@ -184,6 +184,167 @@ H3_PREFLIGHT_MARKER = "libtv-h3-preflight-v1"
 LOG_PATH = os.path.join(DEFAULT_DATA_DIR, "design-proxy.jsonl")
 ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
 
+# ---- ③ 段的证据（[帧]）与同类台账（[账]）------------------------------------
+# 隧道里上游推的帧是唯一能看出「远端到底在算、在排队、还是已经报错」的证据。这里只观察：
+# 转写的字节一个不改、不往上游发任何控制帧、不进路由表。扫描器复用 shim 的那一份
+# （_ws_note），事件格式也复用（make_emitter）——格式只能有一套。
+GEN_FILE = "design-generations.jsonl"
+GEN_ACTIVE: dict = {}        # prompt_id -> {"at","upstream","sig","samples","node",...}
+GEN_LOCK = threading.Lock()
+# 收线后仍算「我们的」多久：同一条流上紧接着的 status / 迟到帧还要归属到我们这次
+GEN_ATTR_TTL = 600.0
+GEN_ATTR: dict = {}          # prompt_id → 归属过期时刻（GEN_ACTIVE 之外的那半张表）
+
+
+class _Mine:
+    """`shim._ws_note` 的归属视图：在飞的 + 刚收线还没过期的。"""
+
+    def __contains__(self, pid: str) -> bool:
+        return pid in GEN_ACTIVE or pid in GEN_ATTR
+
+    def __bool__(self) -> bool:
+        return True
+
+
+def generations_path(data_dir: str) -> str:
+    return os.path.join(os.path.abspath(os.path.expanduser(data_dir)), GEN_FILE)
+
+
+def generation_append(data_dir: str, row: dict) -> None:
+    """一次生成两行（submit / finish），观察层折叠它们算同类 p50/p90。
+
+    追加 + 0600；写不进只说明少一条统计，绝不能影响转发。超过 256 KiB 就只留尾部，
+    这文件是统计台账，不是全量历史。"""
+    path = generations_path(data_dir)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with GEN_LOCK:
+            # 0600：台账里是工作流签名与 prompt_id，属主之外不该可读（与 router-routes.json 同一档）
+            with os.fdopen(os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600),
+                           "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            os.chmod(path, 0o600)              # 早就存在、当年按 umask 落盘的那份也要收紧
+            size = os.path.getsize(path)
+            if size > 256 * 1024:
+                with open(path, "rb") as src:
+                    src.seek(max(0, size - 64 * 1024))
+                    tail = src.read().split(b"\n")[1:]          # 丢掉可能被截断的首行
+                _atomic_bytes(path, b"\n".join(tail) + b"\n")
+    except OSError as exc:
+        ev("generation.log_failed", {"err": f"{type(exc).__name__}: {exc}"}, "warn")
+
+
+def _gen_finish(data_dir: str, pid: str, phase: str, extra=None) -> None:
+    """收线：取回 submit 时的起点，落一行 finish（remote_s = 提交 → 远端推 node:null）。"""
+    with GEN_LOCK:
+        rec = GEN_ACTIVE.pop(pid, None)
+        if rec is not None:
+            # 收线不等于归属结束：同一条流上还可能紧接着推 status / 别的帧，
+            # 立刻从归属表里删掉会把它们当成别人 job 的丢掉（实测就是少了那条 remote.status）
+            GEN_ATTR[pid] = time.time() + GEN_ATTR_TTL
+            while len(GEN_ATTR) > 64:
+                GEN_ATTR.pop(next(iter(GEN_ATTR)), None)
+    if rec is None:
+        return
+    row = {"ev": "finish", "promptId": pid, "phase": phase, "at": time.time(),
+           "remote_s": round(time.time() - rec["at"], 1), "upstream": rec["upstream"],
+           "sig": rec["sig"]}
+    if rec.get("samples"):
+        row["samples"] = rec["samples"]
+    if rec.get("node"):
+        row["node"] = rec["node"]
+    for k, v in (extra or {}).items():
+        row[k] = v
+    generation_append(data_dir, row)
+    ev("generation.finish", row)
+
+
+def _gen_frame(data_dir: str, pid: str, name: str, data: dict) -> None:
+    """_ws_note 的回调（归属之后、节流与去重之前）：更新在飞记录；收到收线/报错帧就落台账。"""
+    if not pid:
+        return
+    done, err = False, ""
+    with GEN_LOCK:
+        rec = GEN_ACTIVE.get(pid)
+        if rec is None:
+            return
+        if name == "progress":
+            rec["samples"] = [data.get("value"), data.get("max")]
+            if data.get("node") is not None:
+                rec["node"] = str(data["node"])
+        elif name == "executing":
+            if data.get("node") is not None:
+                rec["node"] = str(data["node"])
+            else:
+                done = True
+        elif name == "execution_error":
+            done = True
+            err = str(data.get("exception_type") or data.get("node_type") or "")[:120]
+    if done:
+        _gen_finish(data_dir, pid, "error" if err else "executed",
+                    {"err": err} if err else None)
+
+
+def ws_seen(state_dir: str) -> dict:
+    """一条上游连接的旁路状态；归属表 = 在飞的 + 刚收线的（`_Mine`）。"""
+    return {"n": 0, "prog_at": 0.0, "node": None, "qr": None, "err": False, "via": "design-tunnel",
+            "mine": _Mine() if state_dir else None,
+            "on_frame": (lambda pid, name, data: _gen_frame(state_dir, pid, name, data))
+                        if state_dir else None}
+
+
+def ws_note(state_dir: str, seen: dict, chunk: bytes) -> None:
+    """只读旁路：顺路读上游推的 progress / executing / status 帧（扫描器只有 shim 那一份）。
+
+    先原样转写、再喂帧；三张 4090 共用，别人 job 的帧按 prompt_id 在扫描器里就被滤掉。
+    旁路自己怎么坏都不许掀翻转发 → 异常一律吞成一条 WARN。"""
+    try:
+        shim._ws_note(chunk, seen, emit=ev, stats=None)
+    except Exception as exc:
+        ev("ws.note_failed", {"err": f"{type(exc).__name__}: {exc}"}, "warn")
+
+
+def observe_prompt(data_dir: str, status: int, request_json, response, upstream: str):
+    """POST /prompt 成功 = 一次生成的开始：记下 prompt_id + 工作流签名（同流同卡那套，
+    判据只在 shim.workflow_signature 一处），落 submit 行，并把 prompt_id 交给 WS 旁路归属。"""
+    if status >= 300 or not isinstance(response, dict):
+        return None
+    pid = str(response.get("prompt_id") or "")
+    if not pid:
+        return None
+    sig = shim.workflow_signature(request_json or {})
+    now = time.time()
+    with GEN_LOCK:
+        GEN_ATTR.pop(pid, None)                   # 同一个 prompt_id 重新提交（理论上不会）→ 重新计归属
+        GEN_ACTIVE[pid] = {"at": now, "upstream": upstream, "sig": sig}
+        while len(GEN_ACTIVE) > 32:                 # 帧永远不来时的兜底：丢最早绑的
+            GEN_ACTIVE.pop(next(iter(GEN_ACTIVE)), None)
+    row = {"ev": "submit", "promptId": pid, "at": now, "upstream": upstream, "sig": sig}
+    if isinstance(response.get("number"), int):
+        row["number"] = response["number"]
+    generation_append(data_dir, row)
+    ev("prompt.submitted", {"prompt_id": pid, "status": status, "upstream": upstream, "sig": sig,
+                            "nodes": len(((request_json or {}).get("prompt") or {}))})
+    return pid, sig
+
+
+PROBE_PREFIX = "h3d-probe"      # 与通路 1 的 h3-probe 同一个规矩：永不进亲和表
+
+
+def probe_generation(upstream, data_dir: str, prompt_id: str) -> None:
+    """③ 段的第二条只读证据：浏览器那条 /ws 一断（换页、关标签、Design 自己收流）隧道旁路就没帧了。
+
+    于是反代自己接一条 /ws 盯这次 prompt —— 规矩与通路 1 的探针同一条：握手后一个字节都不发、
+    不进路由表（clientId 用 h3d-probe 前缀）、不重连、寿命/空闲/并发都有硬上限。
+    扫描器、上限、事件格式仍只有 shim 那一份，这里只换落笔处（`emit=ev`）、不写它的 STATS
+    （`stats=None`，两条通路不许共用同一个计数器），归属只认这一个 prompt_id。
+    """
+    shim._progress_probe(
+        (upstream[0], int(upstream[1])), str(prompt_id),
+        emit=ev, stats=None, prefix=PROBE_PREFIX, via="design-probe",
+        on_frame=lambda pid, name, data: _gen_frame(data_dir, pid, name, data),
+        mine={str(prompt_id): True})
+
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", "host",
@@ -1034,6 +1195,7 @@ class Router:
         self.names: dict[str, int] = {}
         self.rr = 0
         self.last: int | None = None
+        self.state_dir = state_dir or ""
         self.state_path = os.path.join(state_dir, "router-routes.json") if state_dir else ""
         self._load()
 
@@ -1402,6 +1564,20 @@ class Handler(BaseHTTPRequestHandler):
             self._send_response(resp, data)
             event = {"method": self.command, "path": path or "/",
                      "status": resp.status, "upstream": f"{upstream[0]}:{upstream[1]}"}
+            if self.command == "POST" and route_path == "/prompt" and data and self.server.router.state_dir:
+                try:
+                    resp_json = json.loads(data.decode("utf-8", "ignore"))
+                except ValueError:
+                    resp_json = None
+                seen = observe_prompt(self.server.router.state_dir, resp.status, request_json,
+                                      resp_json, event["upstream"])
+                if seen:
+                    # 会话锚点：观察层按 prompt_id 把 ③ 的帧归到这次，按 sig 找同类台账
+                    event["prompt_id"], event["sig"] = seen
+                    # 浏览器那条 WS 随时会断 → 自己再挂一条只读探针，③ 才不会变成「只有轮询」
+                    threading.Thread(target=probe_generation,
+                                     args=(upstream, self.server.router.state_dir, seen[0]),
+                                     daemon=True).start()
             if resp.status >= 400:
                 event.update({
                     "origin": self.headers.get("Origin", ""),
@@ -1481,17 +1657,25 @@ class Handler(BaseHTTPRequestHandler):
         head, rest = buf.split(b"\r\n\r\n", 1)
         self.wfile.write(head + b"\r\n\r\n")
         self.wfile.flush()
+        ledger = self.server.router.state_dir
+        seen = ws_seen(ledger)
+        # 没有数据目录（测试里的裸 Router）→ 干脆不旁路：没有台账就没有归属，
+        # 不归属的帧会把别人 job 的进度算到我们这次头上
+        note = (lambda chunk: ws_note(ledger, seen, chunk)) if ledger else None
         if rest:
             self.connection.sendall(rest)
+            note(rest)
         ev("ws.open", {"client": client, "upstream": f"{host}:{port}"})
 
-        def pump(src, dst):
+        def pump(src, dst, tap=None):
             try:
                 while True:
                     block = src.recv(65536)
                     if not block:
                         break
-                    dst.sendall(block)
+                    dst.sendall(block)              # 转写的字节一个不改
+                    if tap is not None:
+                        tap(block)                  # 发完再顺路读帧
             except OSError:
                 pass
             finally:
@@ -1501,7 +1685,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
         first = threading.Thread(target=pump, args=(self.connection, upstream), daemon=True)
-        second = threading.Thread(target=pump, args=(upstream, self.connection), daemon=True)
+        # 只有上游 → 浏览器这一路推进度帧（浏览器 → 上游那条不许旁路读，方向不对）
+        second = threading.Thread(target=pump, args=(upstream, self.connection, note), daemon=True)
         first.start()
         second.start()
         first.join()

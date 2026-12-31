@@ -903,14 +903,27 @@ REMOTE_PROGRESS_EVERY = 2.0   # 20 步的生成不该变成 20 行日志
 REMOTE_EV_MAX = 120           # 单次 WS 会话的事件上限：观测不能把日志写爆
 
 
-def _ws_note(chunk: bytes, st: dict) -> None:
+_WS_STATS_DEFAULT = object()    # 区分「没传」与「故意不写 STATS」：Design 传 None，就是要不写
+
+
+def _ws_note(chunk: bytes, st: dict, emit=None, stats=_WS_STATS_DEFAULT) -> None:
     """解码远端推的进度帧 → 事件 + STATS。
 
     计数写进 STATS 后由 30 s 心跳顺带带出去，所以即便事件被节流、日志被截断，
     TUI 也总能拿到「最后一次已知进度」；反过来，事件按节流发是为了 ③ 段的
     时间线不被采样步淹没。一个块里可能连了好几帧 → 取**最后**一帧更新计数，
     否则心跳会报出陈旧步数。解析失败一律静默 —— 这一帧丢掉，转发不受影响。
+
+    扫描器只有一份：Design 反代也用它（`emit` 指它自己的日志、`stats=None` 不写
+    这里的 STATS、`mine` 是在飞的 prompt 表）。`st["mine"]` 不是 None 时，prompt_id
+    不在表里的帧直接丢 —— 三张 4090 是共用的，别人 job 也往同一条流上推帧；
+    而且**选帧阶段**就丢，否则别人那帧排在后面会把我们这一帧整个顶掉。
+    `st["on_frame"](pid, name, data)` 对每一帧归我们的都回调（在节流与去重之前），
+    旁路读者（Design 的台账）才不会因为节流丢掉收线信号。
     """
+    emit = emit or ev
+    if stats is _WS_STATS_DEFAULT:
+        stats = STATS                         # 调用时再取：测试会换掉整个 STATS 字典
     if st["n"] >= REMOTE_EV_MAX:
         return
     for name, mark in _WS_MARKS:
@@ -928,7 +941,25 @@ def _ws_note(chunk: bytes, st: dict) -> None:
             except ValueError:                  # 被切块劈开 / 不是合法 JSON：这一帧丢掉
                 continue
             if isinstance(got, dict) and got.get("type") == name:
-                obj = got                       # 只留最后一个
+                bd = got.get("data") or {}
+                bp = bd.get("prompt_id") or ""
+                # 归属必须在**选帧**时就判掉：一个块里连了好几帧时只留最后一帧，
+                # 别人 job 的帧若排在后面，会把我们这一帧整个顶掉（进度与收线信号一起丢）
+                if st.get("mine") is not None and bp and bp not in st["mine"]:
+                    continue
+                hook = st.get("on_frame")
+                if hook is not None:
+                    try:
+                        hook(bp, name, bd)        # 旁路读者：每帧都通知，不受节流与去重影响
+                    except Exception:            # 它自己怎么都行，别冒进转发路径
+                        pass
+                if name == "executing" and bd.get("node") is not None:
+                    # 同一个块里「带节点」和「node:null 收线」连着来时只留后者；
+                    # 不把节点记下来，收线那条会被当成「没头没尾」而整个丢掉
+                    st["shadow_node"] = bd["node"]
+                    if stats is not None:
+                        stats["remote_node"] = bd["node"]
+                obj = got                       # 事件/计数只取最后一帧（同一 chunk 内）
         if obj is None:
             continue
         data = obj.get("data") or {}
@@ -936,8 +967,9 @@ def _ws_note(chunk: bytes, st: dict) -> None:
         now = time.time()
         if name == "progress":
             val, mx = data.get("value"), data.get("max")
-            STATS["remote_value"], STATS["remote_max"] = val, mx
-            STATS["remote_at"] = int(now * 1000)
+            if stats is not None:
+                stats["remote_value"], stats["remote_max"] = val, mx
+                stats["remote_at"] = int(now * 1000)
             if now - st["prog_at"] < REMOTE_PROGRESS_EVERY:
                 continue                        # 计数照更新，事件按节流发
             st["prog_at"] = now
@@ -949,32 +981,35 @@ def _ws_note(chunk: bytes, st: dict) -> None:
                 # 若先按 node 去重，它那一条会把我们这条吃掉，探针就只能等 idle 上限收线
                 if st.get("watch") == pid:
                     st["done"] = True
-                if st["node"] is None:
+                if st["node"] is None and st.get("shadow_node") is None:
                     continue
             elif node == st["node"]:
                 continue
             st["node"] = node
-            STATS["remote_node"] = node
+            if stats is not None:
+                stats["remote_node"] = node
             out = {"node": node, "prompt_id": pid, "via": st.get("via", "tunnel")}
         elif name == "status":
             qr = ((data.get("status") or {}).get("exec_info") or {}).get("queue_remaining")
             if qr == st["qr"]:
                 continue
             st["qr"] = qr
-            STATS["queue_remaining"] = qr
-            out = {"queue_remaining": qr, "via": st.get("via", "tunnel")}
-            # queue_remaining > 0 = 远端在排队，不是这张卡在跑我们的图
+            if stats is not None:
+                stats["queue_remaining"] = qr
+            out = {"queue_remaining": qr, "prompt_id": pid, "via": st.get("via", "tunnel")}
+            # queue_remaining > 0 = 远端在排队，不是这张卡在跑我们的图；
+            # 真 ComfyUI 的 status 帧不带 prompt_id（pid 会是空串）→ 它是队列状态，不是某张图的进度
         else:                                   # execution_error：远端侧的失败原因，只发一次
             if st["err"]:
                 continue
             st["err"] = True
             st["n"] += 1
-            ev("remote.error", {"node_id": data.get("node_id"), "node_type": data.get("node_type"),
-                                "exception_type": data.get("exception_type"), "prompt_id": pid,
-                                "via": st.get("via", "tunnel")}, "warn")
+            emit("remote.error", {"node_id": data.get("node_id"), "node_type": data.get("node_type"),
+                                  "exception_type": data.get("exception_type"), "prompt_id": pid,
+                                  "via": st.get("via", "tunnel")}, "warn")
             continue
         st["n"] += 1
-        ev("remote." + name, out)
+        emit("remote." + name, out)
 
 
 # ---- 在飞 prompt 的只读 /ws 探针 ----------------------------------------------
@@ -992,23 +1027,35 @@ _probes: dict = {}
 _probes_lock = threading.Lock()
 
 
-def _progress_probe(u, prompt_id: str) -> None:
-    """盯住一个 prompt 在远端的进度；只读，任何失败都不影响转发路径。"""
+def _progress_probe(u, prompt_id: str, emit=None, stats=_WS_STATS_DEFAULT,
+                    prefix: str = PROBE_PREFIX, via: str = "probe",
+                    on_frame=None, mine=None) -> None:
+    """盯住一个 prompt 在远端的进度；只读，任何失败都不影响转发路径。
+
+    扫描器与上限只有一份：Design 反代也挂同一条探针（`emit` 指它自己的日志、
+    `stats=None` 不写这里的 STATS、`prefix` 换口、`mine` 只认我们这个 prompt_id、
+    `on_frame` 让它的台账不漏收线帧）。默认参数 = 通路 1 原有行为。
+    """
     pid = str(prompt_id)
+    emit = emit or ev
     with _probes_lock:
         if pid in _probes:
             return
         if len(_probes) >= PROBE_MAX:
-            ev("ws.probe_skipped", {"reason": "max_probes", "prompt_id": pid,
-                                    "live": len(_probes)}, "warn")
+            emit("ws.probe_skipped", {"reason": "max_probes", "prompt_id": pid,
+                                      "live": len(_probes)}, "warn")
             return
         _probes[pid] = True
     st = {"prog_at": 0.0, "node": "", "qr": None, "err": False, "n": 0,
-          "watch": pid, "done": False, "via": "probe", "seen": time.time()}
+          "watch": pid, "done": False, "via": via, "seen": time.time()}
+    if on_frame is not None:
+        st["on_frame"] = on_frame
+    if mine is not None:
+        st["mine"] = mine
     sock, why, t0, nbytes, frames = None, "unknown", time.time(), 0, 0
     try:
         sock = socket.create_connection((u[0], u[1]), timeout=15)
-        handshake = (f"GET /ws?clientId={PROBE_PREFIX}-{pid[:8]} HTTP/1.1\r\n"
+        handshake = (f"GET /ws?clientId={prefix}-{pid[:8]} HTTP/1.1\r\n"
                      f"Host: {_key(u)}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n"
                      "Sec-WebSocket-Version: 13\r\n\r\n").encode()
@@ -1022,10 +1069,10 @@ def _progress_probe(u, prompt_id: str) -> None:
         if not head.startswith(b"HTTP/1.1 101"):
             why = "no_101 " + head[:32].decode("utf-8", "replace").strip()
         else:
-            ev("ws.probe_open", {"prompt_id": pid, "upstream": _key(u)})
+            emit("ws.probe_open", {"prompt_id": pid, "upstream": _key(u), "via": via})
             rest = head.split(b"\r\n\r\n", 1)[1]      # 101 之后可能已经跟着帧
             if rest:
-                _ws_note(rest, st)
+                _ws_note(rest, st, emit=emit, stats=stats)
             sock.settimeout(5.0)                      # 每 5 s 醒一次，检查 done / 上限
             while True:
                 if st["done"]:
@@ -1051,7 +1098,7 @@ def _progress_probe(u, prompt_id: str) -> None:
                 nbytes += len(data)
                 frames += 1
                 st["seen"] = time.time()
-                _ws_note(data, st)
+                _ws_note(data, st, emit=emit, stats=stats)
     except Exception as exc:                          # 探针是旁路：它自己怎么都行，别冒出去
         why = f"probe_error {type(exc).__name__}"
     finally:
@@ -1063,10 +1110,10 @@ def _progress_probe(u, prompt_id: str) -> None:
             except OSError:
                 pass
         quiet = ("prompt_done", "closed_by_remote", "idle", "max_life")
-        ev("ws.probe_closed", {"prompt_id": pid, "upstream": _key(u), "why": why,
-                               "bytes": nbytes, "frames": frames,
-                               "secs": round(time.time() - t0, 1)},
-           "info" if why in quiet else "warn")
+        emit("ws.probe_closed", {"prompt_id": pid, "upstream": _key(u), "why": why,
+                                 "bytes": nbytes, "frames": frames,
+                                 "secs": round(time.time() - t0, 1), "via": via},
+             "info" if why in quiet else "warn")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1429,7 +1476,7 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     dst.sendall(data)
                     if label == "up->client":
-                        _ws_note(data, seen)   # 只读旁路；内部吞掉一切解析异常
+                        _ws_note(data, seen, stats=STATS)   # 只读旁路；内部吞掉一切解析异常
                     total += len(data)
                     if total >= 512:
                         ev("ws.forwarded", {"label": label, "bytes": total})

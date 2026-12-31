@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -866,6 +867,277 @@ def test_design_status_reports_bundle_drift_without_crashing():
     with contextlib.redirect_stdout(text):
         assert C.do_design_status(args) == 0
     assert "app bundle ↔ 安装态" in text.getvalue()
+
+
+def _ws_text(obj) -> bytes:
+    """一个未掩码的服务端文本帧（上游 → 浏览器那一路的形状）；_ws_note 认的是 `"type": "`。"""
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    assert len(body) < 126, "测试帧要短到单字节长度"
+    return b"\x81" + bytes([len(body)]) + body
+
+
+WS_PATHS: list = []          # 上游收到的 /ws 握手：用来验探针那条的 clientId 前缀
+
+
+class FrameUpstream(BaseHTTPRequestHandler):
+    """推真 WS 帧的假上游：既验「转写字节一个不改」，也验帧按 prompt_id 归属。"""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        body = json.dumps({"prompt_id": "p1", "number": 1, "node_errors": {}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if (self.headers.get("Upgrade") or "").lower() != "websocket":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.close_connection = True
+        WS_PATHS.append(self.path)
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.end_headers()
+        self.wfile.flush()
+        for frame in FRAMES:
+            self.connection.sendall(frame)
+        time.sleep(0.3)                      # 让代理的旁路线程有机会读完最后一块
+
+
+FRAMES = (
+    # 真 ComfyUI 的推帧顺序：executing(node) → progress… → executing(null) 收线
+    _ws_text({"type": "executing", "data": {"node": "12", "prompt_id": "p1"}}),
+    _ws_text({"type": "progress", "data": {"value": 3, "max": 20, "node": "12", "prompt_id": "p1"}}),
+    # 同一台卡上别人 job 的帧（三张 4090 是共用的）：不许算成我们这次的进度，
+    # 也不许因为它们排在后面就把我们那一帧顶掉
+    _ws_text({"type": "progress", "data": {"value": 9, "max": 10, "node": "77", "prompt_id": "other"}}),
+    _ws_text({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 2}},
+                                         "prompt_id": "p1"}}),
+    # 收线帧：别人的 job 也会推 node:null，归属必须在去重之前判
+    _ws_text({"type": "executing", "data": {"node": None, "prompt_id": "other"}}),
+    _ws_text({"type": "executing", "data": {"node": None, "prompt_id": "p1"}}),
+)
+
+
+def _msgs(path: str):
+    """事件文件可能还没被创建（一条都没发）→ 读之前先判存在。"""
+    if not os.path.exists(path):
+        return []
+    return [json.loads(x)["msg"] for x in open(path, encoding="utf-8")]
+
+
+def _rows(path: str, want: int, tries: float = 5.0):
+    """记账发生在响应**之后**（观察不许拖慢转发）→ 读台账要等到行数够。"""
+    end = time.time() + tries
+    while True:
+        rows = ([json.loads(x) for x in open(path, encoding="utf-8")]
+                if os.path.exists(path) else [])
+        if len(rows) >= want or time.time() > end:
+            return rows
+
+
+def test_generation_tally_and_ws_tap_are_read_only():
+    """[帧]/[账]：POST /prompt 落 submit 行并把 prompt_id 交给旁路；帧按 prompt_id 归属；
+    收到 node:null 才落 finish 行（remote_s / samples = 同类 p50/p90 的原料）。"""
+    root = tempfile.mkdtemp(prefix="h3_design_tally_")
+    data = os.path.join(root, "data")
+    os.makedirs(data)
+    log = os.path.join(data, "events.jsonl")
+    real_ev, real_active, real_attr = d.ev, dict(d.GEN_ACTIVE), dict(d.GEN_ATTR)
+    d.GEN_ACTIVE.clear()
+    d.GEN_ATTR.clear()
+    # 这一项只验隧道旁路：探针会往同一条流上再要一份帧，事件计数就成了两条源混算
+    real_probe, d.probe_generation = d.probe_generation, (lambda *a: None)
+    d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), FrameUpstream)
+    upstream.daemon_threads = True
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    proxy = d.DesignHTTPServer(("127.0.0.1", 0),
+                               d.Router([("127.0.0.1", up_port)], data), "/tmp/managed-userdata")
+    proxy_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        body = json.dumps({"client_id": "c1", "prompt": {"12": {"class_type": "KSampler",
+                                                               "inputs": {"seed": 1}}}}).encode()
+        status, _, raw = request(proxy_port, "POST", "/prompt", body,
+                                 {"Content-Type": "application/json"})
+        assert status == 200 and json.loads(raw)["prompt_id"] == "p1", raw[:200]
+        rows = _rows(d.generations_path(data), 1)
+        assert [r["ev"] for r in rows] == ["submit"], rows
+        sig = d.shim.workflow_signature(json.loads(body))
+        assert len(sig) == 16 and rows[0]["sig"] == sig and rows[0]["promptId"] == "p1"
+        assert os.stat(d.generations_path(data)).st_mode & 0o777 == 0o600
+
+        client = socket.create_connection(("127.0.0.1", proxy_port), timeout=5)
+        client.settimeout(5)
+        client.sendall(b"GET /ws?clientId=c1 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                       b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                       b"Sec-WebSocket-Version: 13\r\n\r\n")
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += client.recv(4096)
+        assert head.startswith(b"HTTP/1.1 101"), head[:120]
+        # 上游可能在客户端读到 101 之前就把帧推完了 → 「头之后的字节」才是可比对的那段
+        frames = b"".join(FRAMES)
+        got = head.split(b"\r\n\r\n", 1)[1]
+        while len(got) < len(frames):
+            block = client.recv(65536)
+            if not block:
+                break
+            got += block
+        client.close()
+        # 客户端拿到的字节必须与上游推的完全一致：旁路只读，不改转写
+        assert got == frames, (len(got), len(frames))
+        time.sleep(0.4)                     # 旁路线程比客户端慢半拍是允许的
+
+        def _evs():
+            return ([json.loads(x) for x in open(log, encoding="utf-8")]
+                    if os.path.exists(log) else [])
+
+        end = time.time() + 5.0
+        while not [e for e in _evs() if e["msg"] == "generation.finish"] and time.time() < end:
+            time.sleep(0.05)                # 记账在转发之后，不在响应之前
+        evs = _evs()
+        msgs = [e["msg"] for e in evs]
+        assert "prompt.submitted" in msgs
+        prog = [e for e in evs if e["msg"] == "remote.progress"]
+        assert len(prog) == 1 and prog[0]["data"]["prompt_id"] == "p1", prog
+        assert prog[0]["data"]["value"] == 3 and prog[0]["data"]["via"] == "design-tunnel"
+        stat = [e for e in evs if e["msg"] == "remote.status"]
+        assert len(stat) == 1 and stat[0]["data"]["queue_remaining"] == 2
+        done = [e for e in evs if e["msg"] == "remote.executing"]
+        assert len(done) == 1 and done[0]["data"]["node"] is None, done
+        fin = _rows(d.generations_path(data), 2)[1:]
+        assert len(fin) == 1 and fin[0]["ev"] == "finish" and fin[0]["phase"] == "executed"
+        assert fin[0]["promptId"] == "p1" and fin[0]["sig"] == sig
+        assert fin[0]["samples"] == [3, 20] and fin[0]["node"] == "12"
+        assert 0 <= fin[0]["remote_s"] < 30
+        assert "p1" not in d.GEN_ACTIVE          # 收线即出「在飞」表
+        assert "p1" in d.GEN_ATTR                # 但归属还要留一会儿：同一条流的迟到帧仍要认
+    finally:
+        d.ev, d.GEN_ACTIVE, d.GEN_ATTR = real_ev, real_active, real_attr
+        d.probe_generation = real_probe
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_generation_tally_ignores_failures_and_unattributable_frames():
+    """[账] 的另一半：提交失败/没有 prompt_id 不落账；没提交过的帧一条都不算我们的。"""
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        real_ev, real_active, real_attr = d.ev, dict(d.GEN_ACTIVE), dict(d.GEN_ATTR)
+        d.GEN_ACTIVE.clear()
+        d.GEN_ATTR.clear()
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        try:
+            req = {"prompt": {"1": {"class_type": "EmptyLatentImage", "inputs": {}}}}
+            assert d.observe_prompt(data, 400, req, {"error": "bad graph"}, "u:8000") is None
+            assert d.observe_prompt(data, 200, req, {"node_errors": {}}, "u:8000") is None
+            assert not os.path.exists(d.generations_path(data))
+
+            seen = d.ws_seen(data)
+            for frame in FRAMES:
+                d.ws_note(data, seen, frame)          # 一次都没提交 → 全部帧都不是我们的
+            assert not os.path.exists(d.generations_path(data))
+            msgs = _msgs(log)
+            assert not [m for m in msgs if m.startswith("remote.")]
+
+            got = d.observe_prompt(data, 200, req, {"prompt_id": "p9"}, "u:8001")
+            assert got and got[0] == "p9"
+            seen = d.ws_seen(data)
+            d.ws_note(data, seen, b"\x81\x05garbage")   # 畸形帧：丢掉，不掀翻转发
+            d.ws_note(data, seen, b"not a frame at all")
+            msgs = _msgs(log)
+            assert msgs.count("prompt.submitted") == 1
+            assert not [m for m in msgs if m.startswith("remote.") or m == "generation.finish"]
+        finally:
+            d.ev, d.GEN_ACTIVE, d.GEN_ATTR = real_ev, real_active, real_attr
+
+
+def test_probe_is_the_second_eye_when_the_browser_ws_is_gone():
+    """③ 段的第二条只读证据：浏览器那条 /ws 没开/断了，探针仍要给出采样与收线。
+
+    规矩与通路 1 同一条：只读、clientId 用 h3d-probe 前缀（永不进亲和表）、
+    收线即关（不靠 idle）、别人 job 的帧按 prompt_id 滤掉、绝不写通路 1 的 STATS。"""
+    root = tempfile.mkdtemp(prefix="h3_design_probe_")
+    data = os.path.join(root, "data")
+    os.makedirs(data)
+    log = os.path.join(data, "events.jsonl")
+    real_ev, real_active, real_attr = d.ev, dict(d.GEN_ACTIVE), dict(d.GEN_ATTR)
+    real_probes, stats_before = dict(d.shim._probes), dict(d.shim.STATS)
+    d.GEN_ACTIVE.clear()
+    d.GEN_ATTR.clear()
+    d.shim._probes.clear()
+    WS_PATHS.clear()
+    d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), FrameUpstream)
+    upstream.daemon_threads = True
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    proxy = d.DesignHTTPServer(("127.0.0.1", 0),
+                               d.Router([("127.0.0.1", up_port)], data), "/tmp/managed-userdata")
+    proxy_port = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        body = json.dumps({"client_id": "c1", "prompt": {"12": {"class_type": "KSampler",
+                                                               "inputs": {"seed": 1}}}}).encode()
+        status, _, raw = request(proxy_port, "POST", "/prompt", body,
+                                 {"Content-Type": "application/json"})
+        assert status == 200 and json.loads(raw)["prompt_id"] == "p1", raw[:200]
+        # 一条 /ws 都没开 → 下面这些帧只可能来自探针自己那条流
+        end = time.time() + 15.0
+        evs = []
+        while time.time() < end:
+            if os.path.exists(log):
+                evs = [json.loads(x) for x in open(log, encoding="utf-8")]
+                if [e for e in evs if e["msg"] == "ws.probe_closed"]:
+                    break
+            time.sleep(0.05)
+        msgs = [e["msg"] for e in evs]
+        assert "ws.probe_open" in msgs and "ws.probe_closed" in msgs, msgs
+        assert all(e.get("src") == "design" for e in evs), msgs   # 旁路只落 Design 那份日志
+        assert any("clientId=h3d-probe-p1" in p for p in WS_PATHS), WS_PATHS
+        done = [e for e in evs if e["msg"] == "ws.probe_closed"][-1]
+        # 收线才关：prompt_done（或上游先断）都算收线，idle/max_life 才是探针自己漏了
+        assert done["data"]["why"] in ("prompt_done", "closed_by_remote"), done
+        assert done["data"]["secs"] < 60, done
+        prog = [e for e in evs if e["msg"] == "remote.progress"]
+        assert len(prog) == 1 and prog[0]["data"]["prompt_id"] == "p1", prog
+        assert prog[0]["data"]["via"] == "design-probe" and prog[0]["data"]["value"] == 3, prog
+        stat = [e for e in evs if e["msg"] == "remote.status"]
+        assert len(stat) == 1 and stat[0]["data"]["queue_remaining"] == 2, stat
+        assert not [e for e in evs if (e.get("data") or {}).get("prompt_id") == "other"], \
+            "同一张卡上别人 job 的帧不许进这次的时间线"
+        rows = _rows(d.generations_path(data), 2)
+        assert [r["ev"] for r in rows] == ["submit", "finish"], rows   # 两条源也只落一行 finish
+        assert rows[1]["phase"] == "executed" and rows[1]["samples"] == [3, 20]
+        assert rows[1]["node"] == "12" and rows[1]["promptId"] == "p1"
+        assert d.shim._probes == {}, "探针表必须清空，否则并发上限会被自己吃满"
+        assert d.shim.STATS == stats_before, "Design 的探针不许写通路 1 的计数器"
+        assert "p1" not in d.GEN_ACTIVE and "p1" in d.GEN_ATTR
+    finally:
+        d.ev, d.GEN_ACTIVE, d.GEN_ATTR = real_ev, real_active, real_attr
+        d.shim._probes.clear()
+        d.shim._probes.update(real_probes)
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
 
 
 if __name__ == "__main__":
