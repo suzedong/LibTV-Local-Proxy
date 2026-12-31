@@ -3,6 +3,8 @@
 > 调研日期：2026-12-27 · 提交路径于 2026-12-28 二次修正 · 状态：调研已收敛，H3 实现规格见 `LibTV-DESIGN.md`
 > MiniMax Design 已分册：调研与现场记录见 `MINIMAX-DESIGN-RESEARCH.md`，规格见 `MINIMAX-DESIGN.md`
 > 工作区：`~/Documents/Code/LibTV-Local-Proxy`
+> 查法：远端/集群事实看 §3，逆向与四路输入结论看 §4.7，**逐次真跑台账统一看 §7**；
+> 稳定契约与当前判据在 `LibTV-DESIGN.md`，本文保留过程与原始证据，不反向复制规格。
 
 **⚠️ 2026-12-28 修正**：提交层已换代——agent 经 comfy-mcp 的 35 个工具把远端当本机（§2、§4.5），
 不再需要自研提交脚本。远端集群事实与既定策略见 §3。

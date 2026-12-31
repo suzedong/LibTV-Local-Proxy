@@ -1,8 +1,8 @@
 # MiniMax Design（第三条线）设计与运维
 
-> 日期：2026-12-28（12-29 复检与服务化，见 §2/§5/§7） · 状态：L1 反代与 L2 安装链已落地，
-> L1 反代自 12-29 16:32 起由 LaunchAgent `com.libtv.design-proxy` 常驻；18188 上已有
-> 两次完整 `/prompt`→`/view`，但触发入口未确证，画布卡片 `/run` 的 ack 断链仍未收口
+> 日期：2026-12-28（12-31 文档治理） · 状态：L1 反代与 L2 安装链已落地，LaunchAgent
+> `com.libtv.design-proxy` 常驻；画布图片提交与 direct T2V 均已到达 `/prompt` 并物化产物，
+> 但旧画布卡片 `/run` 的 gateway ack 断链仍未收口，模板采样覆盖见 §6
 > 适用版本：MiniMax Design 4.0.24 / 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 > 前置阅读：`MINIMAX-DESIGN-RESEARCH.md` §1（兼容调研与取证，本文不重复推导）；画布 `/run` 断链现场见同文 §2
 > 从 `LibTV-DESIGN.md` §8.7 拆出（12-28）。**本文只放判据与规格；Design 的逐次实测写
@@ -90,7 +90,7 @@ pgrep 用 POSIX ERE，`(?:a|b)` 会 `repetition-operator operand invalid` 编译
 `design-down --purge-state`（只删 `managedBy=libtv-local-proxy` 的 `current.json/.ready`，
 官方安装态一律不碰）→ `design-up`（按新 bundle 重新预置）→ `design-models status-all` 看 28 个
 pins 漂没漂（漂了就是要从新包重取 graph SHA，`enable-all` 对未知官方图哈希是拒绝覆盖）→
-`design-install-service --force` → 7 套件 + `doctor`。升级前先存基线：
+`design-install-service --force` → 全部 `tests/test_*.py` + `doctor`。升级前先存基线：
 `vendor/design-4.0.24/`（app 的 `backend-bundle.json` + 状态根的
 `backend_current / backend-state / featured-workflow-installs / model-paths / router-routes`
 + `SHA256SUMS`；`vendor/` 已 gitignore，不进仓库）。`design-status --plugin-dir` 可以指向另一份
@@ -131,7 +131,7 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   没帧时措辞必须承认「浏览器那条 WS 上没读到，或它已经断」。
 - 预算默认是**内置经验**（`DESIGN_BUDGET`，③ 借同集群 LibTV cohort 的实测跨度），屏上标「内置经验…（借同集群 LibTV 实测）」；
   台账里同签名凑满 3 次后 ③ 换成**同类实测** p50/p90（见下），JSON `budget_source="cohort"`。
-- 措辞红线：终点写「产物已回传（/view ×N，传了 …s）」，**不写「已交付」**——入库信号只有 Design 侧有。
+- 措辞红线：终点写「产物已回传（/view ×N，传了 …s）」，**不写「已交付」**——Design 没有 LibTV 式入库信号。
   `bind_failed` 或 `managedBy` 非我方 → 反代不健康：四段一律灰、不判段，先修反代。
 - `[帧]`（已落地）：`_ws_tunnel` 在**上游→浏览器**那一向的 `pump` 上挂只读旁路，复用 `shim._ws_note()`
   （共用件只有一份：转写字节一个不改、`sendall` 之后才顺路读、不发控制帧、不轮询 `/queue`、不进亲和表）。
@@ -208,115 +208,55 @@ H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va
 
 ---
 
-## 5. 当前状态快照
+## 5. 状态与权重口径
 
-**2026-12-29 复检**：`design-models status-all` 仍为 **28/28** mapped、mappingValid、
-graphMatches、installed、selectable、ready，桌面预检 `configured=True missing=0`；
-反代当时是手工 `design-up`（14:19 起，`spawn_detached()` 独立会话，PID 7832；16:32 起改由
-LaunchAgent 持有，见下），18188 `responding=true`，
-`current=0.1.15 / build-20261113085225 / managedBy=libtv-local-proxy`，`system.argv` 的
-`--base-directory` 指向 `…/comfyui/userdata`。当日 `/system_stats` 3758 次全 200（`statsCache`
-以 `stale` 为主），12-28 那批 `upstream.error` 在 14:19 之后为 0。14:30 与 14:35 各有一次经
-18188 的完整 `POST /prompt` → `/history` 轮询 → `/view` 200（上游 8001 / 8000，产物
-`design-h3-full-t2v-remote_00001_.mp4` / `Local H3_00001_.mp4`），`prompt_id`/`filename`
-亲和按 `router-routes.json` 落回同一实例 —— 但**触发入口（画布卡片 vs internal direct run）
-未从 gateway/ack 侧确证**，逐次证据与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
-远端权重缺口沿用 12-28 的核对结论（未复核）：见下段与 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
+**当前状态以命令现查，不在文档里记 PID / 请求数 / 磁盘余量**：
 
-**16:32 起第三条线也常驻**（17:07 快照，17:2x 复核）：LaunchAgent `com.libtv.design-proxy` 已加载，
-pid 链 7832 → 53183 → 53286 → 53496 → **72255**（17:2x 因 `runtime/design_proxy.py` 改了绑定失败处理
-而 `--force` 重刷副本），跑 `~/.hub/plugin-data/comfyui/service/{design_proxy,shim}.py`
-副本，`design-status --json` 的 `service.drift=[]`、`pids=[<服务 pid>]`、`responding=true`，
-18188 的 `base-directory` 校验通过；`doctor` 的两条 Design 检查均 ✅、exit 0。
-同时刻安装链未漂移：28/28 `mapped/mappingValid/graphMatches/workflowExists`、
-28/28 `selectable=True`、28/28 `readiness=ready`，预检 `configured=True missing=0`
-（26 个 marker `state=ours`）。实测行为：`kill` 掉服务 pid 后 20 s 内 launchd 拉起新 pid、
-18188 恢复应答且只有一个进程；往副本里追加一行 → `doctor` 的「常驻 design 副本 == 工作区」转
-WARN → `design-install-service --force` 消除；`design-up` 在服务已加载时只报「由 LaunchAgent
-常驻」，不再另起第二个进程。让位没打断桌面：交接窗口 08:30Z→09:07Z 的 201 条事件**全 info**、
-`start`/`stop` 各 3 次（正好三次交接），主体是 Design 自己的 `http.request` 轮询。
-逐次数据与判定见 `MINIMAX-DESIGN-RESEARCH.md` §2。
+```bash
+python3 ctl.py design-status --json       # 18188、服务副本漂移、bundle 与安装态
+python3 ctl.py design-models status-all   # 28 个官方变体的哈希、安装、selectable、ready
+```
 
-**4.0.25 上注册表与一次生成的复检**（12-29 18:24 拉取 / 18:30 生成）：客户端升到
-**4.0.25 / 4.0.25.189**，`hub/backend-bundle.json` 与 4.0.24 基线逐字节一致 → 后端三元组未变、
-安装态与常驻服务原地不动。注册表总数的判据是客户端缓存
-`~/.hub/plugin-data/comfyui/local-models-config-cache-v3.json`（**不是 asar**，asar 里不内嵌这些 id）：
-现值 29 条 = 28 个官方变体 + 1 条测试模板 `hub-sd15-text-to-image`「文生图最简（测试）」
-（11-26 那份缓存里就有，UI 的「本地模型」页不展示它）→ **官方 template 仍是 28 个**；
-与 11-26(25 条) 按 `workflow_id` 对齐 diff：共有 25 条 sha/name/profile/capability **零漂移**，
-新增 4 条即 12-12 那批 `image_minimax_h3_image_*`，我方 28 条 pins 全部命中注册表 —— §3 的版本表不用动。
-注意注册表的 `template_sha256` 与我方 `officialSha256` **不是同一坐标系**（前者 = CDN 模板文件本体），
-别拿它们做漂移判定。18:29:43 起画布驱动的 Qwen Turbo 文生图：`POST /prompt` 200 → 8002、
-`prompt_id 4bd099b1-…`、`/history` 200 轮询 15 次、`GET /view` 200，56 s 交付 1024×1024 PNG
-（sha `026f63f8…`）到项目 `assets/` 与 `store/`（同 inode），内容与提示词一致。
+最近一次完整核对为 2026-12-29：28/28 mapped、mappingValid、graphMatches、installed、selectable、ready，
+桌面预检 `configured=True missing=0`；12-29 晚四个 BF16 权重补齐后，三台远端按安装图口径也是 28/28 齐全。
+服务自 12-29 起由 LaunchAgent `com.libtv.design-proxy` 常驻，进程与交接细节见 RESEARCH §2。
+`ready` 只证明安装与桌面依赖齐全，**不证明该图已完成采样**；远端权重齐全也不等于本地预检通过。
 
-2026-12-28 批量安装后初次实测：15 项均 `mapped=true / graphMatches=true / installed=true`，
-但只有 12 个非 LoRA 项 ready，3 个 fal LoRA 项因缺少
-`h3-realism-people-t2v-i2v-r2v.safetensors` 为 missing。同日补齐该文件后，
-随后复检为 **15/15 mapped、graphMatches、installed、selectable、ready，缺失依赖为空**。
-真实文件大小 131,229,656 B，
-sha256 `acc529601d2da117fb81179e76c56e488a3beab1171659d305f04fa3655b787e`；
-远端三台实例共享目录为 `C:\Users\Lenovo\ComfyUI-Shared\models\loras`，
-8000/8001/8002 的 `/models/loras` 均已识别。Design 桌面依赖检查扫描的是 Mac 本地注册根，
-因此同一份真实文件也必须存在于 `<data-dir>/h3-preflight-models/loras/`；仅部署远端不会让
-gateway 变为 ready。网关缺失结果有数秒缓存，写入后需重新读取 catalog。
-**readiness 只证明安装与依赖齐全，不证明 LoRA 图已完成采样验证。**
-同日加入 12 个 Qwen/H3 Image 与 1 个 Music 3 后，`design-models status-all` 为
-**28/28 mapped、mappingValid、graphMatches、installed、selectable、ready**，桌面预检 missing=0。
-但三台远端 `/object_info` 只读核对显示，新增 13 项初次只有 Music 3、Qwen Image int8 edit、
-H3 Image int8 T2I/edit 共 **4 项权重齐全**。经授权补齐 Qwen int8 PE/Turbo UNET 后，
-**7/13 项在三台均具备全部 loader 模型**；剩余 6 个 Qwen/H3 Image BF16 变体当时仍缺 5 个文件。
-（这句是当时的口径，不是现状：下一段 12-29 按安装图 `widgets_values` 复核为**缺 4 个文件**，已全部补齐。）
-不能把本地 ready 当作可生成；缺失清单、SHA 和体积见 `MINIMAX-DESIGN-RESEARCH.md` §1.6。
-**12-29 按安装图重新核对后台**（判据 = 图里 `widgets_values` 的派生 loader 名）：初跑 **22/28 齐全、
-缺 4 文件 ≈81.95 GiB**；当晚经授权分两批从 ModelScope 补齐 `qwen_image_2.1_bf16`、
-`qwen_image_2.1_turbo_bf16`（各 14,230,280,616 B → `diffusion_models/`）与
-`minimax_h3_image_pruned_bf16`（40,234,657,162 B → `diffusion_models/`）、
-`qwen3.5_9b_bf16`（19,306,312,328 B → `text_encoders/`），四个 sha256 均与各自钉 revision 的官方
-lfs oid 逐字节一致，放入共享目录后**三台免重启**即可见，复跑为 **28/28 三台齐全**
-（代价：C: 盘 191.7 → 130.7 GB free）。别拿图里的 `properties.models[].name` + HF url
-核对后台：那是官方原始 BF16 名与桌面下载元数据，不是提交给上游的名字。
+**注册表口径（4.0.25 复检）**：`hub/backend-bundle.json` 与 4.0.24 基线一致；客户端缓存
+`~/.hub/plugin-data/comfyui/local-models-config-cache-v3.json` 当时为 29 条 = 28 个官方变体 +
+1 条不展示的测试模板 `hub-sd15-text-to-image`。注册表的 `template_sha256` 是 CDN 模板文件本体，
+与我方 `officialSha256` **不是同一坐标系**，别拿它判漂移。逐次 diff 见 RESEARCH §2。
+
+**权重与预检的两个不同根**：远端三台共享 `C:\Users\Lenovo\ComfyUI-Shared\models\`，而 Design 桌面依赖检查扫的是
+Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放到远端，gateway 不会变 ready；
+写入本地缺失文件后，网关的缺失结果还有数秒缓存。本地 marker 只代表预检，不代表远端可采样。
+
+核对远端权重必须看安装图 `widgets_values` 派生的 loader 名；**不要**拿 `properties.models[].name` + HF URL
+判断，那是官方原始名与桌面下载元数据，不是提交给上游的名字。12-29 按此口径补齐 4 个 BF16 文件后
+三台 28/28 可见；具体文件、sha、体积与当时缺口见 RESEARCH §1.6。
 
 ---
 
 ## 6. 生成链验证到哪一步
 
-画布卡片的两次 `/run` 均未到达
-ComfyUI `/prompt`；但经明确授权后，2026-12-28 使用 T2V `workflow_id` 调用
-`/api/internal/sessions/{runtimeSessionId}/run-comfyui-workflow` 直达成功：一次 `POST /prompt`
-到 `10.203.3.52:8001`，远端 `success`，`/view` 下载后在 v3 画布物化 MP4 并创建视频节点。
-这验证了 direct run 全链，但未验证 I2V/R2V/LoRA。后续复验中，`/open` 曾超时但同节点
-延迟回 ack；一次箭头先遇 `CANVAS_V3_REVISION_CONFLICT`，重载后的干净点击已成功提交
-`generation.start`（rev 17→18），却又在 `backend.begin` 因 18188 就绪探测失败、
-启动脚本报“端口被其他程序占用”而终止，未到 workflow `/run` 或 `/prompt`。
-因此旧的“已确认没有 `pluginOpenRequest` 消费点”仍只是待复验假设；详见
-`MINIMAX-DESIGN-RESEARCH.md` §2。
-请求号与现场证据见同文 §1.6。
+本节只保留**验证边界**；逐次 requestId、prompt_id、sha 与现场日志都在 RESEARCH §2。
 
-2026-12-29 14:19 重启反代（PID 7832）后，18188 上出现两次完整 `POST /prompt` → `/history` →
-`/view` 200（8001 / 8000，跨度 2m52s / 1m49s），其中一次的 client 为上述 `tsk_66fdc1a10f88`；
-即 §12-28 那次「`backend.begin` 就绪探测失败 → 端口占用」的拦下点已不在。但这两次只有代理侧
-证据，没对上 gateway 的 requestId/ack 与 workflow `/run`，**不能据此判画布箭头验收通过**。
-逐次台账与判定边界见 `MINIMAX-DESIGN-RESEARCH.md` §2。
+| 路径 | 结论 | 不能外推成什么 |
+| --- | --- | --- |
+| internal direct T2V（12-28） | `/prompt` → 远端 success → `/view` → v3 画布 MP4/视频节点物化，全链已验证 | 不证明画布卡片 `/run` 的 gateway ack 已通，也不覆盖 I2V/R2V/LoRA |
+| 经 18188 的两次完整生成（12-29） | 代理侧 `POST /prompt` → `/history` → `/view` 200，曾被 `backend.begin` 拦下的 client 也已继续 | 未对上 gateway requestId/ack，不能据此判旧卡片箭头验收通过 |
+| 4.0.25 画布 Qwen Turbo T2I（12-29） | 我方明确点击提交箭头，`/prompt` → `/view` → PNG 进入项目 `assets/` 与 `store/`；画布提交可达 `/prompt` 已确证 | 仅限该图片模板；不代表所有模板或旧 `/run` 链 |
+| BF16 满血 T2I（12-29） | 实际采样成功，证明新补的 BF16 权重可用，不只是 `/object_info` 可见 | 不代表 BF16 turbo、其他图片/音频模板都已采样 |
+| 12-31 图像/视频真跑 | 验证 WS 旁路、独立探针与四段观察链；三次台账均无 `finish`，③ 仍走首个 `/view` 回退 | 不扩大上述模板采样矩阵 |
 
-**2026-12-29 18:29:43，触发入口第一次由我方自己钉死**：在 4.0.25 的 GUI 里走
-「本地模型 → 使用 → 新建创作页并使用」建了 `image_qwen_image_2_1_turbo_t2i` 工作区，
-在画布提示卡上点提交箭头，代理侧随即 `POST /prompt` 200 → 8002 → `/history`×15 → `/view` 200，
-56 s 后 1024×1024 PNG 落进项目 `assets/` 与 `store/`。这条链不必再靠 gateway 的
-requestId/ack 反推 —— 提交动作是我方做的，**画布提交路径可达 `/prompt` 已确证**（仅限
-4.0.25 的图片模板；视频、LoRA、I2V/R2V 仍未验证）。
-代价是这条路**没有可重放入口**：Design 画布区不导出 AX（输入条与按钮都不在 UI 树里），
-只能 grounding 取点，且画布输入条里 Return 是换行、不是提交 —— `ctl.py generate` 那套
-AppleScript/AX 驱动对第三条线不适用，别指望它能替 Design 点画布。
+**仍未收口 / 未验证**：
 
-**2026-12-29 19:58，BF16 满血版 T2I 也跑通**：`image_qwen_image_2_1_t2i_bf16` 新工作区，
-`POST /prompt` 200 → 8001（`518541fe-f18b-47d6-a924-1ad4a64f942c`），约 79 s 后
-`GET /view` 200，1024×1024 PNG（1,718,166 B，sha256 `cb6614fa…b1abadda`）落入项目
-`assets/0-Local_H3_00003.png` 与 `store/ver_7a501cf852f1.png`（同 inode）。上游图确认用的是
-`qwen_image_2.1_bf16` UNET + `qwen3vl_8b_bf16` CLIP + BF16 VAE，25 steps / cfg 1.0，
-证明新补的权重可采样，不只是 `/object_info` 可见。该模板的提交键是**文本节点聚焦后
-Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo BF16 已部署且三台可见，
-但尚未单独跑。
+- 旧画布卡片 `/run` → workflow `/run` → gateway ack / `pluginOpenRequest` 链仍未对上，不能改判收口；
+  但也别把「旧 `/run` ack 未收口」说成「所有画布提交都到不了 `/prompt`」。
+- I2V/R2V、三种 fal LoRA、BF16 turbo 独立采样、多 client `/queue` 聚合与混合素材仍缺真跑。
+- 28 个模板的本地 `ready` 与远端权重齐全，都不能代替逐图采样验证。
+- Design 画布不导出 AX，输入条 Return 是换行；图片文本节点聚焦后用 **Cmd+Return** 提交，底部 `⊕/箭头` 是工具栏。
+  `ctl generate` 的 AppleScript/AX 驱动**不适用于第三条线**。
 
 ---
 
@@ -324,7 +264,7 @@ Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo 
 
 **自动化与实测**
 
-- `test_design_proxy.py` ✅ **26 项**（2026-12-29 服务化 + 升级闸门后复跑全绿）：安装态预置匹配清单且幂等、
+- `test_design_proxy.py` 覆盖（用例数以实际运行输出为准，不在文档手写易过期数量）：安装态预置匹配清单且幂等、
   版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）；
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
@@ -337,7 +277,7 @@ Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo 
   进程判据同时认仓库与 `service/` 副本并钉死 `pgrep` ERE 那个坑；升级闸门 4 项
   （bundle↔安装态与 `prepare_state()` 的拒绝闸**同判**、bundle 读不到只 WARN 不抛、
   端口被占落 `bind_failed` error 事件且不写 `start`、`design-status` 两条视图带漂移且不打挂））。
-- 门禁：这轮（12-29 服务化）7 个套件 + `ctl doctor` + `smoke --since 20h` 全绿，逐次计数在
+- 门禁：跑全部 `tests/test_*.py` + `ctl doctor`；H3 真跑后另跑 `smoke`。逐次结果记在
   `MINIMAX-DESIGN-RESEARCH.md` §2。改了 `runtime/design_proxy.py` 或它 `import` 的 `shim.py`
   必须 `design-install-service --force`（服务跑状态根副本，见 §2），否则 `doctor` 的
   「常驻 design 副本 == 工作区」会 WARN。
@@ -346,20 +286,8 @@ Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo 
 - 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、
   `ready` 和桌面依赖状态见 §5，不在此重复。
 
-**缺口**
-
-- 26 个依赖的本地 marker 只用于桌面预检；实际采样已由一次 T2V internal direct run 证明，
-  但不能外推到其他图。
-- fal LoRA 已部署且被三台远端与桌面检查识别，但三种 LoRA 图尚未真跑。
-- 「卡在 `backend.begin`、到不了 `/prompt`」这条拦下点已解：2026-12-29 14:30/14:35 有两次经
-  18188 的完整 `POST /prompt` → `/history` 轮询 → `/view` 200，其中一次的 client 是 12-28 被
-  `backend.begin` 拦下的同一个 `tsk_66fdc1a10f88`（`:generate:0:2`，疑似 retry）。但**触发入口
-  未确证**：gateway 的 requestId/ack、workflow `/run`、canvas command 这条链没有对上，
-  所以「画布卡片 `/run` 的 ack 断链」不能改判收口。direct run 的 `/prompt`、远端 success、
-  `/view`、MP4 物化和 v3 视频节点回流已验证，详见 §6 与调研文档 §2。
-- I2V/R2V/LoRA、多 client `/queue` 聚合与混合素材仍未验证。
-- 新增图片/音频只完成结构、映射和远端权重核对，尚未真实采样；6 个 BF16 变体的远端权重**已在 12-29 补齐**
-  （三台 28/28 齐全，见 §5），欠的只是采样验证。
+**缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
+都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链仍未收口，I2V/R2V/LoRA 等组合仍待采样。
 
 ---
 
@@ -372,4 +300,5 @@ Cmd+Return**；底部 `⊕/箭头` 行是画布工具栏，不是发送。turbo 
 | H3（两条通路）的判据与逐次台账 | `LibTV-DESIGN.md` §3 / §9，`LibTV-RESEARCH.md` §7 |
 
 新的 Design 逐次实测（装了哪些图、缺哪些权重、哪一次 run 到哪一步）写进
-`MINIMAX-DESIGN-RESEARCH.md` §1/§2；本文只更新 §5 的状态快照与 §7 的判据格。
+`MINIMAX-DESIGN-RESEARCH.md` §1/§2；本文只更新 §5 的最近结论与现查命令、§6 验证矩阵和 §7 判据，
+**不复制逐次日志、PID、请求数或 sha**。

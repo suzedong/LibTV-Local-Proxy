@@ -1,6 +1,6 @@
 # LibTV Local Proxy 设计文档
 
-> 日期：2026-12-28 · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
+> 日期：2026-12-28（2026-12-31 文档治理） · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
 > 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
 > 适用版本：LibTV 1.1.22（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 
@@ -16,6 +16,10 @@
 
 **§11 的标记另有一层含义：完成度**（不只是验证度）——✅ = 已收口，别再翻旧账；⚠️ = 已落地但受外部限制
 （LibTV 行为、产品无入口）；🔶 = 还能做。看 §11 时先看标记再看正文，别把已收口的条目当成待办。
+
+**本文只放契约、判据、结论与当前约束**；逐次真跑的 attempt、sha、请求号、时间跨度和排障过程只写
+`LibTV-RESEARCH.md` §7，本文用指针引用。测试覆盖写「测什么」，不手写会过期的用例总数；
+当前数量以 `for t in tests/test_*.py` 的实际输出为准。
 
 **通路模型（12-28 定稿，与 `LibTV-RESEARCH.md` 一致）**：整个方案只有两条接入通路 ——
 ① 本机 H3 托管（asar 补丁 + `shim.py` 反代）；② comfy-mcp 插件把远端当本机（comfy-cli `background` 键 + `proxy.py`）。
@@ -901,18 +905,18 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ 9 项 / `test_upload_contract.py` ✅ 9 项 / `test_backfill_invariants.py` ✅ 12 项 / `test_multi_upstream_routing.py` ✅ 35 项 | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名）；§8.6.1 ③ 段的两条只读证据：隧道旁路不改转写字节、一次 recv 连多帧时每类取最后一帧、劈帧与坏字节不抛也不产事件、≥2 s 节流但 `STATS` 计数照常、探针收线原因（`prompt_done`/`no_101`）与并发上限、**探针必须打在跑这张图的那台**（假上游把 `clientId=h3-probe` 单列计数 —— 不分开时「`/ws` 隧道到哪台」的判据会被探针污染成随机值） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
+| 契约 | `test_history_contract.py` ✅ / `test_upload_contract.py` ✅ / `test_backfill_invariants.py` ✅ / `test_multi_upstream_routing.py` ✅（用例数以运行输出为准） | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名）；§8.6.1 ③ 段的两条只读证据：隧道旁路不改转写字节、一次 recv 连多帧时每类取最后一帧、劈帧与坏字节不抛也不产事件、≥2 s 节流但 `STATS` 计数照常、探针收线原因（`prompt_done`/`no_101`）与并发上限、**探针必须打在跑这张图的那台**（假上游把 `clientId=h3-probe` 单列计数 —— 不分开时「`/ws` 隧道到哪台」的判据会被探针污染成随机值） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次真跑的台账（序号、跨度、产物 sha、回流名）**只登记在 `LibTV-RESEARCH.md` §7**，本行不复制 | **只剩多 attempt 并行在画布路径上做不到**（§11.2）；档位矩阵 lite/full × t2v/i2v/r2v/flf2v × Turbo 已于 2026-12-30 跑齐（§11.10） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
 | 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
-| 观察层 | `test_ctl_observability.py` ✅ 15 项 | §8.6 刷新语义的三条判据：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端**只对失败**退避（成功清零、退避期内 0 次调用、`force`/旁路绕过）；一屏每文件只扫一次（无新增 = 0 字节）。§8.6.1 五段视图：已交付 attempt 的逐段跨度与台账一致（⑤ 的边界取 `deliveredAtMs`，全程 = 台账跨度）、同类 cohort 现算 p50/p90（不是写死常量）、③ 段四类互斥话术且**只有本地轮询时不许说「远端在跑」**、失败码优先于活性（两侧都算）、① 没有起点时画空洞而非 0 秒、噪声折叠只折轮询不折证据（`prompt.submitted` / `remote.progress` 必须留下） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode；③ 段的「远端到底推不推 `progress` 帧」只在真跑时才能证实（见下缺口） |
-| 生成的单测 | `test_generate.py` 26 项 ✅ | `ctl generate` 的提交对配对（几何 + 文本）、`discover_composers()` 的枚举窗口重试与**每轮重试前的台账 `ordinal` 闸**（已前进 → Refused，不再点一次）、慢枚举（`entire contents` 回退）只给前 30 s 预算、`--tab` 标签定位排掉「关闭 X」「新建项目」并走 CGEvent 真点击、剪贴板保存/还原、`--dry-run` 计划与拒绝文案 | 不驱动真 GUI（真按钮链路只在真跑时验证，判定归 `ctl smoke`）；辅助功能授权本身不可测 |
+| 观察层 | `test_ctl_observability.py` ✅（用例数以运行输出为准） | §8.6 刷新语义：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端失败退避 + 成功 TTL（窗口内 0 次调用、`force`/旁路绕过）；冷半屏按 TTL 复用而台账每 tick 现读；一屏每文件只扫一次（无新增 = 0 字节）。§8.6.1 五段视图：已交付 attempt 的逐段跨度与台账一致（⑤ 的边界取 `deliveredAtMs`，全程 = 台账跨度）、同类 cohort 现算 p50/p90（不是写死常量）、③ 段四类互斥话术且**只有本地轮询时不许说「远端在跑」**、失败码优先于活性（两侧都算）、① 没有起点时画空洞而非 0 秒、噪声折叠只折轮询不折证据（`prompt.submitted` / `remote.progress` 必须留下） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode；③ 段的「远端到底推不推 `progress` 帧」只在真跑时才能证实（见下缺口） |
+| 生成的单测 | `test_generate.py` ✅（用例数以运行输出为准） | `ctl generate` 的提交对配对（几何 + 文本）、`discover_composers()` 的枚举窗口重试与**每轮重试前的台账 `ordinal` 闸**（已前进 → Refused，不再点一次）、慢枚举（`entire contents` 回退）只给前 30 s 预算、`--tab` 标签定位排掉「关闭 X」「新建项目」并走 CGEvent 真点击、剪贴板保存/还原、`--dry-run` 计划与拒绝文案 | 不驱动真 GUI（真按钮链路只在真跑时验证，判定归 `ctl smoke`）；辅助功能授权本身不可测 |
 
 > Design 线（`test_design_proxy.py`）不进这张表：它不是 LibTV 两条通路的测试面，判据与缺口见 `MINIMAX-DESIGN.md` §7。
 
 **三项判定资产**（都已落地，标题原为「仍要补的测试」——现在没有待补的）：
-1. ~~`test_multi_upstream_routing.py`~~ ✅ 28 项（2026-12-28，随 §11.1 落地；后两项属 §11.2、末三项属 §11.1.8；另含 §11.8 的两项调试落盘配置测试与 §11.6 的五项节点缓存测试）：三个假上游
+1. ~~`test_multi_upstream_routing.py`~~ ✅（2026-12-28 起随 §11.1 逐步落地；后两项属 §11.2、末三项属 §11.1.8；另含 §11.8 的调试落盘配置与 §11.6 的节点缓存测试）：三个假上游
    （`/queue`、`/system_stats.devices[0].vram_free`、各自独立的 `history`/`view`/`uploads` 集合），
    在进程内起真 `shim.Handler`。断言：集群形态不把主选挪位；`/prompt` 先比空闲再比显存
    （最松但正在排队的 A 必输）；`client_id` 绑定赢过策略（显存变了也不换实例）；`/ws?clientId=` 绑实例后
@@ -953,7 +957,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    逐次实测结果与产物 sha 见 `LibTV-RESEARCH.md` §7。
 3. ~~可重放的生成~~ ✅ `ctl generate [--prompt TEXT] [--appear 180 --wait 600] [--find-timeout 90 --tab NAME]
    [--no-wait] [--dry-run] [--allow-parallel] [--json]`
-   （`tests/test_generate.py` 26 项，含 smoke 豁免边界与重试闸）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
+   （`tests/test_generate.py`，含 smoke 豁免边界与重试闸）。三段式，**枚举 → 选择 → 提交**：AppleScript 只按 index 递归吐 TSV
    （class / 路径 / x y w h / enabled / description / value），选择规则留在 Python —— 换 LibTV 版本时
    只动这张表，不动脚本；AppleScript 里逐属性发 Apple Event 会把耗时炸到分钟级，每层一次
    `properties of every UI element` 实测 10 s（`entire contents` 要 19–36 s）。快速 walk 找不到提交对时，
@@ -1055,16 +1059,12 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 `upstream.unreachable`（WARN）；`start` 带 `cluster/policy/routes`，`heartbeat` 带 `cluster/policy`，
 `prompt.submitted`/`prompt.rejected`/`http.request`/`output.backfilled` 带 `upstream`。
 
-**实测**（attempt #19 首跑三实例、#23 首跑同流同卡，真点画布）：前者验证 `route.selected{reason:"ws"}` 与随后
-每次 `/history` 轮询、`shim-routes.json` 落表都同实例；后者验证 `reason:"graph"` 把同一个工作流留在了热卡上
-（`vram_free` 排序本会挪去刚空出来的 `:8000`）。两次 `ctl smoke` 均 0 项提醒。
-路由事件的完整字段与逐次台账见 `LibTV-RESEARCH.md` §7。
-单元侧由 `tests/test_multi_upstream_routing.py` 28 项固化（含 8 的三条：签名忽略文本/seed/命名空间、
-热卡优先、`queued` 超阀让位）。
+**实测**（#19 三实例、#23 同流同卡）：`reason:"ws"` / `reason:"graph"` 选路、后续 `/history` 与
+`shim-routes.json` 落表均回到同实例，smoke 无提醒；逐次字段与台账见 RESEARCH §7。
+单元测试固化了签名忽略文本/seed/命名空间、热卡优先、`queued` 超阀让位。
 
-**sticky 的收益尚未量化**：#22（冷）2m56s vs #23（热）2m47s，只差 9 s，且比 #22 之前跨实例冷跑的 #21（2m41s）
-还慢 6 s —— 远端排队、权重换入换出、成片大小都在动，n=2 撑不起结论。要量化得固定提示词与档位、同一时段
-交替跑冷/热各若干次；**目前没做，别在别处把它写成「更快」**。
+**sticky 的收益尚未量化**：#21/#22/#23 跨度为 2m41s / 2m56s / 2m47s，远端排队、权重换入换出与成片大小都在动，
+n=3 不足以证明冷热差异。要量化须固定提示词与档位、同时段交替跑冷热；**目前别把 sticky 写成「更快」**。
 
 ### 11.2 N2 并行多 attempt ⚠️（我方侧已并发安全；并发入口被 LibTV 自己串行化）
 
@@ -1073,36 +1073,17 @@ soft 命中时 `reason:"graph"` 并额外带 `sig`/`queued`）、
 - ✅ 回写加 per-命名空间锁：`_backfill_outputs` 的「读远端 → mkstemp → fsync → os.replace」整段
   在 `_guard(target_dir)` 内，锁按命名空间目录分（`ThreadingHTTPServer` 下两个 handler
   并发写同一 `outputs/<ns>/` 会破坏「目录内恰好 1 文件」与 `os.replace` 原子性）。
-- **GUI 侧做不到并发（实测 2026-12-28 18:32，attempt #20 在飞时尝试提交第二个）**：画布 Agent 的
-  `text area` 还在（AX `…1.3.1.1` @1039,844「输入 @ 引用节点，或指定模型完成任务」），但同一位置的按钮
-  从「发送」变成**「处理中」**（`…1.3.7` @1574,920）→ 一个 attempt 在飞时没有第二个提交入口。
-  `ctl generate --allow-parallel` 只松我方自己的闸（`assert_no_running`），松不了产品的闸，
-  于是在发现阶段就拒：「没找到画布 Agent 输入框（描述含「输入 @ 引用节点」，右下方带「发送」按钮）」。
-  **v1.1.21 的画布路径上「两个节点同时生成」不可达，缺口在 LibTV 侧，不在我方。**
-- 我方这一侧的并发已固化成测试（`test_multi_upstream_routing.py` 28 项里的两条）：
+- **GUI 侧做不到并发**（#20 实测）：一个 attempt 在飞时，画布发送按钮变成「处理中」，没有第二个提交入口。
+  `ctl generate --allow-parallel` 只松我方 `assert_no_running`，松不了产品的闸；缺口在 LibTV 侧。
+- 我方这一侧的并发已固化成测试（`test_multi_upstream_routing.py`）：
   `test_two_concurrent_attempts_keep_their_own_instance` —— 两个 attempt 同时在飞时 `prompt_id`、亲和、
   产物坐标互不串，`nsA`/`nsB` 各落一份，且把 B 卡的产物字节改成可分辨值后仍各取各的（证明不是「谁显存大谁兜底」）；
   `test_concurrent_polls_backfill_the_namespace_once` —— 同一个 attempt 八个 handler 并发轮询 `/history`，
   命名空间里只有 1 个文件（`0600`/nlink=1）、`/view` 取件 ≤2 次、`outputs/` 内外都没有 `.h3-artifact-*` 残留。
-- **`vram_free` 是软信号，不是可用性判据**。先记下量到的量级：H3 一次约 22 GB —— `:8000` 在
-  `route.selected` 时 `vram_free=22847 MiB`，#20 在飞时降到约 0.6 GB，落终态后回到 22.3 GB。
-  再看另外两台（19:10–19:11 两次只读采样，25 s 内不变）：`:8001` 只有
-  1.06 GB、`:8002` 1.22 GB free，但这两台自己 allocator 只记 `torch_vram_total≈0.06–0.09 GB`，
-  `/queue` 两头为空 —— 这两条旁证都指向「不是这两个进程当下正用着」；但 `torch_vram_*` 三台都报 0.05–0.1 GB
-  这个量级（连空闲的 `:8000` 也一样），字段可信度有限，别当铁证。剩下的可能：之前跑过模型留下的驻留
-  （ComfyUI 的 scheduler 在新 graph 需要时会把缓存权重换出），或同卡上别的进程/容器。
-  只读端点分不出是哪种，于是**实测掉了它（attempt #21，19:16）**：写 sidecar 钉死
-  `{"host":"10.203.3.52","port":8001}`（`policy=fixed`，不探测）→ `ctl down --shim` 重载 → 主进程重新
-  spawn（`generation=3`、pid 95285），`start{upstream:":8001", cluster:[:8001], policy:"fixed"}`，
-  而**提交前那张卡只有 1.06 GB free**。结果：19:16:16 `prompt.submitted` → 19:18:52 `history.normalized`
-  → 19:18:54 `output.backfilled`（4,011,519 B、sha `ec2db13f`、`upstream=10.203.3.52:8001`）→
-  `succeeded / published / delivered=True`、成片回流 `视频_12.mp4`、`smoke --attempt 21` 0 项提醒
-  （第一遍跑出 1 项 `backfilled=0` 的 WARN，等过一个 30 s 心跳周期复跑即 0 —— §9 那个坑第三次复现）。
-  跑完再探三台：`:8001` free **由 1.06 GB 变成 22.38 GB**（`:8000` 22.31、`:8002` 1.22 不变）
-  → 那 22.9 GB 是新任务进来就会被换出的驻留权重，**不是预留**。
-  对选路的含义：`vram_free` 只说明「这张卡上次跑过什么」，拿它做硬约束（地板）会把可用卡误剔；
-  能用的判据是 `/queue` 的排起数。也因此：显存层面两路并发 H3 现在**是**可行的（`:8000`、`:8001` 都干净），
-  挡住并发的只有 GUI 没有第二个提交入口。
+- **`vram_free` 是软信号，不是可用性判据，更不能加显存地板**。#21 实测：`:8001` 提交前仅 1.06 GB free，
+  钉死该实例后仍成功生成并回流；跑完 free 变为 22.38 GB。那 ~22 GB 是新任务需要时可换出的驻留权重，不是预留。
+  `torch_vram_*` 与同卡其他进程的归因不可靠，选路只把 free 当偏好，真正的排队信号看 `/queue` 的排起数。
+  因此两路 H3 并发在显存层面可行，当前挡住并发的是 GUI 的单一提交入口。逐次采样见 RESEARCH §7。
 - 验收状态：GUI 路径不可达（上一段）；台账/命名空间/亲和/回写这层的并发由上述两条测试固化。
   剩下的未知全在主进程侧：`attemptId` 台账与 `generation` 是单实例语义，LibTV 什么时候会给出并发入口
   （多标签页画布？Design 的 workspace gateway `/run`？）未实测。
@@ -1212,12 +1193,11 @@ history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文
 ### 11.9 N9 契约回归测试补齐 ✅（上线前必须的三项已完成）
 
 §9 缺口 1–3 已补齐（`tests/test_history_contract.py` / `tests/test_backfill_invariants.py` / `tests/test_upload_contract.py`，
-分别为 9 / 12 / 9 项，
 直接 import `shim` 的 `_normalize_history` / `_normalize_upload` / `_backfill_outputs`；`tests/` 里用 `sys.path`
 引导到 `../runtime`，跑法 `python3 tests/test_x.py`，无需 pytest）。守的是 §3.6/§3.7/§3.8 三条最脆的契约——都是「远端多一个键就把整条链路打挂」的形态。
 产物回写用假上游（`ThreadingHTTPServer`）驱动，同时断言「被请求次数」，因此幂等与不重拉也是可证伪的。
 剩余缺口：通路 2 冒烟（`ctl smoke` 只覆盖通路 1 的生成链）；多实例与并发回归已由
-`test_multi_upstream_routing.py` 的 28 项覆盖（§11.1、§11.2、§11.6）。
+`test_multi_upstream_routing.py` 覆盖（§11.1、§11.2、§11.6）。
 
 ### 11.10 N10 full 四格跑齐（t2v×Turbo #28、t2v×standard #29/#30、r2v×standard #31、r2v×Turbo #32）✅
 
@@ -1249,52 +1229,31 @@ history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文
   只覆盖 fl2va 的 t2v/i2v/flf2v 需 **117,786,782,624 B（109.70 GiB）**；两个 Turbo LoRA 各 195,619,303 B。
   **峰值磁盘 ≠ 终态磁盘**：分段续传时临时文件与目标同卷并存，ref2va 单件峰值多占 47.2 GB；
   规划容量要按「已落盘 + 当前件全长」算，不是按终态算。
-- 审计时三实例报告同一主机 RAM 总量 255.4 GiB、空闲约 216.8 GiB；这只能说明 CPU offload 可能有内存空间，
-  **不证明 24 GB 显存下 full 的速度或稳定性**。
-- 同日稍后 SSH 22 已可达：使用项目 `comfyui/ssh/libtv_desktop52_ed25519` 以 `lenovo@10.203.3.52` 登录。
-  三台共享模型根为 `C:\Users\Lenovo\ComfyUI-Shared\models`；C: 总容量 1,023.05 GB、剩余 407.74 GB
-  （约 379.7 GiB），顺序下载 + SHA-256 校验后同卷改名可容纳 full 三文件。D: 虽约 1,016 GB 空闲，
-  但不在三台当前的 `extra-model-paths-config` 搜索路径里，不能直接把模型只放到 D:。
-  三件实装后 C: 剩 **191,158,206,464 B（178.0 GiB）**——够跑，但已不是「还能再塞一套 full」的余量。
+- 三台共享模型根 `C:\Users\Lenovo\ComfyUI-Shared\models`；D: 虽有空间但不在当前 `extra-model-paths-config`
+  搜索路径里，不能只把模型放到 D:。主机 RAM/磁盘余量是 2026-12-29 的现场快照，**不是当前容量承诺**；
+  下载规划按「已落盘 + 当前件全长」计算（同卷临时文件会暂时翻倍），逐次校验值与容量过程见 RESEARCH §7。
 
-full 三件（两个 frame 模型 + BF16 文本编码器）已就位、档位入口与绕过闸都已核实，r2v 也在覆盖范围内，
-**首次 full 真跑已于 2026-12-30 完成（#28）**：0 running 时固定单实例（sidecar `policy=fixed` 钉 `:8001`，
-别让三台各自换入 66 GB 权重），提示词里**显式写档位=full（`quality` 传 `full`）**——省略时 LibTV 会自动选档，
-跑成 lite 无从发现。判据按最硬的那条走：上游 history 里原始 graph 的 `UNETLoader`/`CLIPLoader` 模型名
-实测为 `minimax_h3_fl2va_bf16.safetensors` / `qwen3vl_32b_minimax_h3_bf16.safetensors`（LibTV 自己的 stage 记录
-`edition=full` 作对照，不是产物证据），没按「产物出来了」反推。
-结论边界：24 GB 的 4090 在主机 offload 下**能完成** full 权重 + Turbo 的 t2v（跨度 5m32s，同日 lite #27 为 3m09s，
-`smoke --attempt 28` 九项全 ✅、0 提醒），但 n=1 —— 不作稳定性承诺，更不作速度或画质承诺。
-同日补上第二格 **#29 = full × 非 Turbo（standard 20 步）**，同参数 16:9/736p/5s/124 帧、同钉 `:8001`：
-台账 `turbo=false`，上游运行队列里读到的原始 graph **只有 15 个节点** —— Turbo 关时 LibTV 把
-`ComfySwitchNode` + `PrimitiveBoolean` + `LoraLoaderModelOnly` 整条分支剪掉，`BasicScheduler.steps` 直连
-`140:137 PrimitiveInt=20`；`UNETLoader`/`CLIPLoader` 仍是 full 那两件。跨度 7m54s（vs #28 Turbo 8 步 5m32s），
-`smoke --attempt 29 --since 60m` 九项全 ✅、0 提醒。⇒ 「Turbo 开关改的是图的结构与步数，不改基础模型名」坐实。
-余下两格也已于同日跑齐，判据同样是**先读上游原始 graph**（运行中读 `:8001/queue` 运行项 index 2，跑完读
-`/history/<pid>` 的 `prompt[2]`），不看产物反推：
+full 三件就位后，四格均已真跑。**判据一律先读上游原始 graph 的 `UNETLoader`/`CLIPLoader`/步数/LoRA**
+（运行中读 `/queue` 运行项，跑完读 `/history/<pid>` 的 `prompt[2]`），不按 LibTV 的 stage 记录或「产物出来了」反推。
 
-- **#31 = full × r2v × standard**：graph 16 节点，`UNETLoader=minimax_h3_ref2va_bf16.safetensors`（66.28 GB，
-  此前从没被真跑过的那件）、`CLIPLoader=qwen3vl_32b_minimax_h3_bf16`、`PrimitiveInt=20`、无 LoRA 无开关分支，
-  参考链是 `MiniMaxH3ReferenceToVideo.ref_images.ref_image_0 ← LoadImage`。与 #29 的 graph 做 `class_type` 差集，
-  t2v→r2v 的全部差异就是 `MiniMaxH3ImageToVideo` → `MiniMaxH3ReferenceToVideo` + `LoadImage`。
-  跨度 563 s，产物 2,824,828 B `cce595fa` 回流 `视频_22.mp4`，smoke 九项全 ✅。
-- **#32 = full × r2v × Turbo**：graph 21 节点（比 #31 多出的正是 `146 PrimitiveBoolean=true`、
-  `141/142 ComfySwitchNode`、`145 LoraLoaderModelOnly=minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16`、
-  `144 PrimitiveInt=4`，`on_false` 挂着 20），基座仍是满血 ref2va。跨度 **158 s**（vs #31 的 563 s），
-  产物 2,588,455 B `74520fb9` 回流 `视频_23.mp4`，smoke 九项全 ✅。
-- 跑这两格的前置与旧结论不同（§11.3 已改）：**1 张画布素材就够 r2v**，档位则必须在**新建节点**上要
-  （lite 节点不能就地换档），且**跑前要让 Agent 确认参考素材还在画布上**——旧的 `v-6gEjSr1qrj` 就是因参考素材
-  被移出画布而接不上。`@` 提及弹层在辅助功能树里枚举不到（真按键 `@` 后输入框仍为空），不必再走那条路。
-- 重复采样 #30（与 #29 同参数的 t2v）反而给出 n=2：473 s / 472 s。成因此前记错了，按当轮的 `ctl generate` 输出纠正：
-  报错的那两轮是在**枚举阶段** Refused（`submit` 没执行、没按 Return）→ 它们确实没提交；
-  #30 是**把已经提交成功的那条命令又跑了一遍**（第二次的基线已写着 `#29`）。
-  所以判据是台账 `ordinal`，不是「有没有报错」；这套重试与闸已固化进 `discover_composers()`（§9 3）。
+| attempt | 格子 | graph 关键证据 | 跨度 |
+| --- | --- | --- | --- |
+| #28 | full × t2v × Turbo | `fl2va_bf16` + full CLIP，Turbo LoRA，8 步 | 5m32s |
+| #29 | full × t2v × standard | 15 节点，无 Turbo 开关/LoRA 分支，20 步；基础模型不变 | 7m54s |
+| #31 | full × r2v × standard | `ref2va_bf16`，16 节点，20 步，参考经 `ref_image_0 ← LoadImage` | 563s |
+| #32 | full × r2v × Turbo | 21 节点，`ref2v_turbo_4step` LoRA，4 步，基座仍为 ref2va | 158s |
 
-逐次证据在 LibTV-RESEARCH §7「full 档位首次真跑」「full × 非 Turbo（standard 20 步，#29）」
-「full × r2v（standard 20 步，#31）」「full × r2v × Turbo（4 步 LoRA，#32）」。
+四次 `smoke` 均全项通过。由此只保留这些结论：
 
-⚠️ 顺带修正一处早前误记：Turbo 开关**不会**改变基础模型文件名（只切 LoRA 挂载与否），
-所以「Turbo 关闭 → 模型名变化」的推断不成立；真正的变化是采样步数与是否需要 turbo LoRA 文件。
+- full 真跑时固定单实例（`policy=fixed`），避免三台各自换入 66 GB 权重；提示词显式 `quality=full`，
+  省略时 LibTV 可能自动选档。24 GB 4090 + 主机 offload **能完成** full，但 n=1，不作稳定性、速度或画质承诺。
+- **Turbo 只改图结构、采样步数与 LoRA 挂载，不改基础模型文件名**；不同档位的 r2v Turbo LoRA 名不同，
+  以各自 graph 为准，别互相顶替。
+- r2v 只要 **1 张**画布素材；full/lite 是新建节点时的属性，lite 节点不能就地换档；跑前确认参考素材仍在画布上。
+  `@` 提及弹层不在 AX 树里，不必走那条路。
+- #30 是把已提交成功的 #29 命令重跑了一遍，不是「报错后重试」；是否提交只认台账 `ordinal`（§9 3）。
+
+逐次 sha、回流名、队列与输出见 RESEARCH §7 的 #28/#29/#31/#32 小节；#30 的重复提交纠正也在那里。
 
 ### 11.11 N11 统一入口与可观测层 ✅（已收口）
 
@@ -1404,7 +1363,8 @@ LibTV-Local-Proxy/
 ├── runtime/     shim.py（→ 受管 python_embeded/python.exe）、proxy.py（通路 2 转发器）、
 │                design_proxy.py（第三条线：Design 的 18188 反代 + L2 安装链）
 ├── patch/       patch_asar.py（11 处锚点，单一事实源）、verify_patch.py、build.sh、patch-baseline.json
-├── tests/       guardian + history/upload/backfill 契约 + multi_upstream/generate/design_proxy（7 个套件）
+├── tests/       guardian + history/upload/backfill 契约 + multi_upstream/generate/observability/design_proxy 等
+│                 （全部 `tests/test_*.py`，套件与用例数以目录和运行输出为准）
 ├── reference/   local-h3-startup-dependencies-CcR-3RAh.js（逆向参考）
 ├── vendor/      app.asar.orig            42,184,357 B（1.1.22）原版备份（gitignore）
 │   └── app.asar.orig.unpacked → /Applications/LibTV.app/Contents/Resources/app.asar.unpacked
