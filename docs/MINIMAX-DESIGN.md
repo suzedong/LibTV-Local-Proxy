@@ -118,7 +118,7 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
 | --- | --- | --- |
 | ① 会话素材 | 链式会话起点 → 最后一次 `/upload/image` 尝试 | 起点沿 `/upload*` + `/object_info` 往回串，间隔 > `DSEG_START_GAP`(120 s) 就断；静态资源与 `/system_stats` 不算，免得把浏览时间算进 ① |
 | ② 会话提交 | → `POST /prompt 2xx` | 失败上传也算 ① 的终点（卡在这段的证据就在 ① 里） |
-| ③ 远端执行 | 提交 → **远端收线帧**（台账里的 `generation.finish`），没台账才退回**第一个 `/view 2xx`** | 收线帧 = `executing:{node:null}`，才是「远端真算完」；`/history 2xx` 只当活性证据，**不是终点** |
+| ③ 远端执行 | 提交 → **远端收线帧**（台账里的 `generation.finish`），没台账才退回**第一个 `/view 2xx`** | 收线帧 = `executing:{node:null}`，才是「远端真算完」；`/history 2xx` 只当活性证据，**不是终点**。**现网实际一直走回退那条**：远端执行期只推 `status`（见下），收线帧从没到过，三次真跑台账 0 行 `finish` |
 | ④ 产物回传 | 第一个 `/view` → 最后一个 `/view` | `el` = 各 `/view` 的 `durationMs` **求和**（真传输秒数），`span` 另存两路相隔 |
 
 - 占位词汇与五段屏完全同一套，**不许自造**：`█/░`（已用 / 等待或边界未知）、`▓`×12（已超该段 p50）、
