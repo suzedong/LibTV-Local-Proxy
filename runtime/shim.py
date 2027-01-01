@@ -1320,15 +1320,52 @@ class Handler(BaseHTTPRequestHandler):
                             "entries": len(merged), "cluster": [_key(u) for u in cluster()]})
         self._reply(200, "OK", [("Content-Type", "application/json")], data)
 
+    def _prompt_roundtrip(self, body: bytes, u: tuple):
+        """POST /prompt 的转发；返回 (status, reason, hdrs, data, u)。
+
+        只有**连接级失败**（OSError：拒绝、重置、超时）才换其余实例重试 —— 那边根本没建成作业，
+        重投不会重复出片。远端一旦回过响应就绝不改道：哪怕是非 200，也可能是「已入队但校验失败」，
+        重投 = 同一张图跑两遍；400 这类业务拒绝同样原样回给主进程。"""
+        first_err = None
+        for idx, target in enumerate((u,) + tuple(x for x in cluster() if _key(x) != _key(u))):
+            try:
+                status, reason, hdrs, data = self._roundtrip(target, body)
+            except http.client.HTTPException as exc:
+                # 连接活着但响应不可解析（对端没应答就断）同样算「未被接受」，可以改道；
+                # 它不是 OSError 子类，漏接会让整条连接 502 给主进程。
+                STATS["upstream_errors"] += 1
+                ev("upstream.error", {"method": "POST", "path": "/prompt", "err": repr(exc),
+                                      "upstream": _key(target)}, "error")
+                first_err = OSError(repr(exc))
+                continue
+            except OSError as exc:
+                STATS["upstream_errors"] += 1
+                ev("upstream.error", {"method": "POST", "path": "/prompt", "err": str(exc),
+                                      "upstream": _key(target)}, "error")
+                first_err = exc
+                continue
+            if idx:
+                ev("prompt.rerouted", {"attempt": idx, "upstream": _key(target), "status": status},
+                   "warn")
+            return status, reason, hdrs, data, target
+        raise first_err
+
     def _proxy(self, body: bytes, u: tuple):
         path = self.path.split("?")[0]
         try:
-            status, reason, hdrs, data = self._roundtrip(u, body)
-        except OSError as exc:
-            STATS["upstream_errors"] += 1
-            ev("upstream.error", {"method": self.command, "path": path, "err": str(exc),
-                                  "upstream": _key(u)}, "error")
-            raise
+            if self.command == "POST" and path == "/prompt":
+                status, reason, hdrs, data, u = self._prompt_roundtrip(body, u)
+            else:
+                status, reason, hdrs, data = self._roundtrip(u, body)
+        except (OSError, http.client.HTTPException) as exc:
+            # HTTPException（如 RemoteDisconnected）同样算「上游没应答」，必须收敛成 502；
+            # 漏接会让异常冒到 handle_one_request，连接无响应直接断给主进程。
+            if path != "/prompt":   # /prompt 的逐实例 upstream.error 已在 _prompt_roundtrip 里记过，别重复计
+                STATS["upstream_errors"] += 1
+                ev("upstream.error", {"method": self.command, "path": path, "err": str(exc),
+                                      "upstream": _key(u)}, "error")
+            self.send_error(502, "Bad Gateway")
+            return
         cls = _path_class(path)
         STATS["requests"] += 1
         STATS["last_path"], STATS["last_status"] = cls, status

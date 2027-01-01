@@ -924,7 +924,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 层 | 现有 | 覆盖 | 缺口 |
 | --- | --- | --- | --- |
 | 协议 | `test_guardian.py` ✅ | bootstrap / attestation（framing、键序、升序、nodes⊇、HMAC） / challenge 空 body+头凭证 / keep-alive socket 钉定 / `qu()` 四闸 / `POST /prompt` 透传 / WS 101 | — |
-| 契约 | `test_history_contract.py` ✅ / `test_upload_contract.py` ✅ / `test_backfill_invariants.py` ✅ / `test_multi_upstream_routing.py` ✅（用例数以运行输出为准） | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名）；§8.6.1 ③ 段的两条只读证据：隧道旁路不改转写字节、一次 recv 连多帧时每类取最后一帧、劈帧与坏字节不抛也不产事件、≥2 s 节流但 `STATS` 计数照常、探针收线原因（`prompt_done`/`no_101`）与并发上限、**探针必须打在跑这张图的那台**（假上游把 `clientId=h3-probe` 单列计数 —— 不分开时「`/ws` 隧道到哪台」的判据会被探针污染成随机值） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
+| 契约 | `test_history_contract.py` ✅ / `test_upload_contract.py` ✅ / `test_backfill_invariants.py` ✅ / `test_multi_upstream_routing.py` ✅（用例数以运行输出为准） | §3.6 产物项恰好三键、`LoadVideo` 类节点同样裁键、合规响应字节不变、幂等、非 JSON 原样透传、真 `remote_history.json` fixture 复检、`outputs` 节点 id ⊆ `{92}∪LoadVideo`；§3.8 裁 `asset.preview_url`、未知顶层键丢弃、`asset` 残缺整体丢弃、真 `upload_raw.json` 复检；§3.7 0600 + nlink==1 + 命名空间目录唯一 + 临时文件不落 `outputs/` 内 + 已回写不重拉 + 404/截断不留半成品且可重试 + 分块读取/fsync + 并发只拉一次；§11.1 亲和（prompt/client/artifact/assets/graphs 五张表 + 重启回读）、选路（空闲优先再显存、不可达跳过、2 s 探测缓存、`fixed` 不探）、`/upload` fan-out 与撞名剔除、裸 `/history` 聚合、`/system_stats` 仍只改 4 字段；§11.6 节点缓存命中跳过 `/object_info`、过期/损坏刷新、指纹隔离与 stale/required 回退、`/prompt` 连接级失败跨实例改道一次（拿到响应即不重投，全挂收敛 502）；§11.2：两个 attempt 同时在飞互不串、八个 handler 并发轮询只落一份成品；§11.1.8 同流同卡（权重签名口径、`queued<=STICKY_MAX_QUEUE` 逃生阀、`/ws` 也认签名）；§8.6.1 ③ 段的两条只读证据：隧道旁路不改转写字节、一次 recv 连多帧时每类取最后一帧、劈帧与坏字节不抛也不产事件、≥2 s 节流但 `STATS` 计数照常、探针收线原因（`prompt_done`/`no_101`）与并发上限、**探针必须打在跑这张图的那台**（假上游把 `clientId=h3-probe` 单列计数 —— 不分开时「`/ws` 隧道到哪台」的判据会被探针污染成随机值） | **远端升级是持续威胁**：0.49.3 的 `/history` 原生带 `outputs[].id`/`metadata`（本轮 #19/#20 各命中一次 `history.normalized{dropped_keys:[id,metadata]}`），正是主进程 `is()` 会拒的形态 → 归一化必须一直在路上；真 fixture 只有一次快照，别当「远端不会变」的证据。无跨进程 e2e（假上游 `ThreadingHTTPServer`），真远端升级只能靠 fixture 复检 |
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次真跑的台账（序号、跨度、产物 sha、回流名）**只登记在 `LibTV-RESEARCH.md` §7**，本行不复制 | **只剩多 attempt 并行在画布路径上做不到**（§11.2）；档位矩阵 lite/full × t2v/i2v/r2v/flf2v × Turbo 已于 2026-12-30 跑齐（§11.10） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
@@ -1158,7 +1158,7 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
 以便归一化并重算 `Content-Length`，守住 keep-alive 与签名连接语义（§3.3）。直接预览的
 `/view` 通用透传尚未改为流式；本次收口的是 history 完成后的**产物回写**内存峰值。
 
-### 11.6 N6 spawn 加速（N6a 已实测收口）与上游韧性 🔶
+### 11.6 N6 spawn 加速（N6a 已实测收口）与上游韧性 ✅
 
 - ✅ **节点名缓存（N6a）**：25.7 s 的 spawn→ready 几乎全在 `/object_info`（1403 节点）。
   `fetch_nodes()` 现在把排序后的节点名原子写入 `local-h3/shim-nodes.json`（0600），
@@ -1182,6 +1182,14 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
   所以「3.0 s → 0.65 s」是这一对的实测差，**不是稳定承诺**，波动来自远端节点表的冷热。
 - 上游不可达：`/prompt` 会 502 → LibTV 侧 `generation-failed`。设计：在 shim 内对**未提交成功**的
   `/prompt` 做跨实例重试（配合 N1 亲和表）；一旦远端接受（拿到 prompt_id）就绝不重试，避免重复出片。
+  ✅ 已实现（2027-01-02，`_prompt_roundtrip`）：判据按「是否拿到响应」划界——连接级失败
+  （OSError / RemoteDisconnected 等 HTTPException：对端没应答，那边根本没建成作业）才换其余实例
+  重投一次；远端只要回过响应（含 400 业务拒绝、非 JSON 垃圾）一律原样回传，绝不改道。
+  逐实例失败记 `upstream.error{path:"/prompt"}`，改道成功记 `prompt.rerouted{attempt,upstream,status}`（warn）；
+  全挂时收敛成 502 回给主进程（不再裸断连接）——顺带修了非 /prompt 路径的同类缺口：以前 HTTPException
+  会冒到 handle_one_request 让连接无响应断开。
+  回归：`test_prompt_connection_failure_reroutes_once`、
+  `test_prompt_never_reroutes_after_a_response`。
 - shim 韧性：每个请求 handler 内 `try/except`，禁止全局退出（`os._exit(0)` 只允许在 stdin EOF 时）；
   崩溃 = `runtime-crashed`，代价是任务作废。
 

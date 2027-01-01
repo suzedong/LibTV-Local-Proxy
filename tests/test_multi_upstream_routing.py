@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,9 +46,11 @@ class _Upstream:
     图里引用的输入素材自己没有就回 400，让「选到没素材的实例」变成可断言的失败。
     """
 
-    def __init__(self, name: str, vram_free: int, pending: int = 0, rename_upload: bool = False):
+    def __init__(self, name: str, vram_free: int, pending: int = 0, rename_upload: bool = False,
+                 reject_prompt: bool = False):
         self.name, self.vram_free, self.pending, self.rename_upload = name, vram_free, pending, rename_upload
         self.object_info_unavailable = False
+        self.reject_prompt = reject_prompt   # /prompt 直接掐断连接 = 该实例根本没建成作业
         self.hits = collections.Counter()
         self.graphs = []
         self.uploads, self.history, self.artifacts = set(), {}, {}
@@ -109,6 +112,19 @@ class _Upstream:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(n) if n else b""
                 if p.path == "/prompt":
+                    if outer.reject_prompt:
+                        # 外层 do_POST 已读完 body；close_connection=True 让 finish() 发 EOF 关连接，
+                        # 对端拿到干净的 RemoteDisconnected（= 该实例没建成作业）。
+                        self.close_connection = True
+                        return
+                    if getattr(outer, "prompt_body", None) is not None:
+                        raw = outer.prompt_body      # 非 JSON 响应：同样算「已应答」，不许重投
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
                     obj = json.loads(body.decode("utf-8"))
                     need = {v for node in (obj.get("prompt") or {}).values()
                             if node.get("class_type") in ("LoadImage", "LoadVideo", "LoadAudio")
@@ -167,17 +183,59 @@ def multipart(filename: str, blob: bytes = b"png") -> tuple:
     return body, f"multipart/form-data; boundary={bd}"
 
 
+def _fast_roundtrip(self, u, body: bytes):
+    """替掉生产 _roundtrip：只把超时从 300 s 压到 10 s，剥签名头等语义原样保留。"""
+    conn = http.client.HTTPConnection(u[0], u[1], timeout=10)
+    try:
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in shim.SIGNED_HEADERS
+                   and k.lower() not in ("host", "connection", "upgrade")}
+        conn.request(self.command, self.path, body=body or None, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.reason, resp.getheaders(), resp.read()
+    finally:
+        conn.close()
+
+
+def _raise_roundtrip(self, u, body: bytes):
+    """假上游 close 之后，生产 http.client 看到的是干净的 RemoteDisconnected（不是 OSError），
+    且发生在读响应阶段 —— 这里按 (host, port) 精确命中 reject_prompt 的那台才抛。"""
+    for up in _RAISE_TARGETS.get("ups", ()):
+        if (up.host, up.port) == tuple(u):
+            up.hits["/prompt"] += 1   # 真上游会先收到请求再挂；计数让「重投几次」可断言
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+    return _fast_roundtrip(self, u, body)
+
+
+_RAISE_TARGETS: dict = {}
+
+
+def _raiser(ups):
+    """reject_prompt 用例专用：只掐指定实例，其余走 _fast_roundtrip 正常应答。"""
+    def rt(self, u, body):
+        return _raise_roundtrip(self, u, body)
+    return rt
+
+
 class _Case:
     """三个假上游 + 在进程内起一份真 shim.Handler；退出即还原 shim 全局。"""
 
-    def __init__(self, ups, policy: str = "vram_free", extra=()):
+    def __init__(self, ups, policy: str = "vram_free", extra=(), capture_events: bool = False,
+                 roundtrip=None):
         self.ups = ups
+        self.events: list[dict] = []
+        self.real_ev = shim.ev
+        if capture_events:
+            shim.ev = lambda msg, data=None, lvl="info": self.events.append(
+                {"msg": msg, "data": data or {}, "lvl": lvl})
         self.root = tempfile.mkdtemp(prefix="h3-route-")
+        _RAISE_TARGETS["ups"] = []   # 默认不掐任何实例
         self.outputs = os.path.join(self.root, "outputs")
         os.makedirs(self.outputs, mode=0o700)
         self.saved = (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, tuple(shim.EXTRA_UPSTREAMS),
                       shim.UPSTREAM_POLICY, shim.ROUTE_FILE, shim.NODES_FILE, shim.OUTPUTS_DIR,
-                      shim.BACKFILLED, shim.H3_DEBUG_DIR, dict(shim.STATE), dict(shim._PROBE))
+                      shim.BACKFILLED, shim.H3_DEBUG_DIR, dict(shim.STATE), dict(shim._PROBE),
+                      getattr(shim.Handler, "_roundtrip", None))
         shim.UPSTREAM_HOST, shim.UPSTREAM_PORT = ups[0].host, ups[0].port
         shim.EXTRA_UPSTREAMS = [(u.host, u.port) for u in ups[1:]] + list(extra)
         shim.UPSTREAM_POLICY = policy
@@ -190,17 +248,24 @@ class _Case:
         shim.STATE.update({"prompts": {}, "clients": {}, "artifacts": {}, "assets": {},
                            "graphs": {}, "last_sig": "", "backfilled": []})
         shim._PROBE.update({"ts": 0.0, "data": {}})
+        # upstream.error 计数在多个用例间会累积，捕获事件时清零保证断言只看本用例
+        shim.STATS["upstream_errors"] = 0
+        # 生产 _roundtrip 对上游有 300 s 超时；测试里慢/挂死的假上游不能真等那么久。
+        # reject_prompt 用例还要把「假上游 close」翻译成生产会看到的 RemoteDisconnected，
+        # 否则 BaseHTTPRequestHandler 会把它吞成 ConnectionResetError 冒到 accept 循环。
+        shim.Handler._roundtrip = roundtrip or _fast_roundtrip
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), shim.Handler)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
     # --- 打请求 -------------------------------------------------------
-    def _io(self, method: str, path: str, data: bytes = None, ctype: str = "application/json"):
+    def _io(self, method: str, path: str, data: bytes = None, ctype: str = "application/json",
+           timeout: float = 20.0):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", ctype)
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
@@ -240,11 +305,16 @@ class _Case:
         s.close()
 
     def close(self):
+        shim.ev = self.real_ev
+        (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, extra, shim.UPSTREAM_POLICY,
+         shim.ROUTE_FILE, shim.NODES_FILE, shim.OUTPUTS_DIR,
+         shim.BACKFILLED, shim.H3_DEBUG_DIR, state, probe, roundtrip) = self.saved
+        shim.Handler._roundtrip = roundtrip
         self.srv.shutdown()
         self.srv.server_close()
         (shim.UPSTREAM_HOST, shim.UPSTREAM_PORT, extra, shim.UPSTREAM_POLICY,
          shim.ROUTE_FILE, shim.NODES_FILE, shim.OUTPUTS_DIR, shim.BACKFILLED,
-         shim.H3_DEBUG_DIR, state, probe) = self.saved
+         shim.H3_DEBUG_DIR, state, probe, _rt) = self.saved
         shim.EXTRA_UPSTREAMS = list(extra)
         shim.STATE.update(state)
         shim._PROBE.update(probe)
@@ -252,12 +322,13 @@ class _Case:
             u.close()
 
 
-def with_case(fn, policy: str = "vram_free", extra=()):
+def with_case(fn, policy: str = "vram_free", extra=(), capture_events: bool = False,
+              roundtrip=None):
     # A 忙（2 个排队）；B 闲但只剩 4 GB；C 闲且最松 → vram_free 应当选 C
     ups = [_Upstream("A", vram_free=22 * 1024 ** 3, pending=2),
            _Upstream("B", vram_free=4 * 1024 ** 3),
            _Upstream("C", vram_free=20 * 1024 ** 3)]
-    c = _Case(ups, policy, extra)
+    c = _Case(ups, policy, extra, capture_events, roundtrip)
     try:
         fn(c, ups)
     finally:
@@ -911,6 +982,63 @@ def test_progress_probe_bounds_concurrency_and_reports_a_failed_handshake():
             shim._probes.clear()
         assert [e["msg"] for e in c2.events] == ["ws.probe_skipped"]
         assert c2.events[0]["lvl"] == "warn", "探针漏了要看得见，但同样不能碰转发路径"
+
+
+def test_prompt_connection_failure_reroutes_once():
+    # N6：首选实例 /prompt 直接掐断连接（远端没建成作业）→ 换下一台重投，主进程看到成功。
+    def body(c, ups):
+        # 先打一次 /queue 让选路稳定（首轮 system_stats 探测本身也会吃掉一次连接失败），
+        # 本用例断言的是「提交时的改道」，不是预热阶段的抖动。
+        c.get("/queue")
+        ups[2].reject_prompt = True          # vram_free 会先选 C
+        _RAISE_TARGETS["ups"] = [u for u in ups if u.reject_prompt]
+        status, pid = c.submit("cli-reroute")
+        assert status == 200 and pid, (status, pid)
+        hits = [u.hits.get("/prompt", 0) for u in ups]
+        assert sum(hits) == 2 and max(hits) == 1, f"改道一次、不重复投: {hits}"
+        routed = [e for e in c.events if e["msg"] == "prompt.rerouted"]
+        assert len(routed) == 1 and routed[0]["lvl"] == "warn", routed
+        errs = [e for e in c.events if e["msg"] == "upstream.error"]
+        assert all(e["data"]["path"] == "/prompt" for e in errs), errs
+        assert shim.STATS["upstream_errors"] >= 1
+
+    def body_all_down(c, ups):
+        for u in ups:
+            u.reject_prompt = True
+        _RAISE_TARGETS["ups"] = list(ups)
+        # 三台全挂 → shim 收敛成 502。生产 http.client 读不到应答就是 RemoteDisconnected，
+        # 假上游的 close 会被 BaseHTTPRequestHandler 吞成别的异常，所以这里也 mock 掉。
+        st, data = c._io("POST", "/prompt", json.dumps(graph("cli-down")).encode(), timeout=40)
+        assert st == 502, (st, data[:80])
+        assert not any(e["msg"] == "prompt.rerouted" for e in c.events), \
+            "全部失败时不该有改道成功的事件"
+        errs = [e for e in c.events if e["msg"] == "upstream.error"]
+        assert len([e for e in errs if e["data"]["path"] == "/prompt"]) == 3, errs
+
+    with_case(body, capture_events=True, roundtrip=_raise_roundtrip)
+    with_case(body_all_down, capture_events=True, roundtrip=_raise_roundtrip)
+
+
+def test_prompt_never_reroutes_after_a_response():
+    # 远端只要回过响应就可能已入队（如校验前已建 prompt），重投 = 重复出片 → 一律原样回传。
+    def body_400(c, ups):
+        # 图里引用未上传的素材 → 假上游业务拒绝 400（已应答，绝不重投）
+        status, data = c._io("POST", "/prompt",
+                             json.dumps(graph("cli-400", image="ghost.png")).encode())
+        assert status == 400, (status, data[:80])
+        hits = [u.hits.get("/prompt", 0) for u in ups]
+        assert sum(hits) == 1 and max(hits) == 1, f"400 不得跨实例重试: {hits}"
+        assert not any(e["msg"] in ("prompt.rerouted", "upstream.error") for e in c.events)
+
+    def body_garbage(c, ups):
+        ups[2].prompt_body = b"<html>502 bad gateway</html>"   # 非 JSON 也算「已应答」
+        status, data = c._io("POST", "/prompt", json.dumps(graph("cli-garbage")).encode())
+        assert status == 200 and data == ups[2].prompt_body, (status, data[:60])
+        hits = [u.hits.get("/prompt", 0) for u in ups]
+        assert sum(hits) == 1, f"不可解析响应同样不得重投: {hits}"
+
+    with_case(body_400, capture_events=True)
+    with_case(body_garbage, capture_events=True)
 
 
 if __name__ == "__main__":
