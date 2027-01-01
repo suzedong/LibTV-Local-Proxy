@@ -66,7 +66,10 @@
 <p>③ 超时<b>不因</b>「p90×1.5」直接判 ERR：两侧失败码（<code>SEG_FAIL_CODES</code> / <code>MAIN_FAIL_CODES</code>）优先于一切，
 过了同类 p90 只到 WARN；ERR 留给「我方 runtime 失联」（shim 心跳 &gt; 3 个周期）这类能指责任方的判据。</p>
 <p>④ 条形口径与原型一致：12 格 = 该段 p50 刻度，到 p50 满格（<code>█</code>），超过 p50 整条转 <code>▓</code>，
-再超同类 p90 转 WARN —— 不是完成度。① 段没有起点时画 <code>─</code>（复用已在跑的 runtime），不假装 0 秒。</p></div>
+再超同类 p90 转 WARN —— 不是完成度。① 段没有起点时画 <code>─</code>（复用已在跑的 runtime），不假装 0 秒。</p>
+<p>⑤ 实现比原型多一个写操作热键：<code>u</code> 切内外网上游档案（lan ⇄ wan，同一批 4090 的局域网口 / 公网口），
+「远端 …」那一行的标题会显出当前档案与实际 host；判据与 <code>ctl.py upstream set</code> 同一份
+<code>upstream_switch()</code>，有 running 或 sidecar 钉死时直接拒绝。其余按键语义不变。</p></div>
 
 <div class="tabs" id="tabs"></div>
 <div class="ctl" id="ctl"></div>
