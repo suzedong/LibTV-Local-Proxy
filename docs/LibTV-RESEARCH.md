@@ -1017,3 +1017,12 @@ JSON 从偏移 16 起、数据基址 `base = 8 + uint32@4`（首次按 8/12 猜�
 9. #25 前的 1.1.22 升级中，更新器先在 13:05 `staging-failed`，后于 14:23 以 `update-install` 正常退出并把 `/Applications` 升到 1.1.22；实测 `/tmp/LibTV-P.app` 的补丁 asar 未被覆盖。新版主 chunk 改名为 `model-license-consent-store-BfLebLoa.js` / `local-h3-startup-dependencies-C6dzYXlj.js`；Web 门禁的 `nM` 已变成仅 `win32`，macOS 允许列表是 `nP`，不能只认旧 NEW 文本。
 10. 首页的项目卡片**点不开**：卡片是 React 鼠标事件，AX 只暴露 `AXShowMenu` / `AXScrollToVisible`，没有 `AXPress`；System Events 的 `click at {x,y}`（含双击）与侧栏 `pop up button` 的 `AXPress` 都不产生跳转。⇒ 画布必须由人点开（`ctl generate` 的前置条件），别再花时间试坐标点击；`pick_composers` 找不到「输入 @ 引用节点」就是首页态，不是工具坏了。
 11. `ctl down --shim` 顺手把通路 2 的 LaunchAgent 也 `bootout` 了（8188/8189/8190 一起释放）。重载 shim 之后要 `launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.libtv.h3-proxy.plist` 恢复常驻；只跑 `ctl up` 会让端口在听但服务仍是 booted-out 状态，重启机器就丢。
+
+### 公网口只认自己的 Host（2027-01-02 实测）
+
+切 `wan` 档案后通路 2 的裸转发器（原样透传 `Host: 127.0.0.1:8188`）被公网口直接复位：
+`curl -H 'Host: 127.0.0.1:8188' http://121.17.49.99:8000/system_stats` → `Recv failure: Connection reset by peer`；
+同一时刻 `Host: 10.203.3.52:8000` 或默认 Host 都是 200（两口同一台机器，局域网口不挑）。
+是 Design 内置 agent 在补「深灰背景人像」时先就地改了 `local-h3/proxy/proxy.py` 并重启通路 2；
+我方按仓库风格回写 `runtime/proxy.py`（`rewrite_request` + pump 首包缓冲）并 `ctl.py install-service --force` 收口。
+契约见 LibTV-DESIGN D10，测试锁在 `tests/test_proxy.py`。

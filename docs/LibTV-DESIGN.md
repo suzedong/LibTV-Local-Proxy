@@ -409,6 +409,13 @@ LibTV 读到 completed 就会去受管目录取文件，回写晚一步即 404�
 comfy-cli 的 `models` 族硬编码 `127.0.0.1:8188`，与托管环境的随机端口不可统一；
 纯 TCP 转发器（HTTP+WS 通吃）零协议耦合，作为独立进程更稳。**否决合并。**
 
+**Host 重写契约**：公网口（wan 档案）只认自己的 Host —— 实测 `Host: 127.0.0.1:8188`
+被直接 `Connection reset by peer`（局域网口不挑，两口是同一台机器）。裸转发器原样透传
+Host 在 wan 下会把 8188/8189/8190 全打死，所以 `proxy.py` 对上行首包做一次
+`rewrite_request()`：`Host` 换成目标 `host:port`；非 WebSocket 请求补
+`Connection: close`（pump 只重写首包，keep-alive 复用的后续请求会带原始 Host 出去）；
+WebSocket 升级请求保持长连；下游回包原样透传。测试锁在 `tests/test_proxy.py`。
+
 ### D11 提交层不自研，直接用 comfy-mcp 的 35 个工具
 
 一套自研提交器要做的事（提交 / 轮询 / 取产物 / 占位符 / 种子 / 校验）在 comfy-mcp 里逐项有等价物，
