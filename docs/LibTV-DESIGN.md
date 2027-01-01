@@ -159,7 +159,7 @@ workflow JSON 两源：
 
 画布选择器里没有的远端能力（图像族编辑/外扩/抠图、音乐与音效、抽帧、视频续接、controlnet）只能经通路 2 提交。
 **长期判据**：远端 `/object_info` 里有节点 ≠ 能跑，必须先确认权重实装
-（`search_models`/`check_models` 经 8188，或直接读 loader 的可选文件名），再提交。
+（`search_models` 经 8188，或直接读 loader 的可选文件名），再提交。
 
 ---
 
@@ -430,7 +430,7 @@ WebSocket 升级请求保持长连；下游回包原样透传。测试锁在 `te
 | 提交前校验 | `validate_workflow` |
 | 链路来源 | `search_templates` / `get_template` / `fetch_template`（内置 ≈558 条） |
 | 远端有什么节点 | `discover` / `search_nodes` / `get_node` / `nodes_*` |
-| 权重 | `search_models` / `download_model` / `check_models`（走 8188 → `proxy.py`） |
+| 权重 | `search_models` / `download_model`（走 8188 → `proxy.py`） |
 
 **否决自研第二套提交器**：它与插件共用同一 comfy-cli 引擎，重复实现只会与插件漂移，而 LibTV 升级插件时自研层不会同步。
 **代价**：只有两件事没有直接等价物——seed 随机化（用 `vary_workflow` 近似）
@@ -928,7 +928,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 | 门禁 | `verify_patch.py` ✅ + `build.sh` ✅ + `ctl.py doctor` ✅（只读体检，`exit 0`） + `ctl build/up/launch/down/rollback` ✅（写操作，§8.6 五条断言，`build --deploy` / `launch` 已真跑） | 11 处锚点 × 多目标漂移判定、chunk 改名、运行时 shim 漂移、基线 diff、一条命令重放并复检、补丁副本动态发现与「产物≠在跑的副本」判定、running 任务闸门 | 冒烟已真跑通过（下格），判定已落成 `ctl smoke` 断言（见下 2）——但**触发也已脚本化**（`ctl generate`，见下 3）：`ctl smoke` 自己仍不驱动 GUI |
 | 生成 | 真 app 手工 ✅ + 经 `ctl build --deploy` → `ctl launch` → 真点 GUI 的新部署体冒烟 ✅ | t2v / i2v / r2v / flf2v 各 ×1 `succeeded`+delivered（§4）。**每次真跑的判据**（缺一不可）：事件链九环齐全（`start(host_spawned)→bootstrap→nodes.fetched→attestation.built→attestation.sent(fd3)→prompt.submitted→history.normalized→output.backfilled→heartbeat`）、产物 0600 / `nlink==1` / 命名空间目录内唯一 / `video_00001_.mp4` 合规且 sha 与 `output.backfilled` 一致、成片以同字节回流项目 `resources/`、`explain` 与 `doctor` 均 `exit 0`。最近一次真跑的台账（序号、跨度、产物 sha、回流名）**只登记在 `LibTV-RESEARCH.md` §7**，本行不复制 | **只剩多 attempt 并行在画布路径上做不到**（§11.2）；档位矩阵 lite/full × t2v/i2v/r2v/flf2v × Turbo 已于 2026-12-30 跑齐（§11.10） |
 | 生成的触发 | `ctl generate`（AppleScript 走辅助功能）✅ 实测 2026-12-28 | 枚举画布窗口 → 描述含「输入 @ 引用节点」的输入框 + 右下「发送」几何配对 → 聚焦 → **剪贴板粘贴**提示词 → `key code 36`（Return）；闸：提示词含 `GENERATE_TOKEN`、无 running 任务、有在跑的补丁副本、class+坐标二次校验、粘贴后读回、贴完「发送」必须由灰变亮；提交后按台账 `ordinal` 认新 attempt 并追到终态 | 只读 GUI 的可见状态，不判产物内容（那是 smoke）；没给辅助功能授权就整条不可用；节点参数（i2v/r2v/flf2v 的参考素材）仍靠画布已有状态 |
-| 通路 2 | 真 app 手工 ✅ | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；`search_models` 经 8188 | 无脚本化；`models` 族缺席 `proxy.py` 时的失败形态未固化 |
+| 通路 2 | 真 app 手工 ✅ + 引擎直跑冒烟 ✅（2027-01-02） | `run_workflow`→`watch_job`→`fetch_outputs` ×3 completed；models 族经 8188 真跑：成功基线 `exit 0` + `envelope ok:true`（`data.url=http://127.0.0.1:8188/models`、43 文件夹）；`proxy.py` 未起时三个子命令真跑（隔离 HOME，见 §11.9）：`list-folders`/`list-folder` → `exit 1` + `envelope ok:false` + `error.code=server_not_running` + `message="failed to fetch http://127.0.0.1:8188/models[/<folder>]: <urlopen error [Errno 61] Connection refused>"` + `hint="check \`--where\` and network connectivity"`；`search` 同码但 `message="models search failed: …"`、`hint="check connectivity / auth"`。MCP 层接住该 envelope 抛 `ComfyCliError(code="server_not_running")`（`_unwrap_envelope`），agent 可见。models 族无 `--host/--port`，无旁路 | — |
 | 观察层 | `test_ctl_observability.py` ✅（用例数以运行输出为准） | §8.6 刷新语义：锚点缓存按内容指纹（指纹变必须现跑、`force`/`--no-cache` 旁路、`verify_patch` 错误态**不**写缓存）；日志游标必须与「此刻冷读」及改动前那套实现**逐事件相等**（含无换行结尾的半行不解析、小窗口 seek 边界、窗口恰好等于文件大小时首行要留、`os.replace` 换 inode / 截断 / 删除都退回冷读）；`--since` 窗口 × 三源 × `main` 白名单逐组相等；体检缓存 TTL 命中不重跑、`force` 现跑、返回的列表不与缓存共享对象；远端失败退避 + 成功 TTL（窗口内 0 次调用、`force`/旁路绕过）；冷半屏按 TTL 复用而台账每 tick 现读；一屏每文件只扫一次（无新增 = 0 字节）。§8.6.1 五段视图：已交付 attempt 的逐段跨度与台账一致（⑤ 的边界取 `deliveredAtMs`，全程 = 台账跨度）、同类 cohort 现算 p50/p90（不是写死常量）、③ 段四类互斥话术且**只有本地轮询时不许说「远端在跑」**、失败码优先于活性（两侧都算）、① 没有起点时画空洞而非 0 秒、噪声折叠只折轮询不折证据（`prompt.submitted` / `remote.progress` 必须留下） | `--follow` 是另一套 offset 循环，不经游标；真轮转是 LibTV 自己的编号改名，测试只覆盖 `os.replace` 换 inode；③ 段的「远端到底推不推 `progress` 帧」只在真跑时才能证实（见下缺口） |
 | 生成的单测 | `test_generate.py` ✅（用例数以运行输出为准） | `ctl generate` 的提交对配对（几何 + 文本）、`discover_composers()` 的枚举窗口重试与**每轮重试前的台账 `ordinal` 闸**（已前进 → Refused，不再点一次）、慢枚举（`entire contents` 回退）只给前 30 s 预算、`--tab` 标签定位排掉「关闭 X」「新建项目」并走 CGEvent 真点击、剪贴板保存/还原、`--dry-run` 计划与拒绝文案 | 不驱动真 GUI（真按钮链路只在真跑时验证，判定归 `ctl smoke`）；辅助功能授权本身不可测 |
 
@@ -1008,7 +1008,9 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 
 已补齐的三项（§3.6/§3.7/§3.8 三条最脆契约）用 `/tmp/h3_probe/` 的真 fixture 复检；fixture 不存在时自动跳过合成用例仍全跑。
 
-**这张表里唯一还没做的**：通路 2 冒烟 —— `proxy.py` 未起时 `check_models` 的失败形态固化。
+原「这张表里唯一还没做的」通路 2 冒烟 ✅ 已收口（2027-01-02，见 §9 表「通路 2」行与 §11.9：
+`proxy.py` 未起时 models 族三个子命令的真跑失败形态已固化；注意 models 族的实际工具是
+`search_models`/`download_model`，0.2.0 没有 `check_models`/`install_models` 工具——早期判读笔误）。
 
 ---
 
@@ -1224,7 +1226,8 @@ history 落盘改为 `history-<prompt_id>.json`：URL 中的 prompt_id 先做文
 直接 import `shim` 的 `_normalize_history` / `_normalize_upload` / `_backfill_outputs`；`tests/` 里用 `sys.path`
 引导到 `../runtime`，跑法 `python3 tests/test_x.py`，无需 pytest）。守的是 §3.6/§3.7/§3.8 三条最脆的契约——都是「远端多一个键就把整条链路打挂」的形态。
 产物回写用假上游（`ThreadingHTTPServer`）驱动，同时断言「被请求次数」，因此幂等与不重拉也是可证伪的。
-剩余缺口：通路 2 冒烟（`ctl smoke` 只覆盖通路 1 的生成链）；多实例与并发回归已由
+剩余缺口已清零：通路 2 冒烟于 2027-01-02 真跑收口（`ctl smoke` 仍只覆盖通路 1 的生成链，
+通路 2 的 models 族失败形态见 §9 表）；多实例与并发回归已由
 `test_multi_upstream_routing.py` 覆盖（§11.1、§11.2、§11.6）。
 
 ### 11.10 N10 full 四格跑齐（t2v×Turbo #28、t2v×standard #29/#30、r2v×standard #31、r2v×Turbo #32）✅

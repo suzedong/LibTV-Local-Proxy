@@ -81,7 +81,7 @@ LibTV 画布 → canda agent → mcp__public_comfyui_comfy_local__*（35 个工�
 | 工作流槽位 | `list_workflow_slots`、`set_workflow_slot`、`vary_workflow`、`validate_workflow` | `comfy workflow slots/preset` |
 | 模板库 | `search_templates`（**内置 558 条官方模板**）、`get_template`、`fetch_template`(=`templates fetch --out`) | `comfy templates …` |
 | 节点/发现 | `discover`、`list_nodes`、`search_nodes`、`get_node`、`nodes_inputs/outputs/config/details`、`nodes_deps_on`、`nodes_deped_by`、`detect_runtime`、`get_features`、`get_version`、`deps_parse/scan` | 本地安装扫描 |
-| 模型 | `search_models`、`download_model`、`install_models`、`check_models` | `comfy models …` → **硬编码 `127.0.0.1:8188`，必须靠 `proxy.py` 转发** |
+| 模型 | `search_models`、`download_model`（2027-01-02 复核：0.2.0 恰好 35 个 `@mcp.tool()`，早期判读的 `install_models`/`check_models` 不存在，是笔误） | `comfy models …` → **硬编码 `127.0.0.1:8188`，必须靠 `proxy.py` 转发** |
 | 实例/工作区 | `server_info`、`which`、`get_queue`、`get_logs`、`launch_comfyui`、`stop_comfyui`、`restart_comfyui`、`select_workspace`(Canda 补丁) | `comfy --where local …` |
 
 - **实测调用统计**（两个在用项目的 `session.jsonl`）：
@@ -1026,3 +1026,49 @@ JSON 从偏移 16 起、数据基址 `base = 8 + uint32@4`（首次按 8/12 猜�
 是 Design 内置 agent 在补「深灰背景人像」时先就地改了 `local-h3/proxy/proxy.py` 并重启通路 2；
 我方按仓库风格回写 `runtime/proxy.py`（`rewrite_request` + pump 首包缓冲）并 `ctl.py install-service --force` 收口。
 契约见 LibTV-DESIGN D10，测试锁在 `tests/test_proxy.py`。
+
+### 通路 2 冒烟：models 族失败形态真跑（2027-01-02，§9 表最后缺口收口）
+
+目的：固化「`proxy.py` 未起时 models 族是什么失败形态」，给 doctor/explain 的失效表一个可引用的真实样例。
+models 族无 `--host/--port`（`resolve_target(where=...)` 只收 `--where`），无法旁路 8188，
+必须真停 proxy 抓——已获用户授权（方案 A）。
+
+**取证环境**（全部隔离，不碰生产插件状态）：`canda/plugins/cache/public/comfyui/0.2.0/` 是只读 bundle，
+`bin/server.py` 运行时才解包 `runtime/comfy-local-mcp-0.2.0.zip` → `source`、`runtime/vendor-py313.zip` → `vendor`。
+引擎是 Mach-O 单文件 `engine/comfy`（1.6 MB，comfy-cli 1.12.0），跑它要三个环境变量，缺一不可：
+`CANDA_PRODUCT_PYTHON` 指向 hub 的 python3.12（**本机 3.9 跑不了**——vendor 的 urllib3 用 `bytes | str` 语法，
+直跑报 `TypeError: unsupported operand type(s) for |`）、`PYTHONPATH=<vendor 解包目录>`（缺了报
+`No module named comfy_cli`）、`HOME` 重定向到 /tmp 隔离目录（缺了会读写生产 comfy-cli 状态；
+重定向后 `COMFY_BIN` 里的 `$HOME/...` 会失效，必须写 `/Users/szd/...` 绝对路径）。
+另设 `DO_NOT_TRACK=1` 关遥测。解包副本在 `/tmp/canda-comfy-smoke.kLxq/`（路径记在 `/tmp/canda_comfy_smoke_dir.txt`）。
+
+顺手复核工具表：0.2.0 恰好 35 个 `@mcp.tool()`，models 族只有 `search_models`（query/folder/双空三模式 →
+`comfy models search --text` / `list-folder` / `list-folders`）与 `download_model`（走的是**单数** `comfy model download`）。
+早期判读写进 RESEARCH §2 工具表的 `install_models`/`check_models` 不存在，已当笔误改正。
+
+**真跑序列**（生产同形态命令 `"$COMFY_BIN" --json --where local models <子命令>`）：
+
+1. 成功基线（proxy 在跑 pid 83647，`exit 0`）：
+   `{"schema":"envelope/1","type":"envelope","ok":true,"command":"models list-folders","version":"1.12.0",
+     "data":{"mode":"local","url":"http://127.0.0.1:8188/models","count":43,"folders":[…]}}` ——
+   wan 档案下经 8188→121.17.49.99:8000 拿到远端真实 `/models`。
+2. `python3 ctl.py down`（bootout 服务 + 杀 proxy，8188/8189/8190 释放；主进程/design 线不受影响，
+   当时 0 running）。三个子命令全部失败，形态一致（`exit 1`）：
+   `{"schema":"envelope/1","type":"envelope","ok":false,"command":"models",…,
+     "error":{"code":"server_not_running",
+       "message":"failed to fetch http://127.0.0.1:8188/models: <urlopen error [Errno 61] Connection refused>",
+       "hint":"check `--where` and network connectivity","details":null}}`
+   - `list-folder loras`：同码同 hint，URL 变为 `…/models/loras`；
+   - `search --text test`：**hint 不同**（`"check connectivity / auth"`），message 前缀 `models search failed:`；
+   - 对比源码（`command/models/search.py`）：HTTPError 分支才带 `details={status,body[:1000]}` 且 hint 是
+     `run \`comfy launch\` to start a local server`——本次是连接级失败（URLError→OSError Errno 61），
+     走的是无 details 的另一分支。即失败形态有两类：**连接拒绝（Errno 61，proxy 未起）** 与
+     **HTTP 非 2xx（details 带 status/body）**，两者同码 `server_not_running` 但 message/hint/details 可区分。
+3. 恢复 `python3 ctl.py start --no-app --once`：检测「plist 在但未加载」自动重新 bootstrap，
+   pid 87497、三端口在听 → wan 上游；成功基线复验 `ok=True count=43`；`ctl.py doctor` 0 ERR。
+   （比 §7 记的手工 bootstrap 干净：`do_start` 里就有这一分支，别再手工敲 launchctl。）
+4. MCP 层行为（源码判读，未另起 MCP server 验证）：`_run_comfy` → `_unwrap_envelope` 对
+   `ok:false` 的 envelope 抛 `ComfyCliError`，message 含 `[server_not_running]:` + hint，
+   code 透传给 agent —— 即 proxy 未起时 agent 拿到的是**结构化失败**而非挂起/超时。
+
+结论已回填 `LibTV-DESIGN.md` §9 表「通路 2」行（缺口清零）与 §11.9（剩余缺口清零）。
