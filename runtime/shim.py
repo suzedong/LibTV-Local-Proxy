@@ -10,7 +10,8 @@ LibTV local-H3 Guardian shim.
   5. 其余请求（含 /ws WebSocket 隧道）原样转发；X-LibTV-H3-* 签名头对上游剥离
   6. /history 响应前把远端产物回写到 --output-directory，主进程只认受管目录里的本地文件
 
-上游端口不能靠环境变量指定（主进程 spawn 时会清洗环境），改读 local-h3/shim-upstream.json。
+上游端口不能靠环境变量指定（主进程 spawn 时会清洗环境），改读 local-h3/shim-upstream.json；
+内外网（局域网口 / 公网口）档案读 local-h3/upstream-profile.json，由 `ctl upstream` 写。
 
 协议细节全部来自 app.asar 逆向（见 RESEARCH.md §4.6）。
 """
@@ -41,7 +42,16 @@ UPSTREAM_CONFIG = os.path.expanduser("~/Library/Application Support/LibTV/local-
 EXTRA_UPSTREAMS = []            # [(host, port), …]
 UPSTREAM_POLICY = "vram_free"   # vram_free | fixed（fixed = 只用主选，不探测）
 # 生产 spawn 既没有 sidecar 也没有环境变量（主进程清洗环境），靠内置集群把三张 4090 都用起来
-DEFAULT_CLUSTER = [("10.203.3.52", p) for p in (8000, 8001, 8002)]
+DEFAULT_PORTS = (8000, 8001, 8002)
+DEFAULT_CLUSTER = [("10.203.3.52", p) for p in DEFAULT_PORTS]
+# 内外网档案：同一批 4090 在局域网口与公网口上是同一实例（DESIGN §8.3），换口只是换 host。
+# 档案是三条线共用的唯一事实源 —— proxy.py 与 design_proxy.py 都 import shim，读同一份，
+# 否则「切了外网」会出现通路 1 走公网、通路 2 还在局域网的半刀切状态。
+PROFILE_CONFIG = os.environ.get("H3_UPSTREAM_PROFILE_FILE") or os.path.join(
+    os.path.dirname(UPSTREAM_CONFIG), "upstream-profile.json")
+UPSTREAM_PROFILES = {"lan": "10.203.3.52", "wan": "121.17.49.99"}
+DEFAULT_PROFILE = "lan"          # 公网口 = 无认证 ComfyUI 直接暴露，默认必须留在局域网
+UPSTREAM_PROFILE = DEFAULT_PROFILE   # 启动时解析出的档案名，只为事件与 ctl 展示用
 # 亲和表 + BACKFILLED 的落盘处（§11.1/§11.2）：shim 重启后仍能取到产物。
 # 测试用 H3_ROUTE_FILE 指到临时目录，别把回归状态写进受管目录。
 ROUTE_FILE = os.environ.get("H3_ROUTE_FILE") or os.path.join(
@@ -345,6 +355,52 @@ SIGNED_HEADERS = {
 }
 
 
+def read_upstream_profile(path: str = "") -> tuple[str, list[tuple[str, int]]]:
+    """内外网档案 → (档案名, [(host, port), …])。
+
+    缺档案 = 内置局域网口；读坏或字段不认识也按内置走（上游地址不能把运行体拖死），
+    但要发事件 —— 否则「按了按钮没生效」只能靠人盯进程。
+    形状：{"version":1,"profile":"wan","hosts":{"lan":…,"wan":…},"ports":[8000,8001,8002]}
+    """
+    path = path or PROFILE_CONFIG
+    hosts, ports = dict(UPSTREAM_PROFILES), list(DEFAULT_PORTS)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+    except Exception as exc:                                       # noqa: BLE001
+        ev("upstream_profile.error", {"path": path, "err": str(exc)}, "warn")
+        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+    if not isinstance(cfg, dict):
+        ev("upstream_profile.error", {"path": path, "err": "顶层必须是对象"}, "warn")
+        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+    raw_hosts = cfg.get("hosts")
+    if isinstance(raw_hosts, dict):
+        for k, v in raw_hosts.items():
+            if isinstance(v, str) and v:
+                hosts[str(k)] = v
+    raw_ports = cfg.get("ports")
+    if isinstance(raw_ports, list) and raw_ports:
+        try:
+            ports = [int(p) for p in raw_ports]
+        except (TypeError, ValueError):
+            ev("upstream_profile.error", {"path": path, "field": "ports",
+                                          "err": "必须是 host:port 里的整数端口"}, "warn")
+    name = str(cfg.get("profile") or DEFAULT_PROFILE)
+    if name not in hosts:
+        ev("upstream_profile.error", {"path": path, "field": "profile",
+                                      "err": f"{name} 不在 hosts（可用：{'/'.join(sorted(hosts))}）"},
+           "warn")
+        name = DEFAULT_PROFILE
+    return name, [(hosts[name], p) for p in ports]
+
+
+def upstream_cluster() -> tuple[str, list[tuple[str, int]]]:
+    """三条线统一的上游集群：档案名 + [(host, port), …]（显式 --upstream 的一方自己覆盖）。"""
+    return read_upstream_profile()
+
+
 def _apply_upstream_config():
     """上游集合：sidecar > 环境变量 > 内置集群。
 
@@ -353,8 +409,10 @@ def _apply_upstream_config():
       新 {"upstreams":[{host,port},…],
           "policy":"vram_free"|"fixed"} → 集群
     显式给了 H3_SHIM_UPSTREAM[_PORT] 也视为「钉死单实例」——测试与被隧道进去的单机就靠这个。
+    都没有时按内外网档案（upstream-profile.json，ctl upstream 写）取集群，缺档案 = 内置局域网口。
     """
     global UPSTREAM_HOST, UPSTREAM_PORT, EXTRA_UPSTREAMS, UPSTREAM_POLICY, H3_DEBUG_DIR
+    global UPSTREAM_PROFILE
     pinned = bool(os.environ.get("H3_SHIM_UPSTREAM") or os.environ.get("H3_SHIM_UPSTREAM_PORT"))
     H3_DEBUG_DIR = None
     cfg = None
@@ -386,19 +444,23 @@ def _apply_upstream_config():
                 elif (h, p) != (UPSTREAM_HOST, UPSTREAM_PORT):
                     EXTRA_UPSTREAMS.append((h, p))
             UPSTREAM_POLICY = str(cfg.get("policy") or "vram_free")
+            UPSTREAM_PROFILE = "pinned"
             return
         UPSTREAM_HOST = str(cfg.get("host") or UPSTREAM_HOST)
         UPSTREAM_PORT = int(cfg.get("port") or UPSTREAM_PORT)
         EXTRA_UPSTREAMS = []
         UPSTREAM_POLICY = "fixed"
+        UPSTREAM_PROFILE = "pinned"
         return
     if pinned:
         EXTRA_UPSTREAMS = []
         UPSTREAM_POLICY = "fixed"
+        UPSTREAM_PROFILE = "pinned"
         return
-    # 生产形态：主进程清洗了环境，也没有 sidecar → 默认就是三张卡
-    UPSTREAM_HOST, UPSTREAM_PORT = DEFAULT_CLUSTER[0]
-    EXTRA_UPSTREAMS = list(DEFAULT_CLUSTER[1:])
+    # 生产形态：主进程清洗了环境，也没有 sidecar → 内外网档案决定集群（缺档案 = 局域网三张卡）
+    UPSTREAM_PROFILE, cluster = upstream_cluster()
+    UPSTREAM_HOST, UPSTREAM_PORT = cluster[0]
+    EXTRA_UPSTREAMS = list(cluster[1:])
     UPSTREAM_POLICY = os.environ.get("H3_SHIM_UPSTREAM_POLICY", "vram_free")
 
 
@@ -1516,7 +1578,8 @@ def main():
         pass
     _load_state()   # 亲和表 + 已回写集合跨进程活着：重启后仍能取到产物、不重复下载
     ev("start", {"pid": os.getpid(), "upstream": f"{UPSTREAM_HOST}:{UPSTREAM_PORT}",
-                 "cluster": cluster_note, "policy": UPSTREAM_POLICY, "routes": ROUTE_FILE,
+                 "cluster": cluster_note, "policy": UPSTREAM_POLICY,
+                 "profile": UPSTREAM_PROFILE, "routes": ROUTE_FILE,
                  "outputs": OUTPUTS_DIR, "debug_dir": H3_DEBUG_DIR,
                  # 主进程 spawn 时一定给 --output-directory；没有它就是我方手工/测试起的。
                  # ctl explain 靠这个标记把非生产事件从证据里剔除（手工 shim 会与受管实例抢同一个 local-h3）

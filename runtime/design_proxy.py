@@ -38,7 +38,8 @@ BACKUP_SUFFIX = ".libtv-proxy-backup"
 DEFAULT_DATA_DIR = (os.environ.get("HUB_PLUGIN_DATA_DIR")
                     or os.path.expanduser("~/.hub/plugin-data/comfyui"))
 DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundled-plugins/comfyui"
-DEFAULT_UPSTREAMS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
+# 上游集群不写死在这里：与两条 H3 通路读同一份内外网档案（shim.upstream_cluster()），
+# 换口时三条线一起换。Router 的上游名单变了会让 router-routes.json 的亲和自动失效（_load 比对 upstreams）。
 QUEUE_FETCH_TIMEOUT = 10
 QUEUE_CACHE_TTL = 0.5
 DEFAULT_PORT = 18188
@@ -1974,7 +1975,8 @@ def main() -> int:
     ap.add_argument("--plugin-dir", default=DEFAULT_PLUGIN_DIR)
     ap.add_argument("--bundle-target", default="")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--upstream", action="append", default=[], help="host:port，可重复；默认三台 4090")
+    ap.add_argument("--upstream", action="append", default=[],
+                    help="host:port，可重复；默认按内外网档案的三台 4090")
     args = ap.parse_args()
     target = args.bundle_target or default_target()
 
@@ -1997,7 +1999,10 @@ def main() -> int:
     global LOG_PATH, ev
     LOG_PATH = os.path.join(args.data_dir, "design-proxy.jsonl")
     ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
-    upstreams = [parse_addr(value) for value in (args.upstream or DEFAULT_UPSTREAMS)]
+    if args.upstream:
+        profile, upstreams = "explicit", [parse_addr(value) for value in args.upstream]
+    else:
+        profile, upstreams = shim.upstream_cluster()
     router = Router(upstreams, args.data_dir)
     try:
         server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)
@@ -2010,7 +2015,7 @@ def main() -> int:
         print(f"❌ 127.0.0.1:{args.port} 绑不上（已被占用）：{exc}", file=sys.stderr)
         return 1
     write_backend_state(info, os.getpid(), args.port)
-    ev("start", {"pid": os.getpid(), "port": args.port,
+    ev("start", {"pid": os.getpid(), "port": args.port, "profile": profile,
                  "upstreams": [f"{h}:{p}" for h, p in upstreams],
                  "installDir": info["installDir"], "userdata": info["userdata"]})
     print(f"MiniMax Design 伪装后端：http://127.0.0.1:{args.port} -> "

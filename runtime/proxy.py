@@ -12,9 +12,12 @@ comfy-cli（LibTV 的 comfyui@public 插件捆绑引擎）解析 "local" 目标�
 comfy-mcp 的全部 35 个工具（HTTP + WebSocket 都走 TCP）就会把远程当本机。
 
 用法:
-    python3 proxy.py                          # 默认 127.0.0.1:8188 -> 10.203.3.52:8000
+    python3 proxy.py                          # 默认 127.0.0.1:8188 -> 档案里的 8000
     python3 proxy.py --listen 8188 --target 10.203.3.52:8001
-    python3 proxy.py --multi                  # 8188/8189/8190 -> 远程 8000/8001/8002
+    python3 proxy.py --multi                  # 8188/8189/8190 -> 档案里的 8000/8001/8002
+
+上游地址默认取内外网档案（local-h3/upstream-profile.json，`ctl upstream` 写；局域网口 /
+公网口是同一批实例）—— 三条线读同一份档案，才不会切完出现半刀切的上游。显式 --target 才覆盖。
 
 无需 SSH（远程已绑 0.0.0.0 且可达）；如需走 SSH 隧道，等价命令:
     ssh -N -L 8188:127.0.0.1:8000 <user>@10.203.3.52
@@ -33,7 +36,6 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shim  # noqa: E402  事件格式的唯一事实源（不能让 shim/proxy 各写一套）
 
-DEFAULT_TARGETS = ["10.203.3.52:8000", "10.203.3.52:8001", "10.203.3.52:8002"]
 DEFAULT_LISTEN_PORTS = [8188, 8189, 8190]
 BUFFER = 65536
 LOG_PATH = os.path.join(shim.LOG_DIR, "h3-proxy.log")
@@ -118,11 +120,11 @@ def heartbeat(interval: float = 60.0) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--listen", default="127.0.0.1:8188", help="本机监听 host:port")
-    ap.add_argument("--target", default="10.203.3.52:8000", help="远程 ComfyUI host:port")
+    ap.add_argument("--target", default="", help="远程 ComfyUI host:port（默认取内外网档案）")
     ap.add_argument(
         "--multi",
         action="store_true",
-        help=f"同时映射 {DEFAULT_LISTEN_PORTS} -> {DEFAULT_TARGETS}",
+        help=f"同时映射 {DEFAULT_LISTEN_PORTS} -> 档案里的集群（缺档案 = 局域网 8000/8001/8002）",
     )
     args = ap.parse_args()
 
@@ -130,16 +132,23 @@ def main() -> int:
     if lp == 0:
         lp = 8188
 
+    profile = ""
     pairs: list[tuple[int, str, int]] = []
     if args.multi:
-        pairs = list(zip(DEFAULT_LISTEN_PORTS, (t.split(":")[0] for t in DEFAULT_TARGETS), (int(t.rsplit(":", 1)[1]) for t in DEFAULT_TARGETS)))
+        profile, cluster = shim.upstream_cluster()
+        pairs = [(lp_, h, p) for lp_, (h, p) in zip(DEFAULT_LISTEN_PORTS, cluster)]
+        if len(pairs) != len(DEFAULT_LISTEN_PORTS):      # 半套监听 = comfy-cli 的 models 族随机失败
+            ev("upstream_profile.error", {"profile": profile,
+                                          "cluster": [f"{h}:{p}" for h, p in cluster],
+                                          "need": DEFAULT_LISTEN_PORTS}, "error")
     else:
-        th, tp = parse_addr(args.target)
+        th, tp = parse_addr(args.target) if args.target else ("", 0)
         if tp == 0:
-            tp = 8000
+            profile, cluster = shim.upstream_cluster()
+            th, tp = cluster[0]
         pairs = [(lp, th, tp)]
 
-    ev("start", {"pid": os.getpid(),
+    ev("start", {"pid": os.getpid(), "profile": profile or "explicit",
                  "pairs": [f"{p}->{th}:{tp}" for p, th, tp in pairs]})
     threading.Thread(target=heartbeat, daemon=True).start()
     for port, th, tp in pairs[1:]:

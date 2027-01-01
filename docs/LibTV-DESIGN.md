@@ -664,10 +664,22 @@ history 写为 `history-<prompt_id>.json`（同一 prompt 的轮询仍更新同�
 而 `/object_info` / `/view` 这类大响应差 2 倍以上 —— 恰好是 attestation 首拉节点表与产物回写两处耗时所在。
 数字与采样口径见 `LibTV-RESEARCH.md` §7。
 
+换口是**一个动作覆盖三条线**：`local-h3/upstream-profile.json`（`{"version":1,"profile":"lan"|"wan"}`，0600）
+由 `ctl upstream set` 写，shim（`_apply_upstream_config` 里「没有 sidecar 也没有环境变量」那一段）、
+proxy（`--multi` 的上游）、Design 反代（Router 的默认 upstreams）都在**启动时**读同一份，
+所以「切内外网」必然等于「写档案 + 重启三条线」，不存在只切一条线的实现。入口两个：
+`python3 ctl.py upstream set lan|wan`（`--dry-run` 先看计划）与 TUI 里按 `u` —— 同一个 `upstream_switch()`，
+判据不写两份。闸门：新地址的 8000/8001/8002 全不通 → 拒绝（切完全线 DOWN 比不切更糟）；
+台账有 running → 拒绝；存在 `shim-upstream.json`（sidecar 钉死）→ 拒绝，因为档案切不动通路 1，
+半刀切比不切更糟。顺带改 comfy-cli 的 `background` 键（jobs/run/logs 族直连该地址），
+doctor 的那一行判据随档案走；`remote_probe` 的缓存按档案名作废，切完不用等 TTL。
+节点缓存与亲和表按集群指纹失效，换口后会自动回源，不用手工删。
+
 两条推论别弄反：① **ICMP 被过滤 ≠ 服务不可用**，我方 shim/proxy/`ctl` 全走 TCP 上的 HTTP+WS，从不调用 `ping`，
 所以「公网口 ping 不通」既不构成故障判据，也不构成优势判据；② 公网入口等于把**无认证的 ComfyUI 直接暴露**
 （`/prompt`、`/free`、`/upload`、`/history` 全开放，任何人可占卡或删队列）——
-内置默认保持局域网口，公网口只在真出局域网时临时兜底，用完改回并 `ctl down --shim` 重载。
+内置默认保持局域网口（缺档案/读坏都回局域网），公网口只在真出局域网时临时兜底，
+用完 `python3 ctl.py upstream set lan` 改回；doctor 在 wan 档会挂一条 WARN 提醒这件事。
 
 ### 8.4 回滚
 
@@ -1014,7 +1026,8 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 **实现**（`runtime/shim.py`，契约影响：无 —— graph 与 digest 不变）：
 
 1. **配置**：`_apply_upstream_config()` 优先级 = sidecar > 环境变量 > 内置默认
-   `DEFAULT_CLUSTER = 10.203.3.52:8000/8001/8002`，`policy=vram_free`（形态见 §8.3）。
+   `DEFAULT_CLUSTER = 10.203.3.52:8000/8001/8002`，`policy=vram_free`（形态见 §8.3；
+   没有 sidecar 与环境变量时先按内外网档案取 host，见 §8.3 末段）。
    表示法上 `UPSTREAM_HOST/PORT` 恒为**主选**、其余成员进 `EXTRA_UPSTREAMS`，
    所以旧 sidecar、旧测试（直接改这两个全局量）与 `policy=fixed` 的老行为一字不变。
 2. **亲和表** `local-h3/shim-routes.json`（0600，`mkstemp` + `os.replace` 原子写）：

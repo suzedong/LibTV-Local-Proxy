@@ -41,7 +41,8 @@ build/app.asar.patched                       唯一补丁产物
 ~/Library/Application Support/LibTV/local-h3/ 受管安装树根
   runtime/*/python_embeded/python.exe        = shebang + shim.py 全文
   proxy/{proxy,shim}.py                      通路 2 LaunchAgent 实际运行的副本（TCC）
-  shim-upstream.json                         上游覆盖；只在 shim 启动时读一次
+  shim-upstream.json                         上游覆盖；只在 shim 启动时读一次（存在 = 钉死，`upstream set` 拒绝）
+  upstream-profile.json                      内外网档案（lan/wan）；三条线启动时都读，`ctl upstream set` 写
   shim-nodes.json / shim-routes.json         节点缓存 / 实例亲和（0600）
   state/tasks/<attemptId>.json               attempt 台账
 ~/Library/Application Support/LibTV/logs/     h3-{shim,proxy}.log 与 main*.log 同目录
@@ -55,12 +56,13 @@ python3 ctl.py doctor [--json]          # 体检；ERR → exit 1，并提示能
 python3 ctl.py status [--json]
 python3 ctl.py explain [--json]         # 排查起点：事件 × 台账 × 失效表
 python3 ctl.py tail|snapshot [--src shim,proxy,main,design] [--since 30m] [--level warn] [--json]
-python3 ctl.py tui [--refresh 3]        # 五段视图；f=Design 四段，d=全量明细，r=作废缓存，q 退出
+python3 ctl.py tui [--refresh 3]        # 五段视图；f=Design 四段，d=全量明细，r=作废缓存，u=切内外网，q 退出
 python3 ctl.py smoke [--since 4h|--attempt N]   # 真跑后的只读契约判定；不驱动 GUI
 python3 ctl.py generate [--prompt …] [--tab 项目名] [--no-wait] [--dry-run|--json]
 python3 ctl.py build [--deploy] [--seed] [--orig X.asar --seed-from APP]
 python3 ctl.py start [--no-proxy|--no-app] [--once] [--dry-run]   # 幂等补齐并进 TUI；会同步过期 proxy 服务副本
 python3 ctl.py up|down [--shim] | launch [--bundle APP --force --wait SEC] | rollback [--purge …]
+python3 ctl.py upstream status|set lan|wan [--dry-run|--json]   # 内外网：三条线一起切，需 0 running
 python3 ctl.py install-service [--force] | uninstall-service
 python3 ctl.py design-up|design-down|design-status
 python3 ctl.py design-install-service [--force] | design-uninstall-service
@@ -155,3 +157,6 @@ python3 ctl.py doctor
 - `h3-runtime-vram-headroom-skipped {reason:"missing"}` 是 Mac 无 NVIDIA 本机探测的正常 WARN，别修。
 - `ctl up` 不能用 `nohup &`（会被进程组回收），必须走 `spawn_detached()`；launchd 也不能直接跑 TCC 保护的仓库路径。
 - 判远端慢先确认在同一局域网；公网口与局域网口是同一实例，ICMP 被过滤不代表 HTTP/WS 故障，吞吐只看 MiB 级响应。
+- 内外网只有一份档案（`upstream-profile.json`），三条线都在**启动时**读：切完必须重启运行体才生效，
+  `ctl upstream set`（与 TUI 的 `u`）已经带上重启；有 running、新地址全不通、或有 sidecar 钉死时它会拒绝 ——
+  别绕过闸门手工改地址。档案切换会顺带改 comfy-cli 的 `background` 键，doctor 该行随档案判。

@@ -23,6 +23,9 @@
                只有再给 --deploy 才覆盖副本
     up         起 proxy.py --multi（通路 2 的必经件）；按端口确认，不信 pid 文件；
                绝不在这里起 shim（shim 只能由 LibTV 主进程 spawn）
+    upstream   看/切内外网上游档案（局域网口 10.203.3.52 ⇄ 公网口 121.17.49.99）：
+               写档案 + 改 comfy-cli background + 重启三条线（proxy / Design / 受管 shim）；
+               新地址预检全不通或台账有 running 一律拒绝，--dry-run 先看计划
     start     一键启动：通路 2 端口齐了就跳过、补丁副本在跑就跳过，然后直接进 TUI；
                幂等，不 pkill、不 spawn shim、不碰 /Applications；--once 只打一屏
     install-service / uninstall-service
@@ -68,6 +71,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
 import design_proxy  # noqa: E402
+import shim  # noqa: E402  内外网档案与集群解析的唯一事实源（三条线同一份）
 VP = os.path.join(ROOT, "patch", "verify_patch.py")
 
 APP_DIR = os.path.expanduser("~/Library/Application Support/LibTV")
@@ -90,8 +94,6 @@ PIDS_DIR = os.path.expanduser("~/Library/Application Support/LibTV/pids")
 COMFY_CLI_HOME = os.path.expanduser(
     "~/Library/Application Support/LibTV Data/canda/data/plugins/public/comfyui/home"
     "/Library/Application Support/comfy-cli")
-EXPECTED_BACKGROUND = ("10.203.3.52", 8000)
-UPSTREAMS = [("10.203.3.52", p) for p in (8000, 8001, 8002)]
 LISTEN_PORTS = [8188, 8189, 8190]
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted", "canceled"}
 
@@ -271,15 +273,40 @@ def anchor_checks(bs: list[dict], force: bool = False) -> list[dict]:
 # 没有它就是把每个 tick 放大成三路远端请求 —— 「探测必须带 TTL」这条约定对体检一样成立。
 REMOTE_BACKOFF = (5.0, 10.0, 20.0, 40.0, 60.0)
 REMOTE_TTL = 30.0
-_REMOTE_CACHE: dict = {"rows": {}, "fail": {}, "until": {}, "last": {}}
+_REMOTE_CACHE: dict = {"rows": {}, "fail": {}, "until": {}, "last": {}, "profile": ""}
+PROFILE_LABEL = {"lan": "局域网口", "wan": "公网口", "pinned": "sidecar 钉死"}
+
+
+def upstream_state() -> dict:
+    """当前内外网档案 → {"profile", "cluster", "path", "label"}。
+
+    判据不在这里：解析在 shim.read_upstream_profile，三条线（shim / proxy / design_proxy）
+    读同一份文件，所以 ctl 显示的、体检探的、进程实际在用的必然是同一个地址。
+    """
+    name, cluster = shim.upstream_cluster()
+    return {"profile": name, "label": PROFILE_LABEL.get(name, name),
+            "cluster": cluster, "path": shim.PROFILE_CONFIG}
+
+
+def upstream_cluster() -> list[tuple[str, int]]:
+    return upstream_state()["cluster"]
+
+
+def expected_background() -> tuple[str, int]:
+    """comfy-cli 的 background 键必须指向档案里的主实例（换档案 = 换它）。"""
+    return upstream_cluster()[0]
 
 
 def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
     now = time.monotonic()
     c = _REMOTE_CACHE
     force = force or no_cache()
+    state = upstream_state()
+    if c["profile"] != state["profile"]:            # 切过档案：旧端口的成败与新地址无关
+        c.update(rows={}, fail={}, until={}, last={})
+        c["profile"] = state["profile"]
     rows, todo = {}, []
-    for host, port in UPSTREAMS:
+    for host, port in state["cluster"]:
         prev = c["rows"].get(port)
         if not force and prev is not None and now < c["until"].get(port, 0.0):
             row = dict(prev)
@@ -301,7 +328,7 @@ def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
                 else:
                     n = c["fail"][port] = c["fail"].get(port, 0) + 1
                     c["until"][port] = now + REMOTE_BACKOFF[min(n, len(REMOTE_BACKOFF)) - 1]
-    return [rows[p] for _, p in UPSTREAMS]
+    return [rows[p] for _, p in state["cluster"]]
 
 
 def task_rows(limit: int = 6) -> list[dict]:
@@ -340,7 +367,7 @@ def background_key() -> tuple[bool, str]:
         return False, "config.ini 里没有 background 键"
     parts = [x.strip() for x in m.group(1).split(",")]
     got = (parts[0], int(parts[1])) if len(parts) >= 2 else (None, None)
-    return got == EXPECTED_BACKGROUND, f"background = {got[0]}:{got[1]}"
+    return got == expected_background(), f"background = {got[0]}:{got[1]}"
 
 
 def listening_pids(port: int) -> list[int]:
@@ -464,9 +491,26 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
              "python3 ctl.py design-down --purge-state && python3 ctl.py design-up"
              "（会短暂停 18188），再 design-models status-all 看 pins 漂移"))
 
+    # 内外网档案：三条线共用同一份，所以这里报的就是进程们此刻真的在用的地址。
+    # sidecar 钉死会盖掉档案 —— 那等于「按了按钮只切了两条线」，必须 WARN 而不是沉默。
+    prof = upstream_state()
+    hosts = " / ".join(dict.fromkeys(h for h, _ in prof["cluster"]))
+    ports = "/".join(str(p) for _, p in prof["cluster"])
+    if os.path.isfile(shim.UPSTREAM_CONFIG):
+        add("上游档案（内/外网）", WARN, f"{prof['label']}：{shim.UPSTREAM_CONFIG} 钉死了上游",
+            "档案切不动通路 1；删掉那份 sidecar（只服务测试/手工钉死）再 python3 ctl.py upstream set …")
+    else:
+        add("上游档案（内/外网）", WARN if prof["profile"] == "wan" else OK,
+            f"{prof['label']} {prof['profile']} · {hosts}:{ports}",
+            ("公网口把无认证的 ComfyUI 直接对外（/prompt、/free、/upload 全开）；"
+             "回局域网：python3 ctl.py upstream set lan") if prof["profile"] == "wan" else
+            "真出局域网时用公网兜底：python3 ctl.py upstream set wan（需 0 running）")
+
     ok, detail = background_key()
+    exp = expected_background()
     add("comfy-cli background 键", OK if ok else ERR, detail,
-        "" if ok else f"应为 background = ({EXPECTED_BACKGROUND[0]}, {EXPECTED_BACKGROUND[1]}, 1)")
+        "" if ok else f"应为 background = ({exp[0]}, {exp[1]}, 1)"
+                      "（随内外网档案；python3 ctl.py upstream set … 会一起改）")
 
     ups = remote_probe(timeout=probe_timeout, force=force)
     for u in ups:
@@ -489,7 +533,9 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
         "有 running 时不要 pkill shim，也不要 --deploy/重部署" if running else "")
 
     return checks, {"upstreams": ups, "recent": rows[:6], "rows": rows,
-                    "running": running, "bundles": bs}
+                    "running": running, "bundles": bs,
+                    "profile": prof["profile"], "profile_label": prof["label"],
+                    "profile_path": prof["path"]}
 
 
 def status(ups: list | None = None, bs: list | None = None,
@@ -518,7 +564,7 @@ def status(ups: list | None = None, bs: list | None = None,
             if os.path.isfile(f)}
     if ups is None:            # 展示层会复用 doctor 已经抓过的那份，别为一屏打两次远端
         with ThreadPoolExecutor(max_workers=3) as ex:
-            ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
+            ups = list(ex.map(lambda hp: system_stats(*hp), upstream_cluster()))
     return {"procs": procs, "bundles": bs, "ports": ports, "attempts": rows,
             "comfy_jobs": jobs, "logs": logs, "upstreams": ups, "design": design_summary()}
 
@@ -553,9 +599,9 @@ def show_status(s: dict) -> None:
         print(f"  {name:22s} {' '.join(map(str, pids)) or '—'}")
     print("本机端口（8188/8189/8190 → comfy-cli 硬编码回落口）")
     print("  " + "  ".join(f"{p}:{','.join(map(str, v)) or '—'}" for p, v in s["ports"].items()))
-    print("远端")
+    print(f"远端（档案 {upstream_state()['profile']}）")
     for u in s["upstreams"]:
-        print(f"  {u['port']:5d} " + (f"{u['version']} · {gpu_line(u)}" if u["up"] else f"DOWN {u['error']}"))
+        print(f"  {u['host']}:{u['port']:<5}" + (f" {u['version']} · {gpu_line(u)}" if u["up"] else f" DOWN {u['error']}"))
     print("最近 attempt（通路 1）")
     for r in s["attempts"]:
         print(f"  #{r.get('ordinal'):<3} {str(r.get('phase')):<12} {str(r.get('terminalReason')):<22}"
@@ -732,7 +778,7 @@ def tail_events(path: str, max_bytes: int = TAIL_MAX_BYTES) -> list[dict]:
 def clear_caches() -> None:
     """作废全部模块级缓存（--no-cache / H3_CTL_NO_CACHE=1，或改了日志目录后自测）。"""
     _ANCHOR_CACHE.update(key=None, ts=0.0, rows=[])
-    _REMOTE_CACHE.update(rows={}, fail={}, until={}, last={})
+    _REMOTE_CACHE.update(rows={}, fail={}, until={}, last={}, profile="")
     _HEALTH_CACHE.update(ts=0.0, checks=[], extra={})
     _COLD_STATUS.update(ts=0.0, st=None)
     _TAIL_CACHE.clear()
@@ -1945,8 +1991,9 @@ def do_generate(args) -> int:
     rows = task_rows(400)
     baseline = max([ordinal_of(r) for r in rows] or [0])
     ups = []
-    with ThreadPoolExecutor(max_workers=len(UPSTREAMS)) as ex:
-        ups = list(ex.map(lambda hp: system_stats(*hp), UPSTREAMS))
+    cluster = upstream_cluster()
+    with ThreadPoolExecutor(max_workers=len(cluster)) as ex:
+        ups = list(ex.map(lambda hp: system_stats(*hp), cluster))
     best = max([max([g["vram_free_gb"] for g in u["gpus"]], default=0.0) for u in ups if u["up"]],
                default=0.0)
 
@@ -3666,10 +3713,14 @@ def render(s: dict, width: int = 100, drill: int = 0,
                 total = max((g["vram_total_gb"] for g in u["gpus"]), default=0.0)
                 ups.append(f"{u['port']} {MARK[lvl_by_port.get(u['port'], INFO)]}"
                            f" {free:.1f}/{total:.1f} GB")
-            out.append(cut("远端（只读 /system_stats）  " + "  ".join(ups), w))
+            prof = s["extra"].get("profile") or "?"
+            host = next((u["host"] for u in s["extra"]["upstreams"] if u.get("host")), "?")
+            out.append(cut(f"远端 {prof}（{host} · 只读 /system_stats）  " + "  ".join(ups), w))
 
     if design_only or detail:
-        out.append("远端（只读 /system_stats）")
+        prof = s["extra"].get("profile") or "?"
+        host = next((u["host"] for u in s["extra"]["upstreams"] if u.get("host")), "?")
+        out.append(f"远端 {prof}（{host} · 只读 /system_stats）")
         for u in s["extra"]["upstreams"]:
             if not u["up"]:
                 out.append(cut(f" {u['port']}  ✗ DOWN {u['error']}", w))
@@ -3766,7 +3817,10 @@ def do_snapshot(args) -> int:
                           "running": len(s["extra"]["running"]),
                           "noise": s["noise"], "hidden_noise": s["hidden_noise"],
                           "checks": s["checks"], "procs": s["status"]["procs"],
-                          "ports": s["status"]["ports"], "upstreams": s["extra"]["upstreams"],
+                          "ports": s["status"]["ports"],
+                          "profile": s["extra"].get("profile"),
+                          "profile_label": s["extra"].get("profile_label"),
+                          "upstreams": s["extra"]["upstreams"],
                           "design": s["status"].get("design"),
                           "attempts": s["extra"]["recent"], "comfy_jobs": s["status"]["comfy_jobs"],
                           # 五段判定与 TUI 同一套（stage_state），AI 不必自己从事件流里推
@@ -3791,10 +3845,11 @@ def do_tui(args) -> int:
     drill = drill_scroll = 0
     page, top = "ops", 0                    # ops = 状态 + 时间线；health = 全量体检 + 台账明细
     design_sel = getattr(args, "task", "") or ""
+    act_note = ""                            # 写操作（u 切内外网）的一句话结论
     order = [["shim", "proxy", "main"], ["design"], ["shim"], ["proxy"], ["main"]]
 
     def loop(stdscr):
-        nonlocal want, ev_max, level, drill, drill_scroll, noise, page, top, design_sel
+        nonlocal want, ev_max, level, drill, drill_scroll, noise, page, top, design_sel, act_note
         stdscr.keypad(True)
         try:
             curses.curs_set(0)               # 有些 pty（`script`、TERM=dumb）不支持隐藏光标
@@ -3934,16 +3989,18 @@ def do_tui(args) -> int:
                          "    PgUp/PgDn JSON 翻页    1-0 切换    Esc 收起    d 明细    q 退出")
             else:
                 hint1 = (f"{tag}    r 刷新    f 切源    w 事件级别    n 全部:{'开' if noise else '关'}"
-                         "    +/- 条数    1-0 钻取    d 明细    q 退出"
+                         "    +/- 条数    1-0 钻取    u 内外网    d 明细    q 退出"
                          + ("    [/] 切任务" if s["want"] == ["design"]
                             and len(s.get("_design_tasks") or []) > 1 else ""))
             age = s.get("health_age") or 0.0
             health = "刚刚" if age < 1 else f"{int(age)}s 前"
             data_age = max(0.0, time.time() - (s.get("ts") or 0.0))
-            hint2 = (f" 当前 {'+'.join(want)} · 级别 {level or '全部'} · 体检 {health}"
+            hint2 = (f" 当前 {'+'.join(want)} · 上游 {s['extra'].get('profile') or '?'}"
+                     f" · 级别 {level or '全部'} · 体检 {health}"
                      f" · 数据 {int(data_age)}s 前 · 每 {refresh_every}s"
                      + (" · 取数中…" if busy else "")
-                     + (f" · {cut(fetch_err, 30)}" if fetch_err else ""))
+                     + (f" · {cut(fetch_err, 30)}" if fetch_err else "")
+                     + (f" · {cut(act_note, 70)}" if act_note else ""))
             for y, hint in ((max(0, h - 2), hint1), (max(0, h - 1), hint2)):
                 try:
                     stdscr.addstr(y, 0, pad(cut(hint, wd - 1), wd - 1), curses.A_REVERSE)
@@ -4024,6 +4081,23 @@ def do_tui(args) -> int:
             elif k == ord("n"):
                 noise = not noise
                 drill = drill_scroll = 0
+                wake.set()
+            elif k == ord("u"):
+                # TUI 里唯一的写操作热键：切内外网。判据与执行都在 upstream_switch()，
+                # 与 python3 ctl.py upstream set 同一份实现 —— 按钮不是第二套逻辑。
+                nxt = "lan" if upstream_state()["profile"] == "wan" else "wan"
+                log = os.path.join(LOGS, "upstream-switch.log")
+                try:
+                    upstream_switch(nxt, log_path=log)     # 静默：子进程输出进日志，别搅画面
+                    act_note = f"已切到 {nxt}（{PROFILE_LABEL[nxt]}）· 过程见 {log}"
+                except Refused as exc:
+                    act_note = f"拒绝切换 {nxt}：{exc}"
+                except Exception as exc:                   # noqa: BLE001 - 别让一次切换把界面带走
+                    act_note = f"切换 {nxt} 失败：{type(exc).__name__}: {exc}"
+                drill = drill_scroll = 0
+                top = 0
+                with lock:
+                    ui["force_health"] = True              # 档案换了 = 远端三盏灯的地址也换了
                 wake.set()
             elif k in (ord("+"), ord("=")):
                 ev_max = min(40, ev_max + 5)
@@ -4341,9 +4415,10 @@ def spawn_detached(argv: list, out: str, pidfile: str) -> str:
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(body)}"
 
 
-def run_plan(plan: list[dict], dry: bool, as_json: bool = False) -> int:
+def run_plan(plan: list[dict], dry: bool, as_json: bool = False, out=None) -> int:
     """--dry-run 打印的就是要执行的同一条 shell 行，所以「看了 dry-run 就懂它会干什么」是成立的。
-    写操作的 --json 只输出计划（等同 dry-run）：让 TUI 先看命令，执行仍需显式不带 --json。"""
+    写操作的 --json 只输出计划（等同 dry-run）：让 TUI 先看命令，执行仍需显式不带 --json。
+    out 非 None = 把子进程输出并进那个文件句柄（TUI 里跑必须这么做，否则 launchctl 的几行会把画面搅花）。"""
     if as_json:
         print(json.dumps({"dry_run": True, "steps": plan}, indent=2, ensure_ascii=False))
         return 0
@@ -4353,7 +4428,7 @@ def run_plan(plan: list[dict], dry: bool, as_json: bool = False) -> int:
         return 0
     for s in plan:
         sys.stdout.flush()          # 让「执行中的子进程输出」按真实顺序落在计划之后
-        rc = subprocess.run(s["cmd"], shell=True).returncode
+        rc = subprocess.run(s["cmd"], shell=True, stdout=out, stderr=out).returncode
         if rc:
             print(f"❌ 中止：{s['cmd']}（exit {rc}）", file=sys.stderr)
             return rc
@@ -4952,6 +5027,189 @@ def do_design_models(args) -> int:
         return 0
 
 
+# ── 内外网上游档案（同一批 4090 的局域网口 / 公网口）---------------------------
+# 同一台宿主机有两个可填地址（DESIGN §8.3：/system_stats 与 /object_info 实测同一实例）。
+# 三条线都在启动时读同一份 upstream-profile.json，所以「切内外网」= 写档案 + 重启运行体；
+# 有 running 一律拒绝（与「不 pkill shim / 不 --deploy」同一条硬规则），
+# 新地址预检全不通也拒绝 —— 切完全线 DOWN 比不切更糟。
+
+def write_upstream_profile(name: str) -> None:
+    path = shim.PROFILE_CONFIG
+    body = {"version": 1, "profile": name, "hosts": dict(shim.UPSTREAM_PROFILES),
+            "ports": list(shim.DEFAULT_PORTS), "updatedAtMs": int(time.time() * 1000)}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(body, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)                       # 先落盘再换名，别留半个档案
+    os.chmod(path, 0o600)
+
+
+def set_background_key(host: str, port: int) -> str:
+    """comfy-cli 的 background 键跟着档案走；没有这个键就不代造（只报告）。"""
+    cfg = os.path.join(COMFY_CLI_HOME, "config.ini")
+    if not os.path.isfile(cfg):
+        return f"没改：缺 {cfg}"
+    with open(cfg, encoding="utf-8") as fh:
+        txt = fh.read()
+    line = re.search(r"^[ \t]*background[ \t]*=[ \t]*.*$", txt, re.M)
+    if not line:
+        return "没改：config.ini 里没有 background 键（不代造，doctor 会报 ERR）"
+    inner = re.search(r"\(([^)]*)\)", line.group(0))
+    parts = [x.strip() for x in inner.group(1).split(",")] if inner else []
+    tail = parts[2] if len(parts) > 2 else "1"
+    # 整行重写而不是只换括号内的片段：这样任何畸形写法（多括号、少字段）都被顺手纠正
+    body = txt[:line.start()] + f"background = ({host}, {port}, {tail})" + txt[line.end():]
+    tmp = cfg + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.replace(tmp, cfg)
+    return f"background = ({host}, {port}, {tail})"
+
+
+def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
+                    log_path: str = "") -> int:
+    """切内外网：CLI 与 TUI 热键共用这一个实现（判据不写两份）。
+
+    log_path 非空 = 静默模式（TUI 里跑：不往终端 print，子进程输出也进日志，
+    否则 launchctl 的几行会把 curses 画面搅花）。
+    """
+    cur = upstream_state()
+    if target not in shim.UPSTREAM_PROFILES:
+        raise Refused(f"未知档案 {target!r}；可选：" + " / ".join(shim.UPSTREAM_PROFILES))
+    if os.path.isfile(shim.UPSTREAM_CONFIG):
+        raise Refused(f"{shim.UPSTREAM_CONFIG} 钉死了上游 → 档案切不动通路 1；"
+                      "它只服务测试与手工钉死，删掉后再切")
+    sink = open(log_path, "a", encoding="utf-8") if log_path else None
+
+    def say(msg: str = "") -> None:
+        if sink:
+            sink.write(msg + "\n")
+            sink.flush()
+        else:
+            print(msg, flush=True)
+
+    if target == cur["profile"]:
+        say(f"✅ 档案已是 {target}（{cur['label']}）：无需切换")
+        if sink:
+            sink.close()
+        return 0
+    host = shim.UPSTREAM_PROFILES[target]
+    want = [(host, p) for p in shim.DEFAULT_PORTS]
+    with ThreadPoolExecutor(max_workers=len(want)) as ex:
+        probed = list(ex.map(lambda hp: system_stats(*hp, timeout=4.0), want))
+    if not any(u["up"] for u in probed):
+        if sink:
+            sink.close()
+        raise Refused(f"{target}（{host}）的 {list(shim.DEFAULT_PORTS)} 全部不通 →"
+                      " 切过去三条线会一起 DOWN："
+                      + "；".join(f":{u['port']} {u['error']}" for u in probed))
+    assert_no_running(f"切换内外网上游（{cur['profile']} → {target}）")
+
+    _inst, svc_loaded, svc_note = service_state()
+    drift = service_drift() if _inst else []
+    manual_proxy = proxy_pids(include_service=not svc_loaded)
+    dsvc = design_service_info()
+    design_manual = design_proxy_pids()
+    shim_pids = managed_pids()
+    ctl = shlex.quote(os.path.join(ROOT, "ctl.py"))
+
+    # 非 shell 的两步（Python 写文件）按 do_install-service 的写法先讲清楚再做
+    head = [(f"write {shim.PROFILE_CONFIG}",
+             f"{cur['profile']}（{cur['label']}）→ {target}（{PROFILE_LABEL[target]}）："
+             f"三条线重启后一律走 {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}"),
+            (f"background → ({host}, {shim.DEFAULT_PORTS[0]}, 1)",
+             "comfy-cli 的 jobs/run/logs 族直接连这个地址；不跟着改 = 通路 2 半刀切，doctor 判 ERR")]
+    plan: list[dict] = []
+    if _inst and drift:
+        step(plan, [f"sync {', '.join(sorted(SERVICE_FILES))} → {SERVICE_DIR}"],
+             "常驻服务跑受管副本（TCC），档案换了但副本还是旧代码 → 先对齐")
+    if svc_loaded:
+        step(plan, ["launchctl", "kickstart", "-k", f"{service_domain()}/{SERVICE_LABEL}"],
+             f"通路 2 由 LaunchAgent 常驻（{svc_note}）：kickstart 重读档案，别 kill 主进程否则 KeepAlive 抢回来")
+    elif manual_proxy:
+        step(plan, ["kill", *map(str, manual_proxy)], "停掉手工起的转发器（占着 8188/8189/8190）")
+        step(plan, ["rm", "-f", os.path.join(PIDS_DIR, "proxy.pid")], "清掉记账 pid 文件（判据一直是端口）")
+        step(plan, [spawn_detached([sys.executable, PROXY_SRC, "--multi"],
+                                   os.path.join(LOGS, "proxy.out.log"),
+                                   os.path.join(PIDS_DIR, "proxy.pid"))],
+             "按新档案重新起 --multi")
+    else:
+        say("ℹ️  通路 2 没在跑：不用重启，下次 ctl up / start 直接按新档案")
+    if dsvc["loaded"]:
+        step(plan, ["launchctl", "kickstart", "-k", f"{service_domain()}/{DESIGN_SERVICE_LABEL}"],
+             f"第三条线常驻（{dsvc['note']}）：kickstart 后 Router 按新档案，亲和表随 upstreams 变化自动失效")
+    elif design_manual:
+        step(plan, ["kill", *map(str, design_manual)], "停掉手工起的 Design 反代（18188）")
+        step(plan, [f"{ctl} design-up"], "按新档案重新起 18188")
+    if shim_pids:
+        step(plan, ["pkill", "-f", "python_embeded/python.exe"],
+             f"通路 1 的 shim 只在 spawn 时读档案（pid {' '.join(map(str, shim_pids))}）："
+             "0 running 才走到这里；主进程会 generation++ 重新 spawn，我方绝不代起")
+    else:
+        say("ℹ️  没有在跑的受管 shim：下次主进程 spawn 直接按新档案")
+
+    if dry_run or as_json:
+        full = [{"cmd": cmd, "why": why} for cmd, why in head] + plan
+        return run_plan(full, True, as_json)
+
+    for cmd, why in head:
+        say(f"[→] {cmd}")
+        say(f"     ↳ {why}")
+    write_upstream_profile(target)
+    say("     " + set_background_key(host, shim.DEFAULT_PORTS[0]))
+    out = sink if sink else None
+    rc = run_plan(plan, False, out=out)
+    if rc:
+        say(f"❌ 切换未收尾（exit {rc}）：档案已写，按上面的命令补齐重启，或 python3 {ctl} start")
+    else:
+        say(f"✅ 已切到 {target}（{PROFILE_LABEL[target]}）→ {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}")
+        if svc_loaded or manual_proxy:
+            got = wait_ports(LISTEN_PORTS, True, timeout=30.0)
+            say(f"   端口复核：{got}" + ("" if len(got) == len(LISTEN_PORTS) else f"（缺 {sorted(set(LISTEN_PORTS) - set(got))}）"))
+        say(f"   确认：python3 {ctl} doctor（档案行 + background 键 + 远端三盏灯）")
+    if sink:
+        sink.close()
+    return rc
+
+
+def do_upstream(args) -> int:
+    st = upstream_state()
+    if args.action == "set" and not args.profile:
+        raise Refused("upstream set 要带档案名：" + " | ".join(shim.UPSTREAM_PROFILES))
+    if args.action == "status":
+        pinned = os.path.isfile(shim.UPSTREAM_CONFIG)
+        ok_bg, detail_bg = background_key()
+        rows = [("档案", f"{st['profile']}（{st['label']}）→ "
+                         f"{'/'.join(dict.fromkeys(h for h, _ in st['cluster']))}"
+                         f":{'/'.join(str(p) for _, p in st['cluster'])}"),
+                ("档案文件", st["path"]),
+                ("通路 1 托管 shim", "被 sidecar 钉死（档案切不动）" if pinned
+                 else f"{managed_pids() or '没在跑'} —— 下次 spawn 按档案"),
+                ("通路 2 转发器", f"{' / '.join(str(p) for p in LISTEN_PORTS if port_open(p)) or '没在听'}"
+                                  f"（{'LaunchAgent' if service_state()[1] else '手工'}）"),
+                ("通路 3 Design", f"18188 {'在听' if port_open(design_proxy.DEFAULT_PORT) else '没在听'}"),
+                ("comfy-cli background", detail_bg + ("" if ok_bg else "  ⚠ 与档案不一致"))]
+        if args.json:
+            print(json.dumps({"profile": st["profile"], "label": st["label"],
+                              "cluster": [[h, p] for h, p in st["cluster"]],
+                              "path": st["path"], "sidecar_pinned": pinned,
+                              "background": {"ok": ok_bg, "detail": detail_bg},
+                              "listen": {str(p): port_open(p) for p in LISTEN_PORTS},
+                              "design_listen": port_open(design_proxy.DEFAULT_PORT),
+                              "shim_pids": managed_pids()}, ensure_ascii=False, indent=2))
+            return 0
+        for k, v in rows:
+            print(f"  {k:20s} {v}")
+        print(f"\n切内外网：python3 {shlex.quote(os.path.join(ROOT, 'ctl.py'))} "
+              "upstream set lan|wan（需 0 running；--dry-run 先看计划）")
+        return 0
+    return upstream_switch(args.profile, args.dry_run, args.json)
+
+
 def do_up(args) -> int:
     if not os.path.isfile(PROXY_SRC):
         raise Refused(f"缺 {PROXY_SRC}")
@@ -4980,7 +5238,9 @@ def do_up(args) -> int:
         return rc
     got = wait_ports(ports, True)
     if len(got) == len(ports):
-        print(f"✅ {got} 全部在听 → 10.203.3.52:8000/8001/8002；事件流 {os.path.join(LOGS, 'h3-proxy.log')}")
+        cl = upstream_cluster()
+        print(f"✅ {got} 全部在听 → {'/'.join(dict.fromkeys(h for h, _ in cl))}"
+              f":{'/'.join(str(p) for _, p in cl)}；事件流 {os.path.join(LOGS, 'h3-proxy.log')}")
         return 0
     print(f"❌ 只有 {got} 起来了：{os.path.join(PIDS_DIR, 'proxy.pid')} 记的 pid 可能已退出"
           f"（stdout 见 {out}）", file=sys.stderr)
@@ -5105,7 +5365,7 @@ def do_start(args) -> int:
                 say(f"⚠️  服务装载后端口仍不齐 {live}：看 {LOGS}/proxy.err.log")
                 rc = 1
         else:
-            rc = do_up(ns(multi=True, port=8188, target="10.203.3.52:8000",
+            rc = do_up(ns(multi=True, port=8188, target="",
                           dry_run=args.dry_run, json=False)) or rc
 
     if args.no_app:
@@ -5228,7 +5488,10 @@ def do_install_service(args) -> int:
     got = wait_ports(LISTEN_PORTS, True, timeout=30.0)      # KeepAlive 首次起跑可能慢
     inst, loaded, note = service_state()
     if loaded and len(got) == len(LISTEN_PORTS):
-        print(f"✅ {SERVICE_LABEL} {note}；{got} 在听 → 10.203.3.52:8000/8001/8002")
+        ups = upstream_cluster()
+        print(f"✅ {SERVICE_LABEL} {note}；{got} 在听 → "
+              f"{'/'.join(dict.fromkeys(h for h, _ in ups))}"
+              f":{'/'.join(str(p) for _, p in ups)}")
         print(f"   plist: {SERVICE_PLIST}")
         print("   想验常驻：kill 掉那个 pid，15 s 内 launchd 会重新拉起（ctl snapshot 的 proxy 灯会先 ⚠ 后 ✓）")
         return 0
@@ -5399,9 +5662,17 @@ def main() -> int:
     u.add_argument("--multi", default=True, action="store_true", help="8188/8189/8190 → 8000/8001/8002")
     u.add_argument("--no-multi", dest="multi", action="store_false")
     u.add_argument("--port", type=int, default=8188, help="单条转发时的监听端口")
-    u.add_argument("--target", default="10.203.3.52:8000", help="单条转发时的远端 host:port")
+    u.add_argument("--target", default="", help="单条转发时的远端 host:port（默认按内外网档案）")
     u.add_argument("--dry-run", dest="dry_run", action="store_true")
     u.add_argument("--json", action="store_true")
+
+    upf = sub.add_parser("upstream",
+                         help="看/切内外网上游档案（局域网口 ⇄ 公网口）：三条线一起切，需 0 running")
+    upf.add_argument("action", choices=["status", "set"])
+    upf.add_argument("profile", nargs="?", default="",
+                     help="lan（局域网 10.203.3.52）| wan（公网 121.17.49.99）")
+    upf.add_argument("--dry-run", dest="dry_run", action="store_true")
+    upf.add_argument("--json", action="store_true")
 
     sv = sub.add_parser("install-service",
                         help="把 proxy 装成 LaunchAgent（RunAtLoad + KeepAlive，开机自启、崩了自动拉）")
@@ -5538,14 +5809,16 @@ def main() -> int:
         return do_tui(args)
     if args.cmd in ("build", "up", "install-service", "uninstall-service",
                     "design-up", "design-down", "design-install-service",
-                    "design-uninstall-service", "launch", "start", "down", "rollback", "generate"):
+                    "design-uninstall-service", "launch", "start", "down", "rollback", "generate",
+                    "upstream"):
         fn = {"build": do_build, "up": do_up, "install-service": do_install_service,
               "uninstall-service": do_uninstall_service, "design-up": do_design_up,
               "design-down": do_design_down,
               "design-install-service": do_design_install_service,
               "design-uninstall-service": do_design_uninstall_service,
               "launch": do_launch, "start": do_start,
-              "down": do_down, "rollback": do_rollback, "generate": do_generate}[args.cmd]
+              "down": do_down, "rollback": do_rollback, "generate": do_generate,
+              "upstream": do_upstream}[args.cmd]
         try:
             return fn(args)
         except Refused as exc:
