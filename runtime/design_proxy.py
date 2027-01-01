@@ -42,6 +42,11 @@ DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundle
 # 换口时三条线一起换。Router 的上游名单变了会让 router-routes.json 的亲和自动失效（_load 比对 upstreams）。
 QUEUE_FETCH_TIMEOUT = 10
 QUEUE_CACHE_TTL = 0.5
+# gateway 提交本地任务的硬预算约 60 s；素材暂存的 HEAD + 全部上传**共享**这一段预算（不是每步各 45 s，
+# 那样两段能叠到 90 s，又把 gateway 甩在前面了）。实测这条链路传 5.3 MB ≈ 11.6 s（8000 侧
+# head_ms 165 / upload_ms 11560），20 s 对最大的素材贴边，所以给 45 s：够慢链路传完，
+# 又必然早于 gateway 的 60 s 结论。预算用尽直接 504，绝不退回 300 s 的静默透传。
+MEDIA_STAGE_TIMEOUT = 45
 DEFAULT_PORT = 18188
 DEFAULT_GATEWAY = "http://127.0.0.1:8001"
 H3_MODEL_SWAPS = {
@@ -1558,9 +1563,12 @@ class Handler(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection(host, port, timeout=300)
         return conn, (host, port)
 
-    def _input_exists(self, idx: int, subfolder: str, name: str) -> bool:
+    def _input_exists(self, idx: int, subfolder: str, name: str,
+                      timeout: float | None = None) -> bool:
         query = urllib.parse.urlencode({"filename": name, "type": "input", "subfolder": subfolder})
-        conn, _ = self._upstream(idx)
+        host, port = self.server.router.upstreams[idx]
+        conn = http.client.HTTPConnection(host, port,
+                                          timeout=MEDIA_STAGE_TIMEOUT if timeout is None else timeout)
         try:
             conn.request("HEAD", "/view?" + query)
             resp = conn.getresponse()
@@ -1569,7 +1577,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _upload_input(self, idx: int, path: str, subfolder: str, name: str) -> None:
+    def _upload_input(self, idx: int, path: str, subfolder: str, name: str,
+                      timeout: float | None = None) -> None:
         boundary = "LibTVH3" + hashlib.sha256(os.urandom(16)).hexdigest()[:16]
         host, port = self.server.router.upstreams[idx]
         file_size = os.path.getsize(path)
@@ -1586,7 +1595,8 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type: application/octet-stream\r\n\r\n"
         ).encode("utf-8")
         tail = f"\r\n--{boundary}--\r\n".encode("ascii")
-        conn = http.client.HTTPConnection(host, port, timeout=300)
+        conn = http.client.HTTPConnection(host, port,
+                                          timeout=MEDIA_STAGE_TIMEOUT if timeout is None else timeout)
         try:
             conn.putrequest("POST", "/upload/image")
             conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
@@ -1614,24 +1624,64 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _emit_media_stage(self, idx: int, uploaded, existing, refs, started: float,
+                          error: str | None = None, request_json=None) -> None:
+        host, port = self.server.router.upstreams[idx]
+        data = {"upstream": f"{host}:{port}", "uploaded": uploaded, "existing": existing,
+                "ms": int(round((time.monotonic() - started) * 1000)), "refs": refs,
+                # 观察层要把这段暂存钉回那次提交：此刻还没转发，拿不到 prompt_id，只能带
+                # 与 /prompt 同源的 sig（+ client_id）做连接键
+                "sig": shim.workflow_signature(request_json or {}),
+                "client_id": str((request_json or {}).get("client_id") or "")}
+        if error is None:
+            ev("prompt.media", data)
+        else:
+            data["error"] = error
+            ev("prompt.media.failed", data, "warn")
+
     def _stage_prompt_media(self, idx: int, request_json) -> None:
+        started = time.monotonic()
+        # 整段暂存共享 MEDIA_STAGE_TIMEOUT：HEAD 与每次上传只拿「剩余预算」。每步各算一份的话，
+        # 两张图就能叠到 90 s+，又把 gateway 的 60 s 结论甩在前面了。
+        deadline = started + MEDIA_STAGE_TIMEOUT
         uploaded: list[str] = []
         existing: list[str] = []
+        refs: list[dict] = []
         for ref in prompt_media_refs(request_json):
             path = local_media_path(self.server.userdata, ref)
             if not path:
                 continue
             subfolder, _, name = ref.rpartition("/")
-            if self._input_exists(idx, subfolder, name):
-                existing.append(ref)
-            else:
-                self._upload_input(idx, path, subfolder, name)
-                uploaded.append(ref)
+            item: dict = {"ref": ref, "bytes": os.path.getsize(path)}
+            refs.append(item)
+            mark = time.monotonic()
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"media stage budget {MEDIA_STAGE_TIMEOUT}s exceeded")
+                exists = self._input_exists(idx, subfolder, name, timeout=max(0.05, left))
+                item["head_ms"] = int(round((time.monotonic() - mark) * 1000))
+                if exists:
+                    existing.append(ref)
+                    item["action"] = "existing"
+                else:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError(f"media stage budget {MEDIA_STAGE_TIMEOUT}s exceeded")
+                    mark = time.monotonic()
+                    self._upload_input(idx, path, subfolder, name, timeout=max(0.05, left))
+                    item["upload_ms"] = int(round((time.monotonic() - mark) * 1000))
+                    uploaded.append(ref)
+                    item["action"] = "uploaded"
+            except (OSError, http.client.HTTPException) as exc:
+                item["err"] = f"{type(exc).__name__}: {exc}"
+                self._emit_media_stage(idx, uploaded, existing, refs, started,
+                                       error=item["err"], request_json=request_json)
+                raise
             self.server.router.remember_input(subfolder, name, idx)
         if uploaded or existing:
-            host, port = self.server.router.upstreams[idx]
-            ev("prompt.media", {"upstream": f"{host}:{port}",
-                                "uploaded": uploaded, "existing": existing})
+            self._emit_media_stage(idx, uploaded, existing, refs, started,
+                                   request_json=request_json)
 
     def _send_response(self, resp, data: bytes | None) -> None:
         self.send_response(resp.status, resp.reason)
@@ -1778,6 +1828,39 @@ class Handler(BaseHTTPRequestHandler):
             "queueRunning": len(merged.get("queue_running", [])) if not cached_queue else None,
         })
 
+    def _send_error_json(self, status: int, err_type: str, message: str) -> None:
+        """代理自己判定的失败必须回 JSON：send_error 的 HTML 错误页到 Design 侧就成了
+        「Unexpected token '<' … is not valid JSON」，把已经确定的失败降级成
+        PROVIDER_OUTCOME_UNKNOWN，真实原因（素材暂存超时等）就查不出来了。
+        形状跟 ComfyUI 自己的校验错误一致，前端与 gateway 都按这个解析。"""
+        body = json.dumps({"error": {"type": err_type, "status_code": status,
+                                     "message": message},
+                           "node_errors": {}}, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _note_prompt_submission(self, request_json, resp, data, upstream) -> tuple[str, str] | None:
+        if not data or not self.server.router.state_dir:
+            return None
+        try:
+            resp_json = json.loads(data.decode("utf-8", "ignore"))
+        except ValueError:
+            resp_json = None
+        upstream_name = f"{upstream[0]}:{upstream[1]}"
+        seen = observe_prompt(self.server.router.state_dir, resp.status, request_json,
+                              resp_json, upstream_name)
+        if seen:
+            # 浏览器那条 WS 随时会断 → 自己再挂一条只读探针，③ 才不会变成「只有轮询」
+            threading.Thread(target=probe_generation,
+                             args=(upstream, self.server.router.state_dir, seen[0]),
+                             daemon=True).start()
+        return seen
+
     def _handle(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -1824,9 +1907,14 @@ class Handler(BaseHTTPRequestHandler):
                 # MiB 级响应最容易撞上）。上游那条连接是好的 —— 每次请求都用新建的
                 # HTTPConnection，小请求头不可能 EPIPE，读上游只会 EOF/RemoteDisconnected。
                 # 混进 upstream.error 会把一次成功的生成染成 ERR，所以分开记。
-                ev("client.disconnected", {"path": path, "err": str(exc),
-                                           "upstream": f"{upstream[0]}:{upstream[1]}",
-                                           "status": resp.status}, "info")
+                seen = (self._note_prompt_submission(request_json, resp, data, upstream)
+                        if route_path == "/prompt" else None)
+                disconnected = {"path": path, "err": str(exc),
+                                "upstream": f"{upstream[0]}:{upstream[1]}",
+                                "status": resp.status}
+                if seen:
+                    disconnected["prompt_id"], disconnected["sig"] = seen
+                ev("client.disconnected", disconnected, "info")
                 self.close_connection = True
                 return
             event = {"method": self.command, "path": path or "/",
@@ -1835,20 +1923,11 @@ class Handler(BaseHTTPRequestHandler):
                 prompt_id = self.server.router.view_prompt_id(route_path, query)
                 if prompt_id:
                     event["prompt_id"] = prompt_id
-            if self.command == "POST" and route_path == "/prompt" and data and self.server.router.state_dir:
-                try:
-                    resp_json = json.loads(data.decode("utf-8", "ignore"))
-                except ValueError:
-                    resp_json = None
-                seen = observe_prompt(self.server.router.state_dir, resp.status, request_json,
-                                      resp_json, event["upstream"])
+            if self.command == "POST" and route_path == "/prompt":
+                seen = self._note_prompt_submission(request_json, resp, data, upstream)
                 if seen:
                     # 会话锚点：观察层按 prompt_id 把 ③ 的帧归到这次，按 sig 找同类台账
                     event["prompt_id"], event["sig"] = seen
-                    # 浏览器那条 WS 随时会断 → 自己再挂一条只读探针，③ 才不会变成「只有轮询」
-                    threading.Thread(target=probe_generation,
-                                     args=(upstream, self.server.router.state_dir, seen[0]),
-                                     daemon=True).start()
             if resp.status >= 400:
                 event.update({
                     "origin": self.headers.get("Origin", ""),
@@ -1860,10 +1939,14 @@ class Handler(BaseHTTPRequestHandler):
                     event["responseBody"] = data[:500].decode("utf-8", "replace")
             ev("http.request", event, "warn" if resp.status >= 400 else "info")
         except (OSError, http.client.HTTPException) as exc:
+            timed_out = isinstance(exc, (TimeoutError, socket.timeout))
             ev("upstream.error", {"path": path, "err": str(exc)}, "error")
             if not getattr(self, "_response_started", False) and not self.wfile.closed:
                 try:
-                    self.send_error(502)
+                    self._send_error_json(
+                        504 if timed_out else 502,
+                        "proxy_upstream_timeout" if timed_out else "proxy_upstream_unavailable",
+                        f"{self.command} {path or '/'}: {exc}")
                 except OSError:
                     pass
             self.close_connection = True

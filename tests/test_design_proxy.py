@@ -1386,6 +1386,94 @@ def test_generation_tally_and_ws_tap_are_read_only():
         upstream.server_close()
 
 
+def test_prompt_submission_is_recorded_when_response_write_disconnects():
+    """上游已 200、回写时客户端断开：submit/prompt 映射/探针仍要建立，不能随 return 丢掉。"""
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        real_ev, real_active, real_attr = d.ev, dict(d.GEN_ACTIVE), dict(d.GEN_ATTR)
+        real_probe = d.probe_generation
+        d.GEN_ACTIVE.clear()
+        d.GEN_ATTR.clear()
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        probed = []
+        probe_started = threading.Event()
+
+        def fake_probe(upstream, data_dir, prompt_id):
+            probed.append((upstream, data_dir, prompt_id))
+            probe_started.set()
+
+        d.probe_generation = fake_probe
+        try:
+            body = json.dumps({"client_id": "c-abort", "prompt": {
+                "45": {"class_type": "LoadImage", "inputs": {"image": "h3-ref.png"}},
+                "38": {"class_type": "KSampler", "inputs": {"seed": 2876874496683744}},
+            }}).encode()
+            response_raw = b'{"prompt_id":"p-broken-pipe","number":1,"node_errors":{}}'
+
+            class FakeResponse:
+                status = 200
+                reason = "OK"
+
+                def read(self):
+                    return response_raw
+
+            class FakeConnection:
+                def __init__(self):
+                    self.closed = False
+                    self.requests = []
+
+                def request(self, method, path, body=None, headers=None):
+                    self.requests.append((method, path, body, headers))
+
+                def getresponse(self):
+                    return FakeResponse()
+
+                def close(self):
+                    self.closed = True
+
+            conn = FakeConnection()
+            router = d.Router([("127.0.0.1", 8001)], data)
+            handler = object.__new__(d.Handler)
+            handler.server = types.SimpleNamespace(
+                router=router, note_prompt_accepted=lambda: None)
+            handler.command = "POST"
+            handler.path = "/prompt"
+            handler.headers = {"Content-Type": "application/json"}
+            handler.close_connection = False
+            handler._response_started = True
+            handler.wfile = types.SimpleNamespace(closed=False)
+            handler._body = lambda: body
+            handler._stage_prompt_media = lambda idx, request_json: None
+            handler._upstream = lambda idx: (conn, router.upstreams[idx])
+            handler._headers = lambda: {}
+
+            def disconnect(resp, data):
+                raise BrokenPipeError("client gone")
+
+            handler._send_response = disconnect
+            handler._handle()
+
+            assert handler.close_connection is True and conn.closed is True
+            assert router.prompts["p-broken-pipe"] == 0
+            rows = _rows(d.generations_path(data), 1)
+            assert [r["ev"] for r in rows] == ["submit"], rows
+            assert rows[0]["promptId"] == "p-broken-pipe"
+            assert rows[0]["upstream"] == "127.0.0.1:8001"
+            sig = d.shim.workflow_signature(json.loads(body))
+            assert rows[0]["sig"] == sig
+            assert probe_started.wait(2), "断管后仍须启动只读 WS 探针"
+            assert probed == [(("127.0.0.1", 8001), data, "p-broken-pipe")]
+
+            events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+            disconnected = next(e for e in events if e.get("msg") == "client.disconnected")
+            assert disconnected["data"]["prompt_id"] == "p-broken-pipe"
+            assert disconnected["data"]["sig"] == sig
+            assert not [e for e in events if e.get("msg") == "upstream.error"]
+        finally:
+            d.ev, d.GEN_ACTIVE, d.GEN_ATTR = real_ev, real_active, real_attr
+            d.probe_generation = real_probe
+
+
 def test_generation_tally_ignores_failures_and_unattributable_frames():
     """[账] 的另一半：提交失败/没有 prompt_id 不落账；没提交过的帧一条都不算我们的。"""
     with tempfile.TemporaryDirectory() as data:
@@ -1597,6 +1685,224 @@ def test_prompt_stages_local_gateway_media_before_forwarding_and_skips_existing(
             proxy.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_prompt_media_stage_logs_step_timings_and_times_out_fast():
+    """暂存分段插桩：成功时 prompt.media 带每步毫秒；上游卡在 TCP 时按
+    MEDIA_STAGE_TIMEOUT 快速 504 + prompt.media.failed，不拖到 gateway 先放弃。"""
+    class SlowHeadUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_HEAD(self):
+            time.sleep(1.5)
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            self.server.requests.append(self.path)
+
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        userdata = os.path.join(data, "userdata")
+        os.makedirs(os.path.join(userdata, "input"))
+        with open(os.path.join(userdata, "input", "slow.png"), "wb") as fh:
+            fh.write(b"PNG-SLOW")
+        real_ev, real_timeout = d.ev, d.MEDIA_STAGE_TIMEOUT
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        d.MEDIA_STAGE_TIMEOUT = 0.3
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), SlowHeadUpstream)
+        upstream.daemon_threads = True
+        upstream.requests = []
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            router = d.Router([("127.0.0.1", upstream.server_address[1])], data)
+            proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            body = json.dumps({"client_id": "c-slow", "prompt": {
+                "1": {"class_type": "LoadImage", "inputs": {"image": "slow.png"}}
+            }}).encode()
+            status, _, raw = request(proxy.server_address[1], "POST", "/prompt", body,
+                                     {"Content-Type": "application/json"})
+            assert status == 504, (status, raw[:200])
+            # 失败体必须是 JSON：HTML 错误页到 Design 侧只剩「Unexpected token '<'」，
+            # gateway 会把已确定的失败记成 PROVIDER_OUTCOME_UNKNOWN
+            err_body = json.loads(raw.decode("utf-8"))
+            assert err_body["error"]["type"] == "proxy_upstream_timeout", err_body
+            assert err_body["error"]["status_code"] == 504
+            assert "/prompt" in err_body["error"]["message"]
+            assert err_body["node_errors"] == {}
+            assert upstream.requests == [], "暂存超时后不应继续转发 /prompt"
+            events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+            failed = next(e for e in events if e.get("msg") == "prompt.media.failed")
+            assert failed["lvl"] == "warn"
+            assert failed["data"]["refs"][0]["ref"] == "slow.png"
+            assert failed["data"]["refs"][0]["bytes"] == 8
+            assert "err" in failed["data"]["refs"][0]
+            assert failed["data"]["ms"] >= 250
+            assert any(e.get("msg") == "upstream.error" for e in events)
+        finally:
+            d.ev, d.MEDIA_STAGE_TIMEOUT = real_ev, real_timeout
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    # 快路径：每步耗时与动作进 prompt.media，转发照常
+    class FastMediaUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            if self.path.split("?", 1)[0] == "/upload/image":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "49")
+                self.end_headers()
+                self.wfile.write(b'{"name":"fast.png","subfolder":"","type":"input"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "50")
+            self.end_headers()
+            self.wfile.write(b'{"prompt_id":"p-fast","number":1,"node_errors":{}}')
+
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        userdata = os.path.join(data, "userdata")
+        os.makedirs(os.path.join(userdata, "input"))
+        with open(os.path.join(userdata, "input", "fast.png"), "wb") as fh:
+            fh.write(b"PNG-FAST")
+        real_ev = d.ev
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), FastMediaUpstream)
+        upstream.daemon_threads = True
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            router = d.Router([("127.0.0.1", upstream.server_address[1])], data)
+            proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            body = json.dumps({"client_id": "c-fast", "prompt": {
+                "1": {"class_type": "LoadImage", "inputs": {"image": "fast.png"}}
+            }}).encode()
+            status, _, raw = request(proxy.server_address[1], "POST", "/prompt", body,
+                                     {"Content-Type": "application/json"})
+            assert status == 200, (status, raw[:200])
+            events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+            media = next(e for e in events if e.get("msg") == "prompt.media")
+            ref = media["data"]["refs"][0]
+            assert ref["ref"] == "fast.png" and ref["action"] == "uploaded"
+            assert isinstance(ref["head_ms"], int) and isinstance(ref["upload_ms"], int)
+            assert isinstance(media["data"]["ms"], int)
+            assert media["data"]["uploaded"] == ["fast.png"]
+            # ① 与那次 /prompt 必须能连上：此刻还没有 prompt_id，只能带同源的 sig + client_id
+            assert media["data"]["client_id"] == "c-fast", media["data"]
+            assert media["data"]["sig"] == d.shim.workflow_signature(json.loads(body)), media["data"]
+            req = None
+            deadline = time.monotonic() + 2.0
+            while req is None and time.monotonic() < deadline:
+                events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+                req = next((e for e in events if e.get("msg") == "http.request"
+                            and e["data"].get("path") == "/prompt"), None)
+                if req is None:
+                    time.sleep(0.05)
+            assert req is not None, "POST /prompt 的 http.request 必须落在同一份日志里"
+            assert req["data"].get("sig") == media["data"]["sig"], (req["data"], media["data"])
+        finally:
+            d.ev = real_ev
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+
+def test_media_stage_budget_is_shared_across_refs():
+    """MEDIA_STAGE_TIMEOUT 是**整段**素材暂存的预算，不是每步各一份：第二张图卡住时也要在
+    预算内收线（HEAD+上传 各算一份会叠到 90 s+，又把 gateway 的 60 s 结论甩在前面）。"""
+    class SecondRefStalls(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.server.uploads >= 1:          # 第一张已传完 → 这次卡在 HEAD
+                time.sleep(30)
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if self.path.split("?", 1)[0] == "/upload/image":
+                self.server.uploads += 1
+                payload = b'{"name":"a.png","subfolder":"","type":"input"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        userdata = os.path.join(data, "userdata")
+        os.makedirs(os.path.join(userdata, "input"))
+        for name in ("a.png", "b.png"):
+            with open(os.path.join(userdata, "input", name), "wb") as fh:
+                fh.write(b"PNG-X")
+        real_ev, real_timeout = d.ev, d.MEDIA_STAGE_TIMEOUT
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        d.MEDIA_STAGE_TIMEOUT = 1.0
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), SecondRefStalls)
+        upstream.daemon_threads = True
+        upstream.uploads = 0
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            router = d.Router([("127.0.0.1", upstream.server_address[1])], data)
+            proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            body = json.dumps({"client_id": "c-two", "prompt": {
+                "1": {"class_type": "LoadImage", "inputs": {"image": "a.png"}},
+                "2": {"class_type": "LoadImage", "inputs": {"image": "b.png"}}}}).encode()
+            t0 = time.monotonic()
+            status, _, raw = request(proxy.server_address[1], "POST", "/prompt", body,
+                                     {"Content-Type": "application/json"})
+            took = time.monotonic() - t0
+            assert status == 504, (status, raw[:200])
+            assert took < 2.0, f"预算必须整段共享，实测 {took:.2f}s"
+            assert json.loads(raw)["error"]["type"] == "proxy_upstream_timeout"
+            events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+            failed = next(e for e in events if e.get("msg") == "prompt.media.failed")
+            refs = failed["data"]["refs"]
+            assert refs[0]["action"] == "uploaded", refs[0]
+            assert "timeout" in refs[1].get("err", ""), refs[1]
+            assert failed["data"]["uploaded"] == ["a.png"], failed["data"]
+            assert upstream.uploads == 1, "预算用尽后不该继续传第二张"
+        finally:
+            d.ev, d.MEDIA_STAGE_TIMEOUT = real_ev, real_timeout
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

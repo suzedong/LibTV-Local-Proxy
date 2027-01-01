@@ -472,10 +472,13 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
             "" if dsvc["loaded"] else
             "python3 ctl.py design-install-service --force（重新 bootstrap）；"
             "只想本次会话用就 design-uninstall-service 后 design-up")
-        add("常驻 design 副本 == 工作区", WARN if dsvc["drift"] else OK,
-            f"跑 {dsvc['dir']}" + ("" if not dsvc["drift"] else f"；过期/缺失 {dsvc['drift']}"),
-            "python3 ctl.py design-install-service --force（重写副本并重新 bootstrap）"
-            if dsvc["drift"] else "")
+        stale = dsvc.get("runtime_stale") or []
+        add("常驻 design 副本 == 工作区", WARN if (dsvc["drift"] or stale) else OK,
+            f"跑 {dsvc['dir']}" + ("" if not dsvc["drift"] else f"；过期/缺失 {dsvc['drift']}")
+            + (f"；{'; '.join(stale)}" if stale else ""),
+            "python3 ctl.py design-install-service --force（重写副本并重新 bootstrap）" if dsvc["drift"]
+            else (f"launchctl kickstart -k {service_domain()}/{DESIGN_SERVICE_LABEL}"
+                  "（副本已新于进程，只差重载）" if stale else ""))
 
     # 客户端升级的第 365 天：安装态还钉在旧 bundle 上，但 18188 照样应答 ——
     # 不比对就会把「健康」读错，所以只要状态根有 current.json 就报这一行。
@@ -2615,6 +2618,113 @@ def dreq(e: dict, method: str, prefix: str, ok: bool = True) -> bool:
     return (200 <= st < 400) if ok else (st >= 400)
 
 
+def _design_index(evs: list[dict]) -> dict:
+    """一次遍历给 Design 事件建索引：每条事件只算一次路径/状态/归属，任务摘要循环不再反复扫全量。"""
+    idx: dict = {
+        "all": [], "by_up": {}, "prompt_ok_all": [], "prompt_bad_all": [],
+        "ws_open": [], "ws_closed": [], "ps": [], "ps_by_pid": {},
+        "finish": [], "finish_by_pid": {}, "remote": [], "fail_pool": [],
+    }
+
+    def bucket(up: str) -> dict:
+        b = idx["by_up"].get(up)
+        if b is None:
+            b = idx["by_up"][up] = {
+                "all": [], "prompt_ok": [], "prompt_bad": [], "upload_ok": [], "upload_bad": [],
+                "obj": [], "hist": [], "view": [], "post_prompt_exact": [],
+                "media_ok": [], "media_bad": [],
+            }
+        return b
+
+    for e in evs:
+        d = e.get("data") or {}
+        t = e.get("_t") or 0.0
+        up = str(d.get("upstream") or "")
+        msg = e.get("msg")
+        meth = str(d.get("method") or "")
+        path = dpath(e)
+        try:
+            st = int(d.get("status") or 0)
+            parsed_st = True
+        except (TypeError, ValueError):
+            st, parsed_st = 0, False
+        fpid = str(d.get("prompt_id") or d.get("promptId") or "")
+        hpid = None
+        if msg == "http.request" and meth.upper() == "GET" and path.startswith("/history"):
+            m = re.search(r"/history/([^/?]+)", path)
+            if m:
+                hpid = urllib.parse.unquote(m.group(1))
+        rec = (e, t, up, msg, meth, path, st, parsed_st, fpid, hpid)
+        idx["all"].append(rec)
+        if up:
+            bucket(up)["all"].append(rec)
+        is_http = msg == "http.request"
+        is_pb = is_ub = False
+        if is_http:
+            mu = meth.upper()
+            ok_st = parsed_st and 200 <= st < 400
+            bad_st = (not parsed_st) or st >= 400
+            if mu == "POST" and path.startswith("/prompt"):
+                if ok_st:
+                    b = bucket(up)
+                    b["prompt_ok"].append(rec)
+                    idx["prompt_ok_all"].append(rec)
+                elif bad_st:
+                    b = bucket(up)
+                    b["prompt_bad"].append(rec)
+                    idx["prompt_bad_all"].append(rec)
+                    is_pb = True
+            if mu == "POST" and path.startswith("/upload/image"):
+                b = bucket(up)
+                if ok_st:
+                    b["upload_ok"].append(rec)
+                elif bad_st:
+                    b["upload_bad"].append(rec)
+                    is_ub = True
+            if mu == "GET" and ok_st:
+                if path.startswith("/object_info"):
+                    bucket(up)["obj"].append(rec)
+                if path.startswith("/history"):
+                    bucket(up)["hist"].append(rec)
+                if path.startswith("/view"):
+                    bucket(up)["view"].append(rec)
+        if msg == "prompt.media":
+            # H3/Design 的参考素材是反代自己 PUT 上去的，客户端侧没有 /upload 可对；
+            # 这条事件带 ms 与 sig，是 ① 唯一可归属的口径。
+            bucket(up)["media_ok"].append(rec)
+        elif msg == "prompt.media.failed":
+            bucket(up)["media_bad"].append(rec)
+        if meth == "POST" and path == "/prompt":
+            # 旧口径 prompt_times 不要求 msg==""（原实现只看 data.method 与 dpath）
+            bucket(up)["post_prompt_exact"].append(rec)
+        if msg == "ws.open":
+            idx["ws_open"].append(rec)
+        elif msg == "ws.closed":
+            idx["ws_closed"].append(rec)
+        elif msg == "prompt.submitted":
+            idx["ps"].append(rec)
+            if fpid and fpid not in idx["ps_by_pid"]:
+                idx["ps_by_pid"][fpid] = rec
+        elif msg == "generation.finish":
+            idx["finish"].append(rec)
+            if fpid:
+                idx["finish_by_pid"][fpid] = rec      # 后者覆盖前者 = 旧实现的 reversed() 取末条
+        elif str(msg or "").startswith("remote."):
+            idx["remote"].append(rec)
+        if (msg in DSEG_FAIL_MSGS or msg == "remote.error"
+                or (msg == "generation.finish" and d.get("phase") == "error")
+                or is_pb or is_ub):
+            idx["fail_pool"].append(rec)
+    return idx
+
+
+_EMPTY_DESIGN_BUCKET: dict = {
+    "all": [], "prompt_ok": [], "prompt_bad": [], "upload_ok": [], "upload_bad": [],
+    "obj": [], "hist": [], "view": [], "post_prompt_exact": [],
+    "media_ok": [], "media_bad": [],
+}
+
+
 def _chain_start(cands: list[dict], from_t: float) -> float | None:
     """会话起点：从 from_t 往回沿锚点请求串链，间隔超过 DSEG_START_GAP 就断，取链首。
 
@@ -2634,99 +2744,117 @@ def _chain_start(cands: list[dict], from_t: float) -> float | None:
 
 def design_attempt(evs: list[dict], now: float, prompt: dict | None = None,
                    gw: dict | None = None, views_ambiguous: bool = False,
-                   next_prompt_at: float | None = None) -> dict | None:
+                   next_prompt_at: float | None = None,
+                   _idx: dict | None = None) -> dict | None:
     """指定这次生成的段边界；未给 prompt 时保持旧的「最近一次」语义。
 
     只有素材没有提交（Design 卡在传图 / 上游 413）也算「有一次」：那时 ① 就是进行中段，
     四段照样有主角 —— 这正是原型里最该被看见的那一屏。
+
+    _idx 是 _design_index(evs) 的预索引；给了就只扫本任务所属 upstream 的分桶，
+    不再对全量事件反复做 dreq/dpath（TUI 每帧要算全部历史任务）。
     """
+    idx = _idx if _idx is not None else _design_index(evs)
     ups_of = lambda e: str((e.get("data") or {}).get("upstream") or "")
+
+    def rec_e(r) -> dict:
+        return r[0]
+
     if prompt is None:
-        pe0 = next((e for e in reversed(evs) if dreq(e, "POST", "/prompt")), None)
-        pb0 = next((e for e in reversed(evs) if dreq(e, "POST", "/prompt", ok=False)), None)
+        pe0 = rec_e(idx["prompt_ok_all"][-1]) if idx["prompt_ok_all"] else None
+        pb0 = rec_e(idx["prompt_bad_all"][-1]) if idx["prompt_bad_all"] else None
         prompt = max((e for e in (pe0, pb0) if e is not None), key=lambda e: e.get("_t") or 0.0,
                      default=None)
     pe = prompt if prompt is not None and dreq(prompt, "POST", "/prompt") else None
     pb = prompt if prompt is not None and dreq(prompt, "POST", "/prompt", ok=False) else None
     at = prompt.get("_t") or 0.0 if prompt else 0.0
-    ups = ups_of(prompt) if prompt else next(
-        (ups_of(e) for e in reversed(evs)
-         if ups_of(e) and dpath(e) not in ("/system_stats", "/features")), "")
+    ups = ups_of(prompt) if prompt else ""
+    if prompt is None:
+        for r in reversed(idx["all"]):
+            up_r, path_r = r[2], r[5]
+            if up_r and path_r not in ("/system_stats", "/features"):
+                ups = up_r
+                break
+    b = idx["by_up"].get(ups, _EMPTY_DESIGN_BUCKET)
     if prompt is None and ups:
-        at = max((e.get("_t") or 0.0 for e in evs if ups_of(e) == ups), default=0.0)
-    prompt_times = [e.get("_t") or 0.0 for e in evs
-                    if e is not prompt and (e.get("data") or {}).get("method") == "POST"
-                    and dpath(e) == "/prompt" and ups_of(e) == ups]
+        at = max((r[1] for r in idx["all"] if r[2] == ups), default=0.0)
+    prompt_times = [r[1] for r in b["post_prompt_exact"]
+                    if r[0] is not prompt]
     previous_prompt_at = max((t for t in prompt_times if t < at), default=0.0) if prompt else 0.0
 
-    def upload_mine(e: dict) -> bool:
-        t = e.get("_t") or 0.0
+    def upload_mine(r) -> bool:
+        t = r[1]
         return previous_prompt_at < t <= at if prompt else True
 
-    uploads = [e for e in evs if ups_of(e) == ups and dreq(e, "POST", "/upload/image")
-               and upload_mine(e)]
-    bad_uploads = [e for e in evs if ups_of(e) == ups
-                   and dreq(e, "POST", "/upload/image", ok=False) and upload_mine(e)]
+    uploads = [r[0] for r in b["upload_ok"] if upload_mine(r)]
+    bad_uploads = [r[0] for r in b["upload_bad"] if upload_mine(r)]
     if not uploads and not bad_uploads and prompt is None:
         return None
     # 上传失败后 Design 会重试：① 的终点取「最后一次尝试」，成功或失败都算把这段停在哪儿说清楚
     upload_end = max((e.get("_t") or 0.0 for e in uploads + bad_uploads), default=None)
+    # H3/Design 的参考素材是反代自己 PUT 到实例的，客户端侧没有 /upload 可对；那条
+    # prompt.media 带 ms（整段暂存耗时）与 sig（与那次 /prompt 同源），是 ① 唯一可归属口径。
+    psig = str(((prompt or {}).get("data") or {}).get("sig") or "")
+
+    def media_mine(r) -> bool:
+        if r[1] <= previous_prompt_at or (prompt is not None and r[1] > at):
+            return False
+        msig = str(((r[0]).get("data") or {}).get("sig") or "")
+        return not msig or not psig or msig == psig
+
+    media_ok = [r[0] for r in b["media_ok"] if media_mine(r)]
+    media_bad = [r[0] for r in b["media_bad"] if media_mine(r)]
+    media_end = max((e.get("_t") or 0.0 for e in media_ok + media_bad), default=None)
+    # ms 是反代自己量的暂存秒数，不是两个事件相减，因此可以照实显示（④ 的 durationMs 同理）
+    media_ms = sum(float(((e.get("data") or {}).get("ms") or 0.0)) for e in media_ok)
     after = at if prompt else (upload_end or at)
     anchors = uploads + bad_uploads + [
-        e for e in evs if ups_of(e) == ups and dreq(e, "GET", "/object_info")
-        and (e.get("_t") or 0.0) > previous_prompt_at]
+        r[0] for r in b["obj"] if r[1] > previous_prompt_at]
     t0 = _chain_start(anchors, upload_end or at)
     if t0 is None:
-        ws = [e for e in evs if e.get("msg") == "ws.open" and (e.get("_t") or 0.0) <= at
-              and at - (e.get("_t") or 0.0) <= DSEG_START_GAP]
+        ws = [r[0] for r in idx["ws_open"] if r[1] <= at and at - r[1] <= DSEG_START_GAP]
         t0 = max((e.get("_t") or 0.0 for e in ws), default=None)
     # [帧]/[账] 之后才有的字段：prompt_id（把远端帧归到这次）、工作流签名（找同类台账）、
     # 收线帧（executing:{node:null} 落在台账里 = 远端真算完了，不必再拿首个 /view 当替身）
     pd = str(((prompt or {}).get("data") or {}).get("prompt_id") or "")
     if not pd:
-        sub = next((e for e in reversed(evs) if e.get("msg") == "prompt.submitted"
-                    and abs((e.get("_t") or 0.0) - at) <= 5.0), None)
+        sub = next((r[0] for r in reversed(idx["ps"]) if abs(r[1] - at) <= 5.0), None)
         pd = str(((sub or {}).get("data") or {}).get("prompt_id") or "")
     if not pd and gw:
         pd = str(gw.get("provider_task_id") or "")
 
-    def history_mine(e: dict) -> bool:
-        path = dpath(e)
-        m = re.search(r"/history/([^/?]+)", path)
-        if m:
-            return bool(pd) and urllib.parse.unquote(m.group(1)) == pd
+    def history_mine(r) -> bool:
+        if r[9] is not None:
+            return bool(pd) and r[9] == pd
         # 裸 /history 是聚合响应；同实例并发且无法区分内容时，不算当前任务的边界。
         # 即使两次提交没有重叠，较早任务也不能把下一次提交后的轮询算到自己头上。
-        t = e.get("_t") or 0.0
         return not (views_ambiguous
-                    or (next_prompt_at is not None and t >= next_prompt_at))
+                    or (next_prompt_at is not None and r[1] >= next_prompt_at))
 
-    hist_events = [e for e in evs if ups_of(e) == ups and dreq(e, "GET", "/history")
-                   and (e.get("_t") or 0.0) > after and history_mine(e)]
+    hist_events = [r[0] for r in b["hist"] if r[1] > after and history_mine(r)]
     hist = hist_events[0] if hist_events else None
 
-    def view_mine(e: dict) -> bool:
-        fpid = str((e.get("data") or {}).get("prompt_id") or "")
+    def view_mine(r) -> bool:
+        fpid = r[8]
         if fpid:
             return fpid == pd
         # 旧 proxy 的 /view 没有 prompt_id；同实例并发时宁可 unknown，也不猜产物归属。
-        t = e.get("_t") or 0.0
         return not (views_ambiguous
-                    or (next_prompt_at is not None and t >= next_prompt_at))
+                    or (next_prompt_at is not None and r[1] >= next_prompt_at))
 
-    views = [e for e in evs if ups_of(e) == ups and dreq(e, "GET", "/view")
-             and (e.get("_t") or 0.0) > after and view_mine(e)]
+    views = [r[0] for r in b["view"] if r[1] > after and view_mine(r)]
     sig = (str(((prompt or {}).get("data") or {}).get("sig") or "")
-           or str(((next((e for e in evs if e.get("msg") == "prompt.submitted"
-                          and str((e.get("data") or {}).get("prompt_id") or "") == pd),
-                    None) or {}).get("data") or {}).get("sig") or ""))
-    fin = next((e for e in reversed(evs) if e.get("msg") == "generation.finish" and pd
-                and str((e.get("data") or {}).get("promptId") or "") == pd), None)
+           or str((((idx["ps_by_pid"].get(pd) or (None,))[0] or {}).get("data") or {})
+                  .get("sig") or ""))
+    fin = idx["finish_by_pid"].get(pd)[0] if pd and pd in idx["finish_by_pid"] else None
     fd = (fin or {}).get("data") or {}
     computed_at = None if fin else ((gw or {}).get("computed_at") if gw else None)
     return {"prompt": prompt, "prompt_at": (at if prompt else None), "t0": t0, "after": after,
             "prompt_ok": pe is not None and (pb is None or (pe.get("_t") or 0) >= (pb.get("_t") or 0)),
             "upstream": ups or None, "upload_end": upload_end,
+            "media_end": media_end, "media_ms": (media_ms or None),
+            "media_events": len(media_ok) + len(media_bad),
+            "bad_media_events": media_bad,
             "uploads": len(uploads), "bad_uploads": len(bad_uploads),
             "bad_upload_events": bad_uploads,
             "hist": hist, "hist_at": (hist or {}).get("_t"), "hist_events": hist_events,
@@ -2835,14 +2963,19 @@ def design_gateway_stage_state(gw: dict, health: str, health_lvl: str,
     live = end is None
     el = max(0.0, (now if live else end) - t0)
     p50, mx = DESIGN_GATEWAY_BUDGET
+    # gateway 说「已提交」但反代没有这次 /prompt：③ 的边界是「不知道」，不是「还没开始」
+    tail = ("没有 POST /prompt" if not gw.get("reached_prompt")
+            else "gateway 已 submit，但 18188 没有这次 POST /prompt 的记录（失败在素材暂存/转发之前）")
     if end is not None:
         phase = gw.get("phase") or "submit"
         where = "前端编译" if phase == "compile.begin" else f"gateway {phase}"
         detail = gw.get("message") or gw.get("code") or "见 gateway 日志"
-        why = f"② {where}失败：{detail}；没有 POST /prompt"
+        why = f"② {where}失败：{detail}；{tail}"
         level = ERR
     else:
-        why = f"② 正在初始化/编译内嵌 ComfyUI，尚未 POST /prompt · 已 {dur(el)}"
+        why = (f"② gateway 已 submit，但 18188 还没这次 POST /prompt · 已 {dur(el)}"
+               if gw.get("reached_prompt")
+               else f"② 正在初始化/编译内嵌 ComfyUI，尚未 POST /prompt · 已 {dur(el)}")
         level = OK
         if el > mx:
             why += f"；超过 {ago(mx)}，可能撞上前端初始化超时"
@@ -2857,7 +2990,8 @@ def design_gateway_stage_state(gw: dict, health: str, health_lvl: str,
            "done_phase": None, "remote_s": None, "samples": None, "rnode": None}
     segs = {"d1": {"state": "hole", "el": None},
             "d2": {"state": "cur" if live else "fail", "el": el, "at": end},
-            "d3": {"state": "wait", "el": None}, "d4": {"state": "wait", "el": None}}
+            "d3": {"state": "wait" if not gw.get("reached_prompt") else "hole", "el": None},
+            "d4": {"state": "wait", "el": None}}
     summary = {k: gw.get(k) for k in ("task_id", "submission_id", "capability", "begin_at",
                                       "compile_at", "end_at", "phase", "code", "message",
                                       "reached_prompt")}
@@ -2937,13 +3071,17 @@ def ups_of_event(e: dict) -> str:
 _AUTO_ENTRY = object()
 
 
-def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
-    """当前选中任务的四段状态；默认最新，s['design_select'] 可用完整 id/前缀切换。"""
+def design_stage_state(s: dict, _entry=_AUTO_ENTRY, _idx: dict | None = None) -> dict | None:
+    """当前选中任务的四段状态；默认最新，s['design_select'] 可用完整 id/前缀切换。
+
+    _idx 由自动入口建一次后传给每个任务，避免每帧对全量事件重复建索引。
+    """
     if _entry is _AUTO_ENTRY:
         evs = [e for e in (s.get("design_evs") or []) if e.get("src") == "design"]
+        idx = _design_index(evs)
         entries = design_task_entries(evs, s.get("design_gw_evs") or [])
         if not entries:
-            return design_stage_state(s, _entry=None)
+            return design_stage_state(s, _entry=None, _idx=idx)
         wanted = str(s.get("design_select") or "").strip()
         chosen = entries[0]
         if wanted:
@@ -2954,10 +3092,10 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
                            or str(e.get("prompt_id") or "").startswith(wanted)
                            or str((e.get("gw") or {}).get("task_id") or "").startswith(wanted)),
                           entries[0])
-        st = design_stage_state(s, _entry=chosen)
+        st = design_stage_state(s, _entry=chosen, _idx=idx)
         tasks = []
         for e in entries:
-            x = st if e is chosen else design_stage_state(s, _entry=e)
+            x = st if e is chosen else design_stage_state(s, _entry=e, _idx=idx)
             g = e.get("gw") or {}
             tasks.append({"key": e["key"], "task_id": g.get("task_id"),
                           "prompt_id": e.get("prompt_id"), "selected": e is chosen,
@@ -2990,13 +3128,17 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
                 "view_age": None, "polls": 0, "polls_rate": None, "att": None,
                 "hist_age": None, "closed": None, "cur": None, "key": None}
     evs = [e for e in (s.get("design_evs") or []) if e.get("src") == "design"]
+    idx = _idx if _idx is not None else _design_index(evs)
     entry = _entry if isinstance(_entry, dict) else None
     prompt = (entry or {}).get("prompt")
     gw = (entry or {}).get("gw")
     att = design_attempt(evs, now, prompt=prompt, gw=gw,
                         views_ambiguous=bool((entry or {}).get("views_ambiguous")),
-                        next_prompt_at=(entry or {}).get("next_prompt_at"))
-    if gw and not gw["reached_prompt"] and not prompt:
+                        next_prompt_at=(entry or {}).get("next_prompt_at"), _idx=idx)
+    if gw and not prompt:
+        # 只有 gateway 侧证据（这次没在 18188 留下 POST /prompt，素材暂存就失败时就是这样）：
+        # 主角必须是这个 gateway 任务，绝不能回退成「窗口里最近一次 /prompt」——
+        # 那是另一个任务的边界，会把两小时前的失败画成「正在跟的这次 · 已用 150m」。
         return design_gateway_stage_state(gw, health, lvl, extra_h, now)
     if att is None:
         return {"health": health, "health_level": lvl, "health_extra": extra_h,
@@ -3027,6 +3169,10 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
             next_prompt_at = (entry or {}).get("next_prompt_at")
             if next_prompt_at is not None and t >= next_prompt_at:
                 return False
+            # 既没有 prompt_id 也没有 upstream（代理自己判定的 /prompt 失败就是这样）：
+            # 离这次提交已超过 DSEG_LIVE 就归不到这次，别把别人的失败挂到早已收线的旧任务上。
+            if not d.get("upstream") and t - att["after"] > DSEG_LIVE:
+                return False
             # 重叠期间的 upstream.error / 无 id /view 错误无法辨认属于哪一路；宁可不报，也不串任务。
             if (entry or {}).get("views_ambiguous") and t >= att["after"]:
                 return False
@@ -3036,14 +3182,17 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
                 or dreq(e, "POST", "/prompt", ok=False)
                 or dreq(e, "POST", "/upload/image", ok=False))
 
-    fails = [e for e in evs if fail_mine(e)]
+    fails = [r[0] for r in idx["fail_pool"] if fail_mine(r[0])]
     if gw and gw.get("status_failed") and gw.get("status_event"):
         fails.append(gw["status_event"])
     fails = sorted(fails, key=lambda e: e.get("_t") or 0)
     status_failed = bool((gw or {}).get("status_failed"))
     end = att["view_at"]                       # 只界定 ④；任务失败时间不能伪装成产物回传
     status_at = (gw or {}).get("status_at") if (gw or {}).get("status") in ("computed", "failed") else None
-    terminal_at = end or att["done_at"] or status_at
+    # 这次提交以 4xx 收尾时，失败那一刻就是终点：没有产物 ≠ 还在跑，
+    # 否则两小时前那次 400 会被一直显示成「正在跟的这次 · 已用 150m」。
+    prompt_fail_at = att["prompt_at"] if (att["prompt"] and not att["prompt_ok"]) else None
+    terminal_at = end or att["done_at"] or status_at or prompt_fail_at
     live = (not status_failed and terminal_at is not None and now - terminal_at <= DSEG_LIVE) \
         if terminal_at is not None else not status_failed
     total = (now if live or terminal_at is None else terminal_at) - t0
@@ -3051,7 +3200,7 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
     # ③ 的终点优先用**收线帧**（远端推的 executing:{node:null}，反代旁路读进台账）；
     # 没有帧（旧日志 / 浏览器那条 WS 断了）才退回「第一个 /view」这个替身。
     # ④ 始终由 /view 界定：第一个 → 最后一个，跨度用 durationMs 求和。
-    bounds = {"d1": (att["upload_end"] if att["prompt"] else None),
+    bounds = {"d1": ((att["upload_end"] or att.get("media_end")) if att["prompt"] else None),
               "d2": (att["prompt_at"] if att["prompt_ok"] else None),
               "d3": (att["done_at"] or att["view_first"]), "d4": end}
     segs: dict = {}
@@ -3074,6 +3223,11 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
             cur_key = k
         else:
             segs[k] = {"state": "wait", "el": None}
+    if (att.get("media_ms") and att.get("upload_end") is None
+            and bounds["d1"] is not None and segs["d1"]["state"] in ("hole", "done")):
+        # ① 的这段秒数是反代自己量的（prompt.media.ms：HEAD + PUT 的整段暂存），不是两个事件
+        # 相减，所以 6.3 s 这类短暂存也能照实画，不再退回「边界未知」。
+        segs["d1"] = {"state": "done", "el": att["media_ms"] / 1000.0, "at": bounds["d1"]}
     if segs["d4"]["state"] == "done" and att["view_ms"]:
         # ④ 画的是「传了多少秒」，不是「第一路到最后一路隔了多久」——后者是 Design 隔多久去取
         # 下一块产物，不是回传耗时；相隔值另存 span 给判断行用
@@ -3083,6 +3237,19 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
         # 同实例并发 + 旧日志的 /view 无 prompt_id：③ 已有 gateway 结论，④ 只能标边界未知。
         segs["d4"] = {"state": "hole", "el": None}
         cur_key = "d4"
+    if (att["prompt"] is not None and not att["prompt_ok"] and att["prompt_at"] is not None
+            and segs["d2"]["state"] != "wait"):
+        # 这次提交被上游 4xx 拒（missing_node_type、413、image too large…）：② 就是终点。
+        # 以前它画成「进行中」，等于让一次已死的提交一直占着「正在跟的这次」。
+        prev_b = bounds["d1"] if bounds["d1"] is not None else t0
+        segs["d2"] = {"state": "fail",
+                      "el": max(0.0, att["prompt_at"]
+                                - (prev_b if prev_b is not None else att["prompt_at"])),
+                      "at": att["prompt_at"]}
+        for kk in ("d3", "d4"):
+            if segs[kk]["state"] in ("cur", "hole"):
+                segs[kk] = {"state": "wait", "el": None}
+        cur_key = "d2"
     # history 轮询 = Design 前端每 ~1-2 s 打一次本地反代，它只证明「这次任务没被放弃」，
     # 不证明那台卡在算（与通路 1 同一条禁令：别把本地轮询当远端活性）。
     polls = att["hist_events"]
@@ -3091,9 +3258,9 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
         dt = (polls[-1].get("_t") or 0) - (polls[0].get("_t") or 0)
         if dt > 0:
             polls_rate = (len(polls) - 1) / dt
-    closed = [e for e in evs if e.get("msg") == "ws.closed"
-              and att["after"] <= (e.get("_t") or 0)
-              and (att["hist_at"] is None or (e.get("_t") or 0) <= att["hist_at"])]
+    closed = [r[0] for r in idx["ws_closed"]
+              if att["after"] <= r[1]
+              and (att["hist_at"] is None or r[1] <= att["hist_at"])]
     # [帧]：反代在浏览器那条 WS 上顺路读的远端帧。三张 4090 是共用的 → 归属只认 prompt_id；
     # 没有 prompt_id（旧日志）时谈不上归属，别假装归到了这次。
     def _mine(e: dict) -> bool:
@@ -3108,8 +3275,8 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
             not pid and e.get("msg") == "remote.status"
             and (next_prompt_at is None or t < next_prompt_at))
 
-    frames = [e for e in evs if str(e.get("msg") or "").startswith("remote.")
-              and (e.get("_t") or 0) > att["after"] and _mine(e)]
+    frames = [r[0] for r in idx["remote"]
+              if r[1] > att["after"] and _mine(r[0])]
     prog = [e for e in frames if e.get("msg") == "remote.progress"]
     pd_last = (prog[-1].get("data") or {}) if prog else {}
     rsamp = ((pd_last.get("value"), pd_last.get("max")) if prog else None)
@@ -3118,11 +3285,10 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY) -> dict | None:
                 if e.get("msg") == "remote.status"), None)
     rerr = next((e for e in frames if e.get("msg") == "remote.error"), None)
     # [账]：同一工作流签名（class_type + 模型名，不含提示词）的历史 remote_s = 同类分布
-    same = sorted(float((e.get("data") or {}).get("remote_s")) for e in evs
-                  if e.get("msg") == "generation.finish"
-                  and (e.get("data") or {}).get("phase") == "executed"
-                  and isinstance((e.get("data") or {}).get("remote_s"), (int, float))
-                  and (not att["sig"] or (e.get("data") or {}).get("sig") == att["sig"]))
+    same = sorted(float((r[0].get("data") or {}).get("remote_s")) for r in idx["finish"]
+                  if (r[0].get("data") or {}).get("phase") == "executed"
+                  and isinstance((r[0].get("data") or {}).get("remote_s"), (int, float))
+                  and (not att["sig"] or (r[0].get("data") or {}).get("sig") == att["sig"]))
     cohort_n = len(same)
     key = cur_key or "d4"
     p50, mx = DESIGN_BUDGET[key]
@@ -3258,7 +3424,8 @@ def design_stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
                 f"gateway {gw.get('task_id') or '—'}"]
         if cap:
             bits.append(cap)
-        bits += ["未到 POST /prompt", f"已用 {dur(st['total'])}"]
+        bits += [("未到 POST /prompt" if not gw.get("reached_prompt")
+                  else "18188 无这次 /prompt 记录"), f"已用 {dur(st['total'])}"]
     else:
         pid = str((att.get("prompt_id") or ""))[:8]
         bits = [f"{'正在跟的这次' if st['live'] else '最近一次'}"]
@@ -3316,6 +3483,8 @@ def design_stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
             bar, tail = "░" * SEG_BAR, "等待"
         if k == "d1" and att["uploads"] and sg["state"] in ("done", "cur"):
             tail = f"{tail} /upload×{att['uploads']}"
+        elif k == "d1" and att.get("media_events") and sg["state"] == "done":
+            tail = f"{tail} 素材×{att['media_events']}"
         if k == "d3":
             if st.get("budget_source") == "cohort":
                 exp = (f"同类实测 p50 {ago(p50)} / max {ago(mx)}"
@@ -3359,7 +3528,9 @@ def design_stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
             seq.append(f"{gw.get('phase') or 'submit.failed'} t+{dur(gw['end_at'] - st['t0'])}")
         out.append(cut("依据  " + " → ".join(seq) + "（客户端 gateway 诊断）", w))
         out.append(cut("边界  gateway 尚未把 POST /prompt 交到 18188；③/④ 保持等待，"
-                       "这里的失败不是远端执行错误", w))
+                       "这里的失败不是远端执行错误" if not gw.get("reached_prompt") else
+                       "边界  gateway 记到 submit.begin，但 18188 没有这次 POST /prompt 的记录 →"
+                       " ③ 边界未知；失败发生在 Design↔反代之间（素材暂存/转发），不是远端执行错误", w))
         if st["fails"]:
             e = st["fails"][0]
             out.append(cut(f"失败码  {e.get('msg')}：{json.dumps(e.get('data') or {}, ensure_ascii=False)[:220]}", w))
@@ -3368,6 +3539,9 @@ def design_stage_lines(st: dict, w: int, detail: bool = False) -> list[str]:
         seq = []
         if att["upload_end"]:
             seq.append(f"/upload/image t+{dur(att['upload_end'] - st['t0'])}")
+        elif att.get("media_end"):
+            seq.append(f"反代暂存素材 t+{dur(att['media_end'] - st['t0'])}"
+                       f"（实测 {(att.get('media_ms') or 0) / 1000.0:.1f}s）")
         if att["prompt_at"]:
             seq.append(f"POST /prompt t+{dur(att['prompt_at'] - st['t0'])}")
         if att["done_at"]:
@@ -3564,7 +3738,9 @@ def design_block(d: dict, w: int) -> list[str]:
         out.append(cut(f" {MARK[INFO]} 18188 未运行 · python3 ctl.py design-up 启动"
                        "（不随 libtv-h3 自动启动）", w))
     out.append(cut(f" backend  {d.get('version') or '—'} / {d.get('buildId') or '—'}"
-                   f" · managedBy={d.get('managedBy') or '—'}", w))
+                   f" · managedBy={d.get('managedBy') or '—'}"
+                   + (" · ⚠️ backend-state 记录值过期（现役 pid 见上）"
+                      if d.get("stateStale") else ""), w))
     out.append(cut(f" 亲和     clients={rt.get('clients', 0)} prompts={rt.get('prompts', 0)}"
                    f" files={rt.get('files', 0)} names={rt.get('names', 0)}"
                    f" · last={rt.get('last') or '—'}", w))
@@ -3644,7 +3820,19 @@ def render(s: dict, width: int = 100, drill: int = 0,
         return OK if (s["ts"] - (e.get("_t") or 0.0)) <= 3 * HB_EVERY[src] else WARN
 
     stg = None if design_only else stage_state(s)
-    dstg = design_stage_state(s) if design_only else None
+    dstg = None
+    if design_only:
+        # 同一份快照一帧里会被 render 多次（ev_max 适配循环 + 最终绘制）：四段判定按快照复用，
+        # 只有快照对象/选中任务变了才重算（判定仍只在 design_stage_state）。
+        memo = s.get("_dstg_memo")
+        key = (id(s.get("design_evs")), len(s.get("design_evs") or []),
+               id(s.get("design_gw_evs")), len(s.get("design_gw_evs") or []),
+               s.get("design_select") or "", s.get("ts"))
+        if memo and memo[0] == key:
+            dstg = memo[1]
+        else:
+            dstg = design_stage_state(s)
+            s["_dstg_memo"] = (key, dstg)
     if design_only:
         running = len(s["extra"]["running"])
         out.append(cut(f" LibTV 全局  {MARK[ERR if ltv_err else WARN if ltv_warn else OK]}"
@@ -4008,9 +4196,17 @@ def do_tui(args) -> int:
                     pass
             stdscr.refresh()
 
-            # 画面与取数解耦：短超时轮询按键，取数线程到点或被叫醒才重算
+            # 画面与取数解耦：短超时轮询按键，取数线程到点或被叫醒才重算；
+            # 快照没变也没按键就只睡觉，不每 250 ms 重画整屏（旧版空转重画会把按键拖进缓冲）
             stdscr.timeout(250)
-            k = stdscr.getch()
+            while True:
+                k = stdscr.getch()
+                if k != -1:
+                    break
+                with lock:
+                    if (latest["s"] is not s or latest["busy"] != busy
+                            or latest["err"] != fetch_err):
+                        break
             if k == -1:
                 continue
             if k == curses.KEY_RESIZE:
@@ -4556,14 +4752,17 @@ def design_summary() -> dict:
     port = design_proxy.DEFAULT_PORT
     pids = design_proxy_pids()
     stats = design_stats(port) if port_open(port) else None
-    upstreams = routes.get("upstreams") or design_proxy.DEFAULT_UPSTREAMS
+    upstreams = routes.get("upstreams") or [f"{h}:{p}" for h, p in upstream_cluster()]
     last_idx = routes.get("last")
     last_upstream = (upstreams[last_idx]
                      if isinstance(last_idx, int) and 0 <= last_idx < len(upstreams) else None)
     files = routes.get("files")
     return {"port": port, "pids": pids, "responding": stats is not None,
             "base": design_base(stats), "pid": pids[0] if pids else None,
-            "statePid": state.get("pid"), "managedBy": state.get("managedBy"),
+            # backend-state.json 只在反代**启动时**写自己 pid：它和现役 pids 不一致就说明这文件过期了
+            "stateStale": bool(state.get("pid"))
+                          and (not pids or f"{state.get('pid')}" not in {str(p) for p in pids}),
+            "managedBy": state.get("managedBy"),
             "managed": state.get("managedBy") == design_proxy.MARKER,
             "dataDir": data_dir, "version": state.get("version"),
             "buildId": state.get("buildId"), "installDir": state.get("installDir"),
@@ -4585,6 +4784,10 @@ DESIGN_SERVICE_PLIST = os.path.join(LAUNCH_AGENTS, DESIGN_SERVICE_LABEL + ".plis
 DESIGN_DATA_DIR = os.path.abspath(os.path.expanduser(design_proxy.DEFAULT_DATA_DIR))
 DESIGN_SERVICE_DIR = os.path.join(DESIGN_DATA_DIR, "service")
 DESIGN_SERVICE_FILES = {"design_proxy.py": DESIGN_PROXY_SRC, "shim.py": SHIM_SRC}
+# 就绪等待：plist 的 KeepAlive 退避是 15 s，bootout 刚杀的旧进程还可能占着端口，
+# 所以 bootstrap 之后要跨过至少一个退避周期（详见 design_service_ready_check）。
+DESIGN_KICK_AFTER = 15.0
+DESIGN_READY_TIMEOUT = 45.0
 
 
 def design_service_drift() -> list:
@@ -4651,6 +4854,50 @@ def design_service_plist() -> dict:
     }
 
 
+def _etime_secs(text: str) -> int | None:
+    """`ps -o etime=` 的 [[dd-]hh:]mm:ss → 秒。macOS 的 ps 没有 etimes，只能这样解析。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        if not d.isdigit():
+            return None
+        days = int(d)
+    parts = s.split(":")
+    if not 1 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    hh, mm, ss = ([0] * (3 - len(parts))) + [int(p) for p in parts]
+    return ((days * 24 + hh) * 60 + mm) * 60 + ss
+
+
+def _proc_elapsed(pid: int) -> int | None:
+    try:
+        raw = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    return _etime_secs(raw)
+
+
+def design_runtime_staleness(pids: list[int] | None = None, now: float | None = None) -> list[str]:
+    """「副本已同步、进程没重载」：sha 比对是绿的，launchd 却一路跑旧代码。
+    判据只有一个 —— 状态根副本的 mtime 晚于进程起始时刻（留 2 s 容差，
+    design-install-service 是先拷后 bootstrap，正常顺序下副本必然更旧）。"""
+    newest = max((os.path.getmtime(p) for p in DESIGN_SERVICE_FILES.values()
+                  if os.path.isfile(p)), default=0.0)
+    if newest <= 0:
+        return []
+    now = now if now is not None else time.time()
+    out = []
+    for pid in (pids if pids is not None else design_proxy_pids()):
+        el = _proc_elapsed(pid)
+        if el is not None and newest > now - el + 2.0:
+            out.append(f"pid {pid} 起于 {el} s 前，副本改于更晚（重载未做）")
+    return out
+
+
 def design_service_info() -> dict:
     inst = os.path.isfile(DESIGN_SERVICE_PLIST)
     if not inst:
@@ -4659,6 +4906,7 @@ def design_service_info() -> dict:
     loaded, note = launchd_loaded(DESIGN_SERVICE_LABEL)
     return {"installed": True, "loaded": loaded, "dir": DESIGN_SERVICE_DIR,
             "drift": design_service_drift() if loaded or inst else [],
+            "runtime_stale": design_runtime_staleness() if loaded else [],
             "note": f"已加载 {note}" if loaded else f"plist 在但没加载：{note}"}
 
 
@@ -4712,7 +4960,7 @@ def do_design_install_service(args) -> int:
               f"或手工 python3 ctl.py design-up 先用着", file=sys.stderr)
         return 1
     data_dir, install_dir = design_paths(args)
-    rc = design_ready_check(args.port, data_dir, os.path.join(install_dir, "userdata"))
+    rc = design_service_ready_check(args.port, data_dir, os.path.join(install_dir, "userdata"))
     info2 = design_service_info()
     if rc == 0:
         print(f"✅ {DESIGN_SERVICE_LABEL} {info2['note']}；跑 {DESIGN_SERVICE_DIR}")
@@ -4771,7 +5019,12 @@ def design_ready_check(port: int, data_dir: str, userdata: str) -> int:
     if wait_ports([port], True, timeout=15) != [port]:
         print(f"❌ {port} 未就绪，详见 {os.path.join(data_dir, 'design-proxy.out.log')}", file=sys.stderr)
         return 1
-    deadline = time.monotonic() + 15
+    return design_argv_check(port, data_dir, userdata)
+
+
+def design_argv_check(port: int, data_dir: str, userdata: str, timeout: float = 15) -> int:
+    """端口开了之后那半：/system_stats 必须是我方反代、且 base-directory 已按 argv 改写。"""
+    deadline = time.monotonic() + timeout
     stats = None
     while True:
         stats = design_stats(port)
@@ -4787,6 +5040,44 @@ def design_ready_check(port: int, data_dir: str, userdata: str) -> int:
           f"{os.path.join(data_dir, 'design-proxy.jsonl')}")
     print(f"   base-directory = {design_base(stats)}")
     return 0
+
+
+def design_service_ready_check(port: int, data_dir: str, userdata: str,
+                               timeout: float | None = None,
+                               kick_after: float | None = None,
+                               _now=time.monotonic, _sleep=time.sleep) -> int:
+    """bootstrap 之后的等待：不能沿用「自己 spawn、15 s 必开」的判据。
+
+    plist 的 KeepAlive 退避正好是 15 s，而 bootout 刚杀掉的旧进程可能还没释放端口，
+    新进程第一次 bind 会失败 —— launchd 在退避窗口里不会自己再试。单次 15 s 探测因此
+    会把「马上就来」判成失败（真实发生过：install-service --force exit 1，服务随后起来）。
+    这里等到 45 s（覆盖两个退避周期），并在 kick_after 秒仍无端口时补一次
+    `kickstart -k`；但如果那时 job 已经不在 launchd 里，那就是没起来，立刻失败别干等。
+    """
+    timeout = DESIGN_READY_TIMEOUT if timeout is None else timeout
+    kick_after = DESIGN_KICK_AFTER if kick_after is None else kick_after
+    start = _now()
+    kicked = False
+    while True:
+        if port_open(port):
+            return design_argv_check(port, data_dir, userdata)
+        elapsed = _now() - start
+        if not kicked and elapsed >= kick_after:
+            loaded, note = launchd_loaded(DESIGN_SERVICE_LABEL)
+            if not loaded:
+                print(f"❌ {DESIGN_SERVICE_LABEL} 已不在 launchd 里（{note}）："
+                      f"不是慢，是没起来 —— 看 `launchctl print "
+                      f"{service_domain()}/{DESIGN_SERVICE_LABEL}` 与 "
+                      f"{os.path.join(data_dir, 'design-proxy.err.log')}", file=sys.stderr)
+                return 1
+            launchd_kickstart(DESIGN_SERVICE_LABEL)
+            kicked = True
+        elif elapsed >= timeout:
+            print(f"❌ {port} 在 {elapsed:.0f}s 内没开（{DESIGN_SERVICE_LABEL} "
+                  f"{launchd_loaded(DESIGN_SERVICE_LABEL)[1]}）；详见 "
+                  f"{os.path.join(data_dir, 'design-proxy.out.log')}", file=sys.stderr)
+            return 1
+        _sleep(0.5)
 
 
 def do_design_up(args) -> int:
@@ -4873,10 +5164,16 @@ def do_design_status(args) -> int:
         current = {}
     stats = design_stats(args.port)
     argv = ((stats or {}).get("system") or {}).get("argv") or []
+    pids = design_proxy_pids()
+    state_pid = state.get("pid")
+    # backend-state.json 是**进程启动时**自己写的，所以它只证明「那一刻谁在跑」：
+    # 反代被 kill 却没走到 restore，或 prepare-state 先写过，文件就会留着上个 pid。
+    # 现役判定永远以 pids 为准，这行只是记录值。
+    state_stale = bool(state_pid) and (not pids or f"{state_pid}" not in {str(p) for p in pids})
     result = {
-        "pids": design_proxy_pids(), "port": args.port, "responding": stats is not None,
+        "pids": pids, "port": args.port, "responding": stats is not None,
         "argv": argv, "dataDir": data_dir, "installDir": install_dir,
-        "current": current, "backendState": state,
+        "current": current, "backendState": state, "stateStale": state_stale,
         "managedByProxy": state.get("managedBy") == design_proxy.MARKER,
         "service": design_service_info(),
         "bundle": design_bundle_state(data_dir, getattr(args, "plugin_dir", "")),
@@ -4896,8 +5193,14 @@ def do_design_status(args) -> int:
     bund = result["bundle"]
     if bund["drift"] or bund["bundle"] is None:
         print(f"⚠️ app bundle ↔ 安装态: {bund['note']}")
-    print(f"backend-state: pid={state.get('pid')} port={state.get('port')}"
-          f" managedBy={state.get('managedBy') or 'real-or-unknown'}")
+    if result["stateStale"]:
+        # 过期的记录值不能当 pid 打出来：现役以 pids 为准，文件里那个只在括号里交代来历
+        print(f"backend-state: 现役 pid={','.join(str(p) for p in pids) or '无'}"
+              f"（文件记录 {state_pid} 已过期；反代启动时才重写）"
+              f" port={state.get('port')} managedBy={state.get('managedBy') or 'real-or-unknown'}")
+    else:
+        print(f"backend-state: pid={state_pid} port={state.get('port')}"
+              f" managedBy={state.get('managedBy') or 'real-or-unknown'}")
     if argv:
         print(f"system.argv: {argv}")
     return 0

@@ -1252,3 +1252,278 @@ pid 的 `/view` 也只对应 retry。两个项目的 tasks 表各一行、生成
 仅远端 Mac 无 NVIDIA 探测对应的既有 `vram_headroom_skipped` WARN；`design-status` 为 responding、
 `drift=[]`，工作区与 service 的 `design_proxy.py`/`shim.py` 哈希一致。画面美学是否符合创作预期不在
 自动哈希与状态验收内，未代替用户作主观判断。
+
+### 2026-12-31 IR 2K T2V 首跑：编译成功，但远端缺官方节点，`/prompt` 400
+
+经用户选择并明确授权，只真实提交一次 `minimax_h3_int8_t2v_official_ir_2k`；没有点“重试”、
+没有重启或重载 Design、没有操作远端进程。入口为「本地模型 → H3轻量版-官方超清及扩写-文生视频 →
+使用 → 新建创作页并使用」，新工作区 URL 带
+`initialComfyUiWorkflowId=template:bWluaW1heF9oM19pbnQ4X3Qydl9vZmZpY2lhbF9pcl8yaw`。
+提交前三台聚合 `/queue` 的 running/pending 都是 0；画布参数显示 16:9、5 s、×1。唯一提示词为
+「IR2K验收01：清晨的海边，一位戴红色围巾的女孩缓慢转身微笑，镜头平稳推进，海浪与微风自然流动，
+保持人物、服装和背景一致。」，gateway 记录其长度 62、sha256
+`69ce9df72f26828765dad280431f76eabdb3f638e589f8e348c76a7338bf538f`。
+
+task `tsk_efd5d1f48e56`，submission `tsk_efd5d1f48e56:generate:0:1`，只有一次 attempt：
+
+- `12:03:25.438Z` `provider.submit.begin`；`12:04:03.137Z` `comfy.submit.begin`，编译/适配耗时
+  37,695 ms。`12:04:04.394Z` proxy 在 **8002** 记录 `POST /prompt` **400**，sid `c1a2d802`。
+- 响应为 `missing_node_type`：`Node 'ID #105:119' has no class_type`，`node_id=105:119`，
+  `class_type=null`；`12:04:04.438Z` `provider.submit.end outcome=rejected
+  code=COMFYUI_REJECTED`，随后 `[task] failed ... retries=0`。没有 prompt_id，提交后
+  `/queue` 仍为 running=0/pending=0，因此没有 history、产物、store/assets 或画布成员可验收；
+  UI 显示“生成失败”，未复用旧视频冒充本任务。
+- 安装图 `design-h3-light-ir2k-t2v-remote.json` 的派生 sha256 仍是
+  `6bf532d58f910a7561f4f414d09f25d6567ef25a7e58761654381c29d56fa374`，与 pins 一致。
+  节点 **119 = `MinimaxH3PromptExpandNode`**（官方提示词扩写），**120 =
+  `MinimaxH3VideoEnhancementNode`**（2K 增强）。对 8000/8001/8002 分别只读请求
+  `/object_info/<class>`，两者均返回 200 但对象为空，即三台都没有这两个类；本次 400 只点名 119，
+  不把 120 说成同一响应的直接报错。`MiniMaxH3ImageToVideo`、`ComfyMathExpression` 与
+  `JsonExtractString` 在三台均存在。
+- 六张 IR 2K 安装图（int8/BF16 × T2V/I2V/R2V）静态检查都含这两个类，节点号分别为
+  T2V 119/120、I2V 121/122、R2V 141/142；但本次只真实提交了 int8 T2V，其余五张没有运行，
+  不能把静态检查写成各自 gateway 已复验。
+
+结论：这次阻塞是**远端缺少 IR/2K 官方节点能力**，不是本地依赖 marker、28 模板映射、模型文件名或
+queue epoch 回归；现有反代只透传，不能把该模板的桌面 `ready` 外推成远端可执行。若要继续支持
+IR 2K，需要先在远端提供这两个节点及其官方服务依赖，或另行明确决定是否改写/绕过扩写与增强；
+后者即使能跑通也只应记为本地直出降级，不能冒充完整 IR 2K。未获新的授权前没有改图、改代理或重试。
+
+同日另做一项不涉远端进程的 queue 故障边界验证：在临时数据目录和空闲端口启动真实
+`design_proxy.py` 子进程，配置一个本地健康假上游与一个已关闭端口。`GET /queue` 实际返回
+**502 `queue upstream unavailable`**，代理在失败后仍存活；没有触碰 18188 常驻服务、正式状态目录或
+三台远端。它加强了“任一上游连接失败不得返回残缺队列”的黑盒证据，但仍不是“真实远端进程故障/停机”
+注入，也不覆盖超时、半开连接等所有故障形态。
+
+### 2026-12-31 H3 图片编辑首跑：远端成功，但补传超过 gateway 60 s，画布未接收产物
+
+用户选择继续验证不依赖 IR 云端节点的普通模板，并明确只授权真实提交一次
+`image_minimax_h3_image_edit`；没有重试、没有重启或重载 Design、没有操作远端进程。入口经
+`@ → 工作流 → 本地 MiniMax H3 Image－图片编辑`，安装图为
+`design-h3-image-int8-edit-remote.json`，workflow id 为
+`template:aW1hZ2VfbWluaW1heF9oM19pbWFnZV9lZGl0`。唯一提示词是「H3编辑验收01：保持人物、构图和
+浅灰背景不变，只把红色围巾改为深蓝色，针织纹理与自然光影保持一致。」；参考图为此前生成的
+`0-Local_H3_00022.png`，1024×1024、1,708,362 B、sha256
+`1c69a754b8e1727f24ad42c8880b335d7131d9f9070e62603636972d3f6a8af3`。gateway payload 另记录
+`count=2`、`megapixels="1"`、`refine_prompt=true`，适配 seed 与 KSampler seed 均为
+`2876874496683744`。
+
+唯一 task 为 `tsk_d6bbd21921d5`，submission `tsk_d6bbd21921d5:generate:0:1`，只有一次 attempt。
+这次时间线把「gateway 失败」和「远端未执行」明确分开：
+
+| 时刻（UTC） | 证据 |
+| --- | --- |
+| 12:37:28.284 | `provider.submit.begin`，capability=`generate_image:local:minimax-h3-image-edit`，reference_count=1 |
+| 12:37:29.472 | 图片暂存完成，映射到 `h3-913e1b3fb6f727de602674cb7b4971aa4bf580d1bd137447217464085517c220.png`；本地暂存副本与输入参考图 sha256 相同 |
+| 12:38:11.465 | 编译得到 23 个节点，`invalid_class_type_count=0`，随后 `comfy.submit.begin`；编译/适配约 43.2 s |
+| 12:39:11.470 | gateway 等 `/prompt` 60 s 后 `comfy.failed phase=submit.begin`、`PROVIDER_OUTCOME_UNKNOWN`；12:39:11.519 `[task] failed ... retries=0: The operation was aborted due to timeout` |
+| 12:41:19.371 | proxy 才记录 `prompt.media`：向 **8001** 上传上述输入，`existing=[]`；距 `comfy.submit.begin` 约 187.9 s |
+| 12:41:38.154 | 远端 `execution_start`；12:41:38.893 proxy 写响应时 `client.disconnected path=/prompt status=200`，即上游已经返回 200，但 gateway 早已断开 |
+| 12:42:50.007 | 8001 `execution_success`，执行约 71.9 s；缓存节点为 29/30/31/35/36/61 |
+
+由于 `_send_response()` 先于 `observe_prompt()`，断管分支直接 return，本次没有常规
+`POST /prompt http.request`、没有 `design-generations.jsonl` 的 `submit`，也没有自动启动的
+generation probe。prompt id 是从事后仍在的 `router-routes.json` 恢复：task/client
+`tsk_d6bbd21921d5:generate:0:1 → 8001`，最新 prompt 映射为
+**`9976f004-dc67-4765-b4dd-f18c86c005ad`**。随后直接读取和经 18188 读取该 pid 的 history 均为
+success；这是只读补证，不是第二次提交，也没有手改台账。
+
+实际图核对：45 `LoadImage` 指向上述 h3 输入；29/30/31/35 分别为
+`minimax_h3_image_pruned_int8_convrot.safetensors`、
+`qwen3vl_32b_minimax_h3_int8_convrot.safetensors`、`minimax_h3_image_vae_fp16.safetensors`、
+`qwen3.5_9b_w4a8_gptq.safetensors`；38 `KSampler` 为 6 steps、cfg 1.0、euler/simple、denoise 1.0。
+节点 37 记录了扩写后的英文编辑描述，保持人物与背景、只把围巾改深蓝。节点 9 `SaveImage` 只有
+一个输出 **`Local H3_00035_.png`**，没有第二个 SaveImage 产物：2048×2048、6,151,565 B、
+sha256 `86e15becd0d910d4002488bcc29ec30267c9d918c2e12e9e2e1aed002f8d907a`。直接从 8001 与经
+18188 `/view` 下载的字节和 sha256 完全一致；临时副本只读查看可见围巾已呈深蓝色，主观画质仍未由
+用户验收。
+
+画布/项目侧没有接住这个成功结果：
+
+- gateway 没有该 pid 的后续记录，task 保持 `failed`，problem 为 `PROVIDER_OUTCOME_UNKNOWN`，
+  只有 `generate:0:1` 一次失败 attempt；没有 late accepted/computed/completed。
+- 输出占位为 resource `res_234f83f53e7b` / version `ver_4852b58a5861`，但 `resources` 中没有该行，
+  `resource_versions` 中该 version 计数为 0；没有 `Local H3_00035_.png` 的 asset/hash 记录。
+- 项目 `assets/`、`store/` 没有提交后新增 PNG；已有 `store/ver_d86f2a37cd1d.png` 是 12:27:23 的
+  **输入**物化，不能算本次输出。composition `cmp_3bbf01936b78` 仍只有输入资源
+  `res_eda7137b8133`，没有目标输出成员。
+
+结论必须拆成两层：**H3 图片编辑的远端图、输入亲和、history 与 `/view` 字节链已真实成功；
+gateway 任务和画布物化未通过，不能记为完整 L2 端到端成功。** 187.9 s 究竟耗在缺失文件 HEAD、
+实际上传还是其他在途阶段，现有事件没有细分；事后对 8001 另一只读缺失文件 HEAD 为 404/0.300 s、
+GET 为 404/0.758 s，不能把本次延迟定性为可稳定复现的 HEAD 缺陷，也没有据此改代码。另一个已确认
+的观察边界是：上游 200 后若响应回写断管，现有顺序会丢掉 submit 台账和自动探针，gateway 的
+`failed/timeout` 因而不能证明远端没有迟到任务；本次靠持久路由表才找回 pid。未获授权前没有调整
+这段记账顺序、补写历史台账或手动把 PNG 塞进项目。
+
+首跑记录初次收尾时全部 8 个 `tests/test_*.py` 通过（其中 ctl 观察层 30 项、Design proxy 36 项，
+guardian 协议检查通过），`git diff --check` 通过；当时 `python3 ctl.py doctor` 退出 0，Design 常驻
+pid 64075、工作区与 service 副本一致，`design-status` 为 responding/loaded、`drift=[]`。
+
+**后续：断管记账修复已改工作区并按授权部署（见本节末）。** 用户随后明确授权修改 `design_proxy.py`
+与测试，当时未授权重载服务或新真实生成。`Handler._note_prompt_submission()` 现在由正常 `/prompt` 路径和 BrokenPipe /
+ConnectionReset 断开分支共用：只要上游已返回可解析的 200 与 prompt_id，就写 submit、建立 GEN_ACTIVE
+并启动只读探针；`client.disconnected` 同时带 `prompt_id/sig`。正常路径仍是响应回写后记账，`/view`
+取消语义不变。新增
+`test_prompt_submission_is_recorded_when_response_write_disconnects` 精确模拟回写 BrokenPipe，
+并核对路由 prompt 亲和、submit 行、sig、探针参数和事件；Design 测试增至 37 项。
+
+全量复跑时 guardian 曾在 keep-alive 第二条 `system_stats` 读到 EOF，同时状态读取显示三台远端
+`urlopen error timed out`；随后 doctor 能正常读取三台，基于该恢复证据只单次复跑 guardian，全部协议
+检查通过。最终 8 个测试文件全绿，`git diff --check` 通过。修复后的 doctor 仍退出 0，但按预期提示
+`常驻 design 副本 == 工作区` 过期 `['design_proxy.py']`，`design-status.drift=['design_proxy.py']`；
+pid 64075 当时未重启，仍运行旧副本。这一轮没有补写旧任务台账、没有重新生成，也没验证新代码在真实
+断管下的行为；自动化通过不表示素材暂存延迟、gateway 60 s 超时或画布物化问题已修好。
+
+### 补记：同一 task 的第二次 attempt 也在旧副本下走通远端，项目里的 PNG 是手动导入
+
+旧副本停掉前的日志显示，**Design 侧对同一个 `tsk_d6bbd21921d5` 做过第二次 submission**
+（`…:generate:0:2`，begin 12:49:35.543Z）。我方 `ctl generate` 没有点第二次发送；第二次不是 gateway
+自主重试，而是 Design 内置 agent / 界面在首次超时后走了「重试」恢复操作（agent 对活原话：
+「任务目前提供“重试”恢复操作；重试会沿用刚才的提示词、参考图和 4MP 设置」→「重试仍在同一提供方环节
+超时」）。第二次同样在旧代码下复现了同一个断管缺口：
+
+| 时刻（UTC） | 证据 |
+| --- | --- |
+| 12:49:35.543 | `provider.submit.begin`（attempt 2，同一 task/submission 前缀） |
+| 12:51:19 | 项目 `tasks` 表把该 task 落成 `failed`（revision 11），gateway 已判超时 |
+| 12:54:23.795 | proxy `prompt.media` → 向 **8000** 上传 `h3-863a5e6d29858224f64b598b8922cc607ee3c7fa94ab9e306e0fcb79dc55480b.png`（`existing=[]`） |
+| 12:54:38.089 | `client.disconnected {path:"/prompt", status:200, upstream:"10.203.3.52:8000"}` —— 上游已 200，回写断管；仍**没有** `prompt.submitted`、没有 `POST /prompt` 的 `http.request` |
+| 12:54:37.352 → 12:55:52.498 | 8000 `execution_start` → `execution_success`，75.1 s（`execution_cached` 节点为空） |
+
+pid 同样只能从 `router-routes.json` 找回：**`94747342-4ef8-46d1-a4c2-74374a0970f6 → 8000`**，输入文件
+映射也在 8000。history 里 45 `LoadImage` 指向上述 h3 输入，38 `KSampler` 是 seed
+`3324007770998525`（与首跑的 `2876874496683744` 不同）、steps 6、cfg 1.0、euler/simple、denoise 1.0；
+37 输出改写后的英文编辑描述，9 `SaveImage` 产出 **`Local H3_00036_.png`**（2048×2048），另有 62 的
+a/b 临时对比图（`type=temp`，不是交付产物）。经 18188 `/view` 带 `prompt_id` 下载为 5,326,457 B、
+sha256 `4da2ba11a1201746129334a85c9646fa30a0086e3d89de2b2b807c5b57d41635`。
+
+项目侧 12:56:50.645Z 确实新增了一版，但归属必须写清楚：`resource_versions` 行是
+`ver_2b60d5c8a894` / `res_b75ad50b0b20`、`source="import"`、**`task_id=null`**，文件名
+`深蓝围巾编辑结果.png`（不是远端的 `Local H3_00036_.png`）；`assets/深蓝围巾编辑结果.png` 与
+`store/ver_2b60d5c8a894.png` 同 inode（57265615），字节与 8000 那次输出**完全相同**。所以这是
+**人工导入远端结果**，不是 gateway 自动物化：task 仍是 `failed`，它预留的
+`res_234f83f53e7b` / `ver_4852b58a5861` 依旧没有 `resource_versions` 行。画布物化缺口没有被这次导入掩盖。
+
+暂存延迟也不再是孤例：首跑 `comfy.submit.begin`(12:38:11) → `prompt.media`(12:41:19) 是 187.9 s，
+第二次 submission begin(12:49:35) → `prompt.media`(12:54:23) 约 288 s，**两次都远超 gateway 的 60 s**。
+当时未分段插桩，以下为**只读延迟分布分析**（2026-12-31，gateway `[generation-diagnostic]` +
+`design-proxy.jsonl` + `h3-proxy.log`）：
+- 当天 41 次 submission：`compile.begin → comfy.submit.begin` 38 个样本中位 **10.1 s**（0.1–15.6 s，
+  离群 36.5/42.0/42.1/53.8 s）；`comfy.submit.begin → prompt.media` 11 个样本中位 **2.0 s**
+  （9 次在 1.3–5.2 s），只有两次 H3 图片编辑离群：**187.9 s** 与 **245.0 s**（按 `generate:0:2`
+  begin 12:50:18 计；其 288 s 口径来自 12:49:35 的 attempt-1 起点，两者不矛盾）。
+- 两次暂存延迟窗口都落在通路 2 `h3-proxy.log` 三台 `upstream.unreachable {err:"timed out"}` 爆发窗口内
+  （12:39 三台、12:50/12:51/12:52 各 3/3/6 条，与 Design agent 看到的 `SYN_SENT` 一致），而 9 次同样
+  1.7 MB 的暂存只要 1–5 s；`design_proxy.py` 暂存请求用 `HTTPConnection(timeout=300)` 且无分段日志，
+  上游 TCP 卡住时静默等到超时，必然超过 gateway 60 s。主因锁定为「上游瞬时不可达 + 代理 300 s 超时
+  远大于 gateway 60 s」，但未插桩前不能严格排除别的在途卡点。
+- 附带发现：`generate:0:3`（13:57:44）与 `generate:0:4`（14:01:52）在 60.3 s 以
+  `LOCAL_MODEL_PREPARATION_FAILED`（ComfyUI 前端初始化超时）失败，编译阶段 42→60 s 抖动也会单独造成偶发失败。
+- 由此改了两处（`runtime/design_proxy.py`，未部署）：`MEDIA_STAGE_TIMEOUT=20` 替换暂存 HEAD 与上传的
+  300 s 超时，超时按 `TimeoutError/socket.timeout` 返回 **504**（其余上游错误仍 502）；`_stage_prompt_media`
+  为每个 ref 记录 `head_ms`/`upload_ms`/`action`/`bytes`，汇总进 `prompt.media.data` 的 `ms`/`refs`，
+  失败则落 warn 级 `prompt.media.failed`（含 `error` 与已完成步骤）再抛出。回归用例
+  `test_prompt_media_stage_logs_step_timings_and_times_out_fast` 覆盖快速超时 504（不转发 `/prompt`）与
+  成功路径的分段毫秒。未重载服务、未真实生成。
+
+**部署（用户明确授权，先闸门后部署）**：一次只读聚合 `/queue` 确认 `running 0 / pending 0` 后才跑
+`design-install-service --force`。它 kill 掉 pid 64075、清 pid 文件、`bootout`、同步
+`design_proxy.py`+`shim.py`、写 plist 并 `bootstrap`，但**自己的就绪探测过早**，直接报
+`❌ 18188 未就绪` 并以 exit 1 结束（那一刻 18188 确实没人监听）。核对两份服务副本在 3.9 下能编译、
+plist `plutil -lint` OK 后，手动 `launchctl bootstrap gui/501 <plist>` 返回 0，`launchctl print` 为
+`state = running`。结果：新 pid **82372** 监听 18188，`design-status` 为 responding/loaded、
+**`drift=[]`**、**`managedByProxy=true`**（该命令的归属字段是 `managedByProxy`，顶层没有 `managedBy`，
+别按后者判「不是我方」），`backend-state.json` 立即重写为 pid 82372 + `managedBy=libtv-local-proxy`，
+`status` 的 `design.managed=true`，`doctor` 退出 0 且 `常驻 design 副本 == 工作区` 变绿。`design-install-service` 的就绪探测太急，是本次新暴露的观察点，
+未改动。部署后没有发起任何真实生成，也没验证新代码在真实断管下的行为；素材暂存慢、gateway 60 s
+超时、画布不回流三者仍未修。
+
+**2026-12-31 夜间台账（TUI 卡顿 → 素材预算 45 s）**：
+
+- TUI「很卡」定位（只读 profiling）：Design 屏每帧 `render()` 都调 `design_stage_state()`，它对 35 个历史
+  任务逐个 `design_attempt()` 扫全量 9331 条 design 事件（单次 `render` 1.285 s），而主循环每 250 ms 无按键
+  也重画、每帧最多 7 次 `render()`（`ev_max` 适配 6 次 + 最终 1 次）。修法：`_design_index()` 一次遍历建
+  upstream/类别分桶 + `render()` 按快照 memo 四段 + 主循环快照未变就不重画。实测首帧 `render` 1.285 s→0.075 s，
+  同快照重复绘制 0.0006 s。判据仍在 `design_stage_state()` 一处，未新增第二套缓存。
+- 观察层三个归属错误（真跑数据复现）：22:20 那次素材暂存超时没有产生 `http.request POST /prompt`，于是
+  最新条目只有 `gw:tsk_d6e16c3e98f2:generate:0:1`，而 `reached_prompt=True` 让它回退到 20:04:04 那次
+  `400 missing_node_type`，屏上就成了「正在跟的这次 · 已用 150m20s · ① ▸ 150m」；同一条无 `prompt_id`
+  无 `upstream` 的 `upstream.error` 又被挂回那个两小时前的任务。修复后同一屏显示 `已用 55s`、`② ✗ 55s`、
+  `③ 边界未知`、判断行为 gateway 原文。回归：`test_design_gateway_only_task_never_steals_an_older_prompt`。
+- 代理失败响应曾是 HTML 错误页 → gateway 记成 `PROVIDER_OUTCOME_UNKNOWN: Unexpected token '<'`。新增
+  `_send_error_json()`（`{error:{type,status_code,message},node_errors:{}}`，超时 504/其余 502）。
+- 二次部署（用户授权）：`design-install-service --force` 本次 exit 0（就绪探测没再抢跑），pid **6724 → 20361**，
+  `doctor` 退出 0、`常驻 design 副本 == 工作区` 绿，两份副本 sha 与工作区逐字节一致
+  （`design_proxy.py b9bf16c7…`、`shim.py fe2a918b…`）。
+- 真实复验（用户授权，零副作用）：用**部署副本的字节** + 本地假上游（PUT 卡死）→ 20.0 s 后 `504`
+  `Content-Type: application/json`、`error.type=proxy_upstream_timeout`、`prompt.media.failed` 带
+  `head_ms/err/ms`。再向 18188 发一次必然验证失败的提交（`NoSuchNode_Recheck` → `400 missing_node_type`，
+  `/queue` 前后 `queueRunning 0`，未入队）→ `prompt.media ms=11729 · head_ms=165 · upload_ms=11560 ·
+  action=uploaded`，素材 5,326,457 B 走 `8000`。据此：这条链路传 5.3 MB ≈ 11.6 s（约 0.45 MB/s），20 s 预算
+  对最大素材贴边（同一张图走 `8002` 时 20 s 内没传完），故 `MEDIA_STAGE_TIMEOUT` 抬到 **45 s** 并改为
+  **整段共享预算**（HEAD 与每次上传取剩余时间；每步各算一份会叠到 90 s 以上，重新顶穿 gateway 60 s）。
+  回归 `test_media_stage_budget_is_shared_across_refs`。
+- 45 s 重载（用户授权，先 `doctor --json` 确认 `running=0` 再部署）：`design-install-service --force`
+  本次 exit 0，pid **20361 → 21836**，事件流是干净的 `stop{state:removed}` → `start{pid:21836}` 交接；
+  `doctor` 退出 0、`常驻 design 副本 == 工作区` 绿，两份副本 sha 一致（`design_proxy.py 56059950…`），
+  部署副本第 48 行 `MEDIA_STAGE_TIMEOUT = 45`。
+- **真实 H3 图片编辑复验（用户授权，画布「重试」触发，23:59:35 本地）**：gateway `tsk_d6e16c3e98f2`
+  二次提交 `generate:0:2`，`comfy.compile.begin 15:59:40.577 → comfy.prompt 15:59:56.666`（编译 16.1 s），
+  反代 `prompt.media`：upstream **8002**、5,326,457 B、`head_ms 341 / upload_ms 5946 / ms 6294`、
+  `action=uploaded`；`POST /prompt 200 prompt_id=e255ca6b-6630-43aa-84e8-1c6c11a2feb2 sig=a30b59ad6958d55f`；
+  远端执行 16:00:04→16:01:10 首次 `/view`（≈66 s），`/view ×2` 共 2.6 s，画布物化 `0-Local_H3_00037_.png`。
+  **20–45 s 区间没复现**：同一台 8002、同一大小的素材只花 5.9 s（与 8000 的 11.6 s 同量级），所以 22:20
+  那次「20 s 内传不完」是实例/局域网卡死事件（与通路 2 `h3-proxy.log` 的 `upstream.unreachable {timed out}`
+  爆发同时段），不是吞吐常态。推论：45 s 对常态有 3–7 倍余量；真卡死的实例只是多等 25 s，结局不变。
+- 取证踩坑（务必记住，别据此改代码）：gateway 的 `[generation-diagnostic]` 内容**拼在 `msg` 字符串里**，
+  `context` 只是 `LocalModelProviderService`/`AsyncGenerationProviderAdapter` 这类标签；按 `e["context"]`
+  过滤 JSON 会一条都命中。日志又按**本地日**切文件：本地零点后的记录（UTC 16:00Z 起）在
+  `gateway-<次日>.log`。这两个坑合起来曾让我误判「gateway 没记终态」，实际终态链完整：
+  `comfy.submit.end(http_status=200, provider_task_id=e255ca6b…, elapsed_ms=24550)` →
+  `provider.submit.end outcome=accepted` → `[billing] outcome=accepted cloudTask=e255ca6b…` →
+  `provider.status outcome=pending` → `comfy.history completed=true failed=false` →
+  `provider.status outcome=computed` → `provider.collect.begin` →
+  `provider.collect.end outcome=collected output_count=1 elapsed_ms=2605`。
+  即 ④ 的 ✓ 2.6s 就是网关 `collect` 的耗时，产物由**网关**取回并物化到画布，不是内嵌 workbench 自取。
+- 这一次唯一真实观察层缺口：**已修**。`prompt.media` 事件不带 `prompt_id`（它在上游应答之前发出），四段视图
+  的 ① 曾显示「边界未知」而不是实测 6.3 s。改法：反代给 `prompt.media` 加同源连接键 `sig`
+  （`shim.workflow_signature(request_json)`）与 `client_id`；`ctl` 新增 `media_ok/media_bad` 分桶，按
+  「上一轮提交 < t ≤ 本次提交 + sig 相等」归属，`bounds["d1"]` 在无客户端 `/upload` 时取这条事件，
+  时长直接用它的 `ms`（反代自量秒数，与 ④ 的 `durationMs` 同类），明细页写「反代暂存素材 t+…（实测 6.3s）」，
+  行尾标 `素材×N`。真跑复核：`① ✓ 6.3s 素材×2`（旧屏是「边界未知」）。
+- 接着修的两处观察层（同日第二轮，都在 `ctl.py`）：
+  1. **被拒的提交该停在 ②**：这次提交以 4xx 收尾时，`design_stage_state` 把 ② 标成 `fail`（主角 `cur="d2"`）、
+     ③④ 退回「等待」。以前 ② 是「进行中」，一次已被 `missing_node_type` 拒掉的提交会一直顶着「正在跟的这次」。
+  2. **doctor 只比 sha，看不见「副本已同步、进程没重载」**：新增 `design_runtime_staleness()`（副本 mtime vs
+     `ps -o etime=` 推出的进程起始时刻，2 s 容差）与 `_etime_secs`；WARN 的处置写 `launchctl kickstart -k`。
+     当前环境该行仍 ✅ —— pid 73129 起于 05:24:16、副本改于 05:22:06，顺序正确（进程比副本新）。
+  真数据复核（同一份 design 日志）：那次 `400 missing_node_type` 的条目现在画
+  `① ✓ 12s 素材×2 / ② ✗ 0.2s / ③④ 等待`（旧屏 ② 是「进行中」）。测试 +2 项（4xx 收尾的 ②、
+  `_etime_secs` 与 stale 判定），`test_ctl_observability.py` 34 项、9 个测试文件全绿、`doctor` exit 0。
+  3. **`design-install-service --force` 偶发「18188 未就绪」exit 1**：根因是就绪判据只有 15 s，而 plist 的
+     `KeepAlive` 退避正好 15 s、`bootout` 刚杀的旧进程还可能占着端口，新进程第一次 bind 失败后 launchd
+     不会在退避窗口里自己再试。改成 `design_service_ready_check`：等 45 s、15 s 无端口补一次 `kickstart -k`、
+     job 掉了立刻失败；手工 `design-up` 仍走原来的 `design_ready_check`。argv 那半抽成 `design_argv_check`
+     两路共用。活体验证：对当前在跑的服务调一次 → `rc 0 · 0.0 s`（端口已开，直接进 argv 判定）；
+     未重载任何服务（`ctl.py` 是 CLI，改动不需要 reload）。
+  4. **`design-status` 把 `backend-state.json` 的 pid 当成现役**：该文件只在反代**启动时**写自己 pid
+     （`write_backend_state`），被 kill 没走 `restore-state` 或 `prepare-state` 先写过，就会留着上个 pid
+     （重载后曾出现 `backend-state pid=21831` 而现役 21836）。加 `stateStale` 判定（state pid 不在
+     `design_proxy_pids()` 里），`design-status` 文本/json 与 TUI `backend` 行都标「记录值过期」。
+     顺带把 `design_summary()` 里从未被消费的 `statePid` 换成 `stateStale`。当前环境 `stateStale False`
+     （state pid 73129 == 现役），所以正常路径的文字一行没变。
+     **（同日再收紧）** 过期时打印的 `pid` 直接换成现役 pids、记录值降级进括号：
+     `backend-state: 现役 pid=73129（文件记录 21836 已过期；反代启动时才重写）` —— 不再打出
+     `backend-state: pid=21836` 这种把人指向死 pid 的行。活体验证：临时把 state 文件 pid 改成 21836
+     （跑完立即按原文还原，`state 已还原：pid = 73129`），`design-status` 打的是现役 73129；
+     测试也锁住「过期 pid 不得以 `backend-state: pid=` 形态出现」。
+- 复核用的在线探针（不入队）：向 18188 发 `NoSuchNode_Recheck2` → `400 missing_node_type`，
+  `prompt.media` 落 `sig=a68baa8c87a0d1ab`、`client_id=sig-probe-1`、`ms=180`、`8002` 上那张 5.3 MB 参考图
+  记 `existing`。测试：`test_design_media_stage_pins_stage_one_with_measured_seconds`（sig 相符才认领、
+  sig 不符退回 hole、有 `/upload` 时不被改写）与 Design 侧 `prompt.media` 的 `sig/client_id` 断言；
+  全量 9 个测试文件全绿，`doctor` exit 0，性能未回退（9337 事件 / 34 任务：`design_stage_state` 74 ms、
+  每帧 `render` 均 11.7 ms）。
+- 另记一笔取证事实：运行体在本会话之外被重载过——状态根副本 mtime 05:22:06、进程 pid **73129** 起于 05:24:16，
+  与工作区 `design_proxy.py` 同 sha（`197c89fa…`），所以 `sig` 已是运行代码；`doctor` 的「常驻 design 副本 == 工作区」
+  只比文件，不证明进程用的是新代码 —— 判运行体要看 pid 启动时间与副本 mtime 的先后。

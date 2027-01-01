@@ -9,6 +9,8 @@ fixture —— 那是 /tmp/h3_probe 的领域（LibTV-DESIGN §9）。
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -936,6 +938,186 @@ def test_design_stage_covers_the_four_states():
     assert dep and "/view t+5m" in dep[0], dep
 
 
+def test_design_media_stage_pins_stage_one_with_measured_seconds():
+    """H3 参考素材是反代自己 PUT 到实例的：客户端侧没有 /upload 可对，① 只能由 prompt.media
+    的 ms 定边界（它是反代自己量的秒数，和 ④ 的 durationMs 同类），并按 sig 归到那次提交。"""
+    now = time.time()
+    base = [{"src": "design", "msg": "ws.open", "lvl": "info", "_t": now - 130,
+             "data": {"upstream": DES_UP}},
+            _dreq("POST", "/prompt", 200, now - 120,
+                  extra={"prompt_id": "p-media", "sig": "sigM", "durationMs": 900}),
+            _dreq("GET", "/history", 200, now - 110, extra={"prompt_id": "p-media"})]
+
+    def media(sig: str) -> dict:
+        return {"src": "design", "msg": "prompt.media", "lvl": "info", "_t": now - 127,
+                "data": {"upstream": DES_UP, "uploaded": ["h3-x.png"], "existing": [],
+                         "ms": 6294, "sig": sig, "client_id": "c1",
+                         "refs": [{"ref": "h3-x.png", "bytes": 5326457, "head_ms": 341,
+                                   "upload_ms": 5946, "action": "uploaded"}]}}
+
+    st = ctl.design_stage_state(_design_screen([media("sigM")] + base, now))
+    assert st["segs"]["d1"]["state"] == "done", st["segs"]["d1"]
+    assert abs(st["segs"]["d1"]["el"] - 6.294) < 1e-6, st["segs"]["d1"]
+    lines = ctl.design_stage_lines(st, 118)
+    assert any(ln.startswith("①") and "6.3s" in ln and "素材×1" in ln for ln in lines), lines
+    det = ctl.design_stage_lines(st, 118, detail=True)
+    assert any("反代暂存素材" in ln and "实测 6.3s" in ln for ln in det), det
+
+    # sig 属于别的提交 → 不认领这段暂存，退回原来的「边界未知」
+    st2 = ctl.design_stage_state(_design_screen([media("other")] + base, now))
+    assert st2["segs"]["d1"]["state"] == "hole", st2["segs"]["d1"]
+    assert not any(ln.startswith("①") and "6.3s" in ln for ln in ctl.design_stage_lines(st2, 118))
+
+    # 客户端自己传图（有 /upload）时仍以那条为准，不被暂存事件改写
+    st3 = ctl.design_stage_state(_design_screen(
+        [{"src": "design", "msg": "prompt.media", "lvl": "info", "_t": now - 127,
+          "data": {"upstream": DES_UP, "ms": 6294, "sig": "sigM"}},
+         _dreq("GET", "/object_info", 200, now - 130),
+         _dreq("POST", "/upload/image", 200, now - 125),
+         base[1], base[2]], now))
+    assert st3["segs"]["d1"]["state"] == "done" and abs(st3["segs"]["d1"]["el"] - 5.0) < 1e-6, \
+        st3["segs"]["d1"]
+    assert any(ln.startswith("①") and "/upload×1" in ln and "6.3s" not in ln
+               for ln in ctl.design_stage_lines(st3, 118)), ctl.design_stage_lines(st3, 118)
+
+
+def test_design_rejected_prompt_ends_at_stage_two():
+    """上游 4xx 拒了这次提交：② 是终点（画 ✗），③④ 不该画「进行中」——远端从没接过这张图。"""
+    now = time.time()
+    st = ctl.design_stage_state(_design_screen(
+        [_dreq("POST", "/upload/image", 200, now - 40),
+         _dreq("POST", "/prompt", 400, now - 30,
+               extra={"responseBody": '{"error": {"type": "missing_node_type"}}'})], now))
+    assert st["segs"]["d2"]["state"] == "fail", st["segs"]["d2"]
+    assert abs(st["segs"]["d2"]["el"] - 10.0) < 1e-6, st["segs"]["d2"]
+    assert st["segs"]["d3"]["state"] == "wait" and st["segs"]["d4"]["state"] == "wait", st["segs"]
+    assert st["cur"] == "d2" and st["level"] == ctl.ERR, (st["cur"], st["level"], st["why"])
+    assert any(ln.startswith("③") and "等待" in ln for ln in ctl.design_stage_lines(st, 118)), \
+        ctl.design_stage_lines(st, 118)
+
+
+def test_backend_state_pid_is_a_record_not_the_live_pid():
+    """backend-state.json 只在反代**启动时**写自己 pid：反代被 kill 没走 restore，或 prepare-state
+    先写过，文件就留着上个 pid。现役判定必须以 pids 为准，别把这行当「谁在跑」。"""
+    now = time.time()
+    live = {"pids": [73129], "responding": True, "managed": True, "managedBy": "libtv-local-proxy",
+            "pid": 73129, "base": "/tmp/u", "dataDir": "/tmp/d", "version": "0.1.15",
+            "buildId": "b1", "routes": {"exists": False}}
+
+    stale = dict(live, stateStale=True)
+    lines = ctl.design_block(stale, 118)
+    assert any("backend-state 记录值过期" in ln for ln in lines), lines
+    fresh = dict(live, stateStale=False)
+    assert not any("记录值过期" in ln for ln in ctl.design_block(fresh, 118))
+
+    # 摘要里的判定本身：state pid 不在现役 pids 里才算过期
+    real_pids, real_read, real_open, real_stats = (
+        ctl.design_proxy_pids, ctl.design_proxy.read_json, ctl.port_open, ctl.design_stats)
+    real_paths, real_svc, real_bundle = ctl.design_paths, ctl.design_service_info, ctl.design_bundle_state
+    try:
+        ctl.design_paths = lambda args: ("/tmp/d", "/tmp/i")
+        ctl.design_service_info = lambda: {"installed": False, "loaded": False, "dir": "/tmp/s",
+                                           "drift": [], "runtime_stale": [],
+                                           "note": "未安装"}
+        ctl.design_bundle_state = lambda *a, **k: {"drift": False, "bundle": "app", "note": ""}
+
+        def status_text(state_pid: int) -> str:
+            ctl.design_proxy_pids = lambda: [73129]
+            ctl.port_open = lambda p: False
+            ctl.design_stats = lambda p: None
+            ctl.design_proxy.read_json = lambda path: (
+                {"pid": state_pid, "port": 18188, "managedBy": "libtv-local-proxy"}
+                if path.endswith("backend-state.json")
+                else {"upstreams": [], "clients": {}, "prompts": {}, "names": {}})
+            args = type("A", (), {"port": 18188, "json": False, "data_dir": "/tmp/d",
+                                  "install_dir": "/tmp/i", "plugin_dir": ""})()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert ctl.do_design_status(args) == 0
+            return buf.getvalue()
+
+        stale_text = status_text(21836)
+        assert "现役 pid=73129" in stale_text, stale_text
+        assert "文件记录 21836 已过期" in stale_text, stale_text
+        assert "backend-state: pid=21836" not in stale_text, "过期 pid 不能当 pid 打出来"
+        fresh_text = status_text(73129)
+        assert "backend-state: pid=73129" in fresh_text and "已过期" not in fresh_text, fresh_text
+
+        assert ctl.design_summary()["stateStale"] is False
+        ctl.design_proxy.read_json = lambda path: (
+            {"pid": 21836, "managedBy": "libtv-local-proxy"} if path.endswith("backend-state.json")
+            else {"upstreams": [], "clients": {}, "prompts": {}, "names": {}})
+        assert ctl.design_summary()["stateStale"] is True
+    finally:
+        (ctl.design_proxy_pids, ctl.design_proxy.read_json,
+         ctl.port_open, ctl.design_stats) = real_pids, real_read, real_open, real_stats
+        ctl.design_paths, ctl.design_service_info, ctl.design_bundle_state = (
+            real_paths, real_svc, real_bundle)
+
+
+def test_design_service_ready_wait_survives_launchd_throttle():
+    """bootstrap 之后不能沿用「自己 spawn、15 s 必开」的判据：KeepAlive 退避正好 15 s，
+    旧进程刚被 bootout 时新进程第一次 bind 会失败，launchd 在退避里不会自己再试。"""
+    real = (ctl.port_open, ctl.launchd_loaded, ctl.launchd_kickstart, ctl.design_argv_check)
+    try:
+        ctl.design_argv_check = lambda p, d, u: 0
+
+        # 20 s 才开端口：旧判据（15 s）会误判失败，新判据必须先补一次 kickstart 再成功
+        clock = {"t": 0.0}
+        kicks = []
+        ctl.port_open = lambda p: clock["t"] >= 20.0
+        ctl.launchd_loaded = lambda label: (True, "pid 123")
+        ctl.launchd_kickstart = lambda label: kicks.append(label)
+        rc = ctl.design_service_ready_check(
+            18188, "/tmp/d", "/tmp/u", _now=lambda: clock["t"],
+            _sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+        assert rc == 0, rc
+        assert kicks == [ctl.DESIGN_SERVICE_LABEL], kicks
+        assert clock["t"] == 20.0, clock["t"]
+
+        # 退避中 job 已经不在 launchd 里 → 不是慢，立刻失败（不干等到 45 s）
+        clock = {"t": 0.0}
+        ctl.port_open = lambda p: False
+        ctl.launchd_loaded = lambda label: (False, "Could not find service")
+        rc = ctl.design_service_ready_check(
+            18188, "/tmp/d", "/tmp/u", _now=lambda: clock["t"],
+            _sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+        assert rc == 1 and clock["t"] <= ctl.DESIGN_KICK_AFTER + 1.0, (rc, clock["t"])
+
+        # 一直不开端口（job 在）：等到 45 s 才判失败，别提前宣布
+        clock = {"t": 0.0}
+        ctl.launchd_loaded = lambda label: (True, "pid 123")
+        rc = ctl.design_service_ready_check(
+            18188, "/tmp/d", "/tmp/u", _now=lambda: clock["t"],
+            _sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+        assert rc == 1 and clock["t"] >= ctl.DESIGN_READY_TIMEOUT, (rc, clock["t"])
+    finally:
+        (ctl.port_open, ctl.launchd_loaded, ctl.launchd_kickstart,
+         ctl.design_argv_check) = real
+
+
+def test_etime_parsing_and_synced_but_not_reloaded_design_copy():
+    """doctor 的 sha 比对看不见「副本已同步、进程没重载」：launchd 会一路跑旧代码还全绿。"""
+    for text, want in (("01:32:22", 5542), ("12:34", 754), ("34", 34),
+                       ("3-02:01:30", 266490), ("", None), ("garbage", None), ("1-2-3", None)):
+        assert ctl._etime_secs(text) == want, (text, ctl._etime_secs(text))
+
+    real_elapsed, real_files = ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES
+    try:
+        ctl._proc_elapsed = lambda pid: 100                     # 进程 100 s 前起
+        assert ctl.design_runtime_staleness(pids=[4321]) == [], "正常顺序下副本必须比进程旧"
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "design_proxy.py")
+            open(f, "w").write("# copy\n")
+            future = time.time() + 3600                          # 副本「改于」进程起始之后
+            os.utime(f, (future, future))
+            ctl.DESIGN_SERVICE_FILES = {"design_proxy.py": f}
+            got = ctl.design_runtime_staleness(pids=[4321])
+            assert got and "pid 4321" in got[0] and "重载未做" in got[0], got
+    finally:
+        ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES = real_elapsed, real_files
+
+
 def test_design_stage_columns_match_the_five_stage_screen():
     """列对齐是硬要求：条形起点与说明起点在两个屏之间必须同列（显示宽度，不是字符数）。"""
     now = time.time()
@@ -1198,6 +1380,55 @@ def test_design_gateway_preprompt_failure_replaces_an_old_prompt():
     failed_end = dict(end_ev, data={**end_ev["data"], "outcome": "failed"})
     failed_attempt = ctl.design_gateway_attempt([begin_ev, failed_end])
     assert failed_attempt["reached_prompt"] is False and failed_attempt["end_at"] == end_ev["_t"]
+
+
+def test_design_gateway_only_task_never_steals_an_older_prompt():
+    """反代没有这次 POST /prompt（素材暂存就超时）：主角只能是这个 gateway 任务。
+    回退成「窗口里最近一次 /prompt」会把两小时前的失败画成「正在跟的这次 · 已用 150m」，
+    而那条无 prompt_id、无 upstream 的 upstream.error 也不许挂到早已收线的旧任务上。"""
+    now = time.time()
+    task, sid = "tsk_media_timeout", "tsk_media_timeout:generate:0:1"
+
+    def gw(stage: str, t: float, **extra) -> dict:
+        data = {"task_id": task, "submission_id": sid,
+                "capability_id": "generate_image:local:minimax-h3-image-edit", **extra}
+        return {"src": "gateway", "msg": f"gateway.{stage}", "_t": t, "data": data}
+
+    gw_evs = [
+        gw("provider.submit.begin", now - 60),
+        gw("comfy.compile.begin", now - 55),
+        gw("comfy.submit.begin", now - 25),
+        gw("comfy.failed", now - 2, phase="submit.begin", code="PROVIDER_OUTCOME_UNKNOWN"),
+        gw("provider.submit.end", now - 2, outcome="rejected", code="PROVIDER_OUTCOME_UNKNOWN"),
+        gw("task.failed", now - 2, code="PROVIDER_OUTCOME_UNKNOWN",
+           message="Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON"),
+    ]
+    old = ([_dreq("POST", "/prompt", 400, now - 7200, extra={"prompt_id": "p-old"}),
+            _dreq("GET", "/history", 200, now - 7190)]
+           + [{"src": "design", "msg": "upstream.error", "lvl": "error", "_t": now - 1,
+               "data": {"path": "/prompt", "err": "timed out"}}])
+
+    scr = _design_screen(old, now)
+    scr["design_gw_evs"] = gw_evs
+    st = ctl.design_stage_state(scr)
+    assert st["task_key"] == f"gw:{sid}" and st["gateway"]["task_id"] == task, st["task_key"]
+    assert st["gateway"]["reached_prompt"] is True
+    assert st["at"] is None, "不能把两小时前那次提交当这次的锚点"
+    assert st["segs"]["d3"]["state"] == "hole", st["segs"]["d3"]
+    assert st["level"] == ctl.ERR and st["segs"]["d2"]["state"] == "fail"
+    assert "gateway submit" in st["why"] and "18188 没有这次 POST /prompt" in st["why"], st["why"]
+    assert "not valid JSON" in st["why"], st["why"]      # gateway 原文照贴，不猜原因
+    assert st["gateway"]["code"] == "PROVIDER_OUTCOME_UNKNOWN", st["gateway"]
+    det = ctl.design_stage_lines(st, 118, detail=True)
+    assert any("18188 无这次 /prompt 记录" in ln for ln in det), det
+    assert any("③ 边界未知" in ln for ln in det), det
+
+    # 旧任务自己：那条孤儿 upstream.error（无 id 无 upstream）不归它，也不许复活成 running
+    scr_old = _design_screen(old, now)
+    scr_old["design_select"] = "p-old"
+    old_st = ctl.design_stage_state(scr_old)
+    assert old_st["prompt_id"] == "p-old" and old_st["live"] is False, old_st["live"]
+    assert not [e for e in old_st["fails"] if e.get("msg") == "upstream.error"], old_st["fails"]
 
 
 def test_design_concurrent_tasks_are_independent_and_selectable():

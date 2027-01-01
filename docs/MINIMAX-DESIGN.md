@@ -182,8 +182,54 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   `submit`（`promptId/at/upstream/sig`）与 `finish`（`phase=executed|error/remote_s/samples/node/err`）。
   `sig` = `shim.workflow_signature`（class_type 集合 + 模型名输入，**不含提示词**），与通路 1 同一条「同流同卡」判据。
   记账发生在 `_send_response` **之后** → 观察不许拖慢转发（代价：读台账/事件要轮询等待，测试就是这么写的）。
+  已知边界：旧实现若在上游 200 后回写时遇到 gateway 断开，`client.disconnected` 会提前 return，
+  submit 行与自动探针都不会建立；2026-12-31 H3 图片编辑即因此只有 gateway failed，而远端 pid 可从
+  `router-routes.json` 找回并经 history 补证（同一次 task 的两个 attempt 各复现一遍，两次都拿到远端
+  success）。现已让断开分支与正常路径共用 `_note_prompt_submission()`，此时也会落 submit、保留
+  GEN_ACTIVE 并启动探针，`client.disconnected.data` 带 `prompt_id/sig`；回归测试模拟 `_send_response`
+  抛 BrokenPipe，并已随 `design-install-service` 部署到常驻 service（真实断管未复验，只由回归覆盖）。
+  这只修观察链：不解决素材补传耗时、gateway 60 s 超时或画布不回流，也不会补上事故当时缺的 submit 行。
+  素材暂存另有两处改动（2026-12-31，已随 `design-install-service --force` 部署）：HEAD/上传的 300 s
+  单步超时换成 `MEDIA_STAGE_TIMEOUT=45` s 的**整段**预算（HEAD 与每次上传只取剩余预算，不是每步各 45 s，
+  否则两段能叠到 90 s 又顶穿 gateway 60 s），超时返回 **504**（其他上游错误仍 502），不再静默拖过 gateway 60 s；
+  代理自己判定的失败改回 JSON envelope `{error:{type,status_code,message},node_errors:{}}`（`_send_error_json`），
+  不再用 `send_error` 的 HTML 页——gateway 会把它降级成 `PROVIDER_OUTCOME_UNKNOWN: Unexpected token '<'`；
+  `_stage_prompt_media` 在每个 ref 上记录 `head_ms/upload_ms/action/bytes` 并入 `prompt.media.data`
+  的 `ms/refs`，失败落 warn 级 `prompt.media.failed`（带 `error`）后按原路径返回 504。常规路径成功时
+  `prompt.media` 字段只增不改，失败事件是新增项，已有 `prompt.media` 消费者不受影响。
+- **`prompt.media` 带连接键 `sig` + `client_id`**（`sig = shim.workflow_signature(request_json)`，与那次
+  `POST /prompt` 的 `http.request.sig` 同源；此刻还没转发，拿不到 `prompt_id`）。观察层的 ① 会话素材：
+  客户端侧没有 `/upload/image` 可对（素材是反代自己 PUT 的）时，边界取这条事件、时长取它的 `ms`
+  ——那是反代自己量的秒数，与 ④ 的 `durationMs` 同类，所以 6.3 s 这类短暂存也照实画，不再退回「边界未知」；
+  `sig` 对不上就不认领（退回原判定）。客户端真自己传了图（有 `/upload`）时仍以那条为准。
+  当前 ctl 仍不把 `router-routes.json` 的持久映射自动并入 gateway task，所以历史上的
+  `failed/timeout` 不等于“确定未入队/未执行”；不得手改台账冒充常规 submit。
   `ctl.py` 侧：同 `sig` 且 `phase=="executed"` 的 `remote_s` 排序成 cohort，满 3 条才把 ③ 的 p50/p90 换成实测
   （就近秩：p50=`same[n//2]`、p90=`same[ceil(0.9n)-1]`，只有 3 条时 p90 就是最大值，别拿中位数冒充上界）。
+  `ctl.py` 侧的归属硬规则（2026-12-31 修）：只有 gateway 侧证据、反代没有这次 `POST /prompt` 的条目一律走
+  `design_gateway_stage_state()`，**不许**回退成「窗口里最近一次 /prompt」；无 `prompt_id` 且无 `upstream`
+  的 `upstream.error` 超过 `DSEG_LIVE` 就不归这次；这次提交以 4xx 收尾时失败时刻即 `terminal_at`
+  （没有产物 ≠ 还在跑）。三者缺一就会把两小时前的失败画成「正在跟的这次 · 已用 150m」，③ 在这种情况下
+  画「边界未知」而不是「等待」。
+- 这次提交以 4xx 收尾（`missing_node_type`、`image too large`…）→ **② 就是终点**：状态 `fail`（`✗`）、主角停在
+  ②、③④ 保持「等待」。以前 ② 画成「进行中」，等于让一次已被拒的提交一直占着「正在跟的这次」。
+- `doctor` 的「常驻 design 副本 == 工作区」只比 sha，看不见**副本已同步但进程没重载**（pid 21836→73129 那次就是靠
+  文件 sha 才发现的）。补判据 `design_runtime_staleness()`：状态根副本 mtime 晚于进程起始时刻（`ps -o etime=` 解析，
+  macOS 没有 `etimes`；留 2 s 容差 —— `design-install-service` 是先拷后 bootstrap，正常顺序下副本必然更旧）→ WARN，
+  处置写 `launchctl kickstart -k <domain>/com.libtv.design-proxy`（只差重载，不必重写副本）。判运行体永远看
+  pid 起始时刻与副本 mtime 的先后，别只信 sha。
+- `design-install-service` 的就绪判据分两份（**别合并**）：`design_ready_check` 服务手工 `design-up`
+  （进程是我方 spawn，15 s 必开端口），`design_service_ready_check` 服务 bootstrap 之后 —— plist 的
+  `KeepAlive` 退避正好 15 s，而 `bootout` 刚杀的旧进程可能还占着端口，新进程第一次 bind 会失败且 launchd
+  在退避里不会自己再试；单次 15 s 探测会把「马上就来」判成失败（真实发生过：`--force` exit 1、服务随后起来）。
+  所以等到 `DESIGN_READY_TIMEOUT=45 s`（两个退避周期），并在 `DESIGN_KICK_AFTER=15 s` 仍无端口时补一次
+  `kickstart -k`；那一刻若 job 已不在 launchd 里，就是没起来，立刻失败而不干等。两路都复用
+  `design_argv_check`（`/system_stats` 必须是我方反代且 `base-directory` 已改写）。
+- `backend-state.json` 的 `pid` 是**进程启动时**自己写的记录值，不是现役判定：反代被 kill 却没走
+  `restore-state`、或 `prepare-state` 先写过，文件就留着上个 pid（`design-status` 曾出现
+  `backend-state pid=21831` 而现役 21836）。现役一律看 `design_proxy_pids()`；不一致时**打印的就是现役 pid**，
+  过期的记录值只放在括号里交代来历：`backend-state: 现役 pid=73129（文件记录 21836 已过期；反代启动时才重写）`；
+  `design_summary()["stateStale"]`、`design-status --json` 与 TUI 的 `backend` 行同样标注。
 - 共用的 `shim._ws_note(chunk, st, emit=None, stats=…)`：Design 传 `emit=ev, stats=None`——**不许**写通路 1 的
   `STATS`（两条通路的计数器互相污染，③ 段的 `remote_value` 会变成别人的 job）。`stats` 缺省用哨兵对象、调用时
   才解析成 `STATS`（测试会整体换掉那个字典，把默认值写在 `def` 上就会指向旧的那份）。
@@ -235,7 +281,9 @@ H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va
 图片编辑图允许 `rootWidgets=null`。`graph_sha256` 记派生图哈希，installs 的
 `source_sha256` 记注册能力要求的官方 raw template SHA，二者不能混用。`disable-all` 只删除
 本实现拥有的 28 个 template 映射并保留工作流文件；已有同路径异内容文件、未知官方图哈希或
-映射到其他 local id 时拒绝覆盖。
+映射到其他 local id 时拒绝覆盖。IR 2K 图还保留官方 `MinimaxH3PromptExpandNode` /
+`MinimaxH3VideoEnhancementNode`；`status-all` 的 `ready` 只判桌面安装与模型依赖，不判这些远端
+class 是否存在，实际阻塞证据见 §6。
 
 ---
 
@@ -293,15 +341,24 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 | BF16 满血 T2I（12-29） | 实际采样成功，证明新补的 BF16 权重可用，不只是 `/object_info` 可见 | 不代表 BF16 turbo、其他图片/音频模板都已采样 |
 | 12-31 图像/视频真跑 | 验证 WS 旁路、独立探针与四段观察链；三次台账均无 `finish`，③ 仍走首个 `/view` 回退 | 不扩大上述模板采样矩阵 |
 | 12-31 旧卡片 `/run` 复核 | 已确证断在 Design 4.0.25 renderer：gateway 发 `openPlugin/pluginOpenRequest` 并等 90 s ack，但 renderer 未消费 `openPlugin`；与 18188 反代无关。决定不改第三方，状态 WONTFIX-UPSTREAM | 不能宣称 `/run` 已修复；也不能把它等同于聊天/internal 入口或普通模板提交 |
-| 12-31 完整可测矩阵 | BF16 turbo T2I、标准 I2V/R2V、fal T2V/I2V/R2V、图片＋视频混合均真实 success，并核对 history 的实际 loader/LoRA/素材、store 校验和与 assets；排队取消、运行态取消及真实 `provider_running` 取消均到 `cancelled`。queue 单上游失败整体 502 由合成回归覆盖，逐项 task/pid 见 RESEARCH §2 | fal 卡片名里的 BF16 不代表实际 UNET 是 BF16；修复前的首跑误判与 queue epoch 后 I2V/R2V 全新首跑的单次通过见下；未采样模板仍不能外推 |
+| 12-31 完整可测矩阵 | BF16 turbo T2I、标准 I2V/R2V、fal T2V/I2V/R2V、图片＋视频混合均真实 success，并核对 history 的实际 loader/LoRA/素材、store 校验和与 assets；排队取消、运行态取消及真实 `provider_running` 取消均到 `cancelled`。queue 单上游失败整体 502 由合成回归与隔离 closed-port 黑盒验证覆盖，逐项 task/pid 见 RESEARCH §2 | fal 卡片名里的 BF16 不代表实际 UNET 是 BF16；修复前的首跑误判与 queue epoch 后 I2V/R2V 全新首跑的单次通过见下；未采样模板仍不能外推 |
+| 12-31 IR 2K T2V 首跑 | 唯一一次真实提交在 8002 `POST /prompt` 400：缺 `MinimaxH3PromptExpandNode`（`105:119`），无 prompt_id、未入队、无产物；三台也都没有 `MinimaxH3VideoEnhancementNode` | 只证明 int8 T2V 被远端节点能力阻断，不代表 IR 2K 成功；其余五个 IR 2K 变体未提交，静态同含两类节点不等于各自已真跑 |
+| 12-31 H3 图片编辑首跑 | `tsk_d6bbd21921d5` 的素材补传超过 gateway 60 s，gateway 对两个 attempt 都先判 `PROVIDER_OUTCOME_UNKNOWN`；代理随后仍分别提交到 8001（`9976f004…` → `Local H3_00035_.png`）和 8000（`94747342…` → `Local H3_00036_.png`），两次远端 success、都是 2048×2048，经 18188 `/view` 哈希一致。项目里 `深蓝围巾编辑结果.png` 与 8000 那次输出字节相同，但 `source="import"`、`task_id=null`（人工导入），task 仍 `failed`、预留版本无 `resource_versions` 行、画布成员未接收 | 只证明该图的远端执行与代理亲和下载成功，**不证明 gateway 任务或画布物化成功**；旧副本两次都因响应断管漏掉 submit 台账/自动探针（记账修复已部署，真实断管未复验），不能把 gateway timeout 当成确定未入队 |
 
 **仍未验证 / 不再作为我方修复项**：
 
 - 旧画布卡片 `/run` → workflow `/run` → gateway ack 是**上游 4.0.25 协议断链**，已按用户决策明确
   不 patch 第三方；它不是我方 proxy 的待修项，也不表示「所有画布提交都到不了 `/prompt`」。
   证据与升级后的复查方法见 RESEARCH §2 末节。
-- 仍未逐模板采样：IR 2K、其他图片 edit、本轮未选的音频/图片/视频变体与 28 模板其余组合；
-  多编辑器/多 client 的状态一致性也不在当前承诺内。本地 `ready` 与远端权重齐全不能代替真跑。
+- IR 2K 已不再只是“未采样”：12-31 int8 T2V 真实首跑被远端缺失的官方扩写/增强节点挡在
+  `/prompt`，其余五张 IR 2K 图静态含同类节点但未提交。远端提供这些节点及其服务依赖前，
+  六变体没有完整 IR 2K 可执行性保证；绕过它们只能算本地直出降级，不能记成 IR 2K 验收。
+  H3 图片编辑已有两次远端成功样本，但素材补传两次都超过 gateway 60 s（187.9 s / ≈288 s，
+  与 fal 那类「provider timeout 而远端照跑」同一形状），gateway 判失败后画布仍未物化，
+  不能记为端到端通过；该暂存耗时只观测、未插桩分段，也未修；
+  其余图片 edit、本轮未选的音频/图片/视频变体与 28 模板其余组合仍未逐模板采样；
+  多编辑器/多 client 的状态一致性也不在当前承诺内。本地 `ready` 与远端权重齐全不能代替真跑，
+  也不能证明远端存在模板所需的全部自定义节点。
 - fal I2V/R2V 在修复前的首次提交均 `/prompt` 200、远端继续执行，却被 gateway 以 “no longer has
   this task in its queue or history” 判失败；同一 task 重试后成功。R2V 已证实命中提交前的 0.5 s
   缓存；I2V 只能证实 queue 响应不含新 pid，尚未区分在途旧 fan-out 与上游短暂可见性延迟。工作区
@@ -310,10 +367,11 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
   `tsk_99806e1f89fe` / `49bfc3c8-9fb7-42a1-b9cc-dec14d8eaaca` / 8000；两者都只有
   `generate:0:1`，直接 accepted，随后 computed → collected → completed，未再出现
   `COMFYUI_PROMPT_LOST` 或 `PROVIDER_OUTCOME_UNKNOWN`。这给该修复增加了两条真实首跑样本，但各仅
-  一次，不能外推成所有 queue 可见性延迟或上游故障均已排除；单上游 502 仍只有合成回归。
+  一次，不能外推成所有 queue 可见性延迟或上游故障均已排除；其他故障形态见下文并发队列边界。
 - WS 旁路不重组跨 recv 的单个帧：正常拆包产生多条 `remote.executing` 不影响 finish；若 `node=null`
   自身被拆碎，可能漏写 finish 并留下陈旧 `GEN_ACTIVE`。这只影响观察台账，不影响转发、gateway 判定或产物。
-- 并发 `/queue` 聚合已由真实多任务覆盖；单上游故障返回 502 只有合成回归，未真实停远端进程。
+- 并发 `/queue` 聚合已由真实多任务覆盖；单上游故障返回 502 另有独立进程的 closed-port 黑盒验证，
+  但未真实停远端进程，也未覆盖超时、半开连接等全部故障形态。
   取消已覆盖 gateway 客户端排队、远端排队和真实执行中三种状态；`/run` 卡片本身仍属上述上游断链。
 - Design 画布不导出 AX，输入条 Return 是换行；图片文本节点聚焦后用 **Cmd+Return** 提交，底部 `⊕/箭头` 是工具栏。
   `ctl generate` 的 AppleScript/AX 驱动**不适用于第三条线**。
@@ -349,8 +407,9 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
   `ready` 和桌面依赖状态见 §5，不在此重复。
 
 **缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
-都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6），
-IR 2K、其他图片 edit 与其余模板仍待采样；fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
+都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6）。
+IR 2K 的 int8 T2V 已实证被远端缺失的官方扩写/增强节点阻断，其余五个变体未采样；H3 图片编辑
+只取得远端成功、未取得画布回流，其余图片 edit 与其余模板仍待采样。fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
 但 WS `finish` 缺帧等观察层边界仍按 §2 保留，未扩成全模板或所有时序的保证。
 
 ---
