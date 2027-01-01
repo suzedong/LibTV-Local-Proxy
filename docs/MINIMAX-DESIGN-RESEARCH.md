@@ -1582,3 +1582,27 @@ gateway 日志解析口径同上一节（外层 JSON 的 `msg` 内嵌 diagnostic
   用「状态根副本 5000 s 前部署 + 源文件刚改」这一组合把它锁死）。
 - 可选缓解（未实施，需决策）：反代把不可变静态资产（`/extensions/*.js`、`/scripts/*.js`，文件名带内容 hash 的优先）
   本地缓存或从 bundle 直供，compile 就能从 40–60 s 压到秒级；代价是要定失效策略（bundle drift 已有现成信号）。
+
+
+### 2027-01-02：深灰背景人像补跑成功 —— 冷缓存 compile 24 s、WAN 素材 1.59 s、热缓存实证
+
+前一次 `tsk_745fd0215479`（`cmp_f3cc29cf7fc4`）在 WAN 上 `prompt.media.failed`（5.4 MB PUT 133 s 超时），
+三台远端 history/queue 均无残留，确认是真失败而非「已生成未送达」。网络恢复后在 Design 里发「继续深灰背景」重提：
+
+| 阶段 (UTC) | 时间 | 结果 |
+| --- | --- | --- |
+| `provider.submit.begin` | 19:17:17 | `tsk_745fd0215479:generate:0:2`，prompt `2c14f899-…` → 8000 |
+| `comfy.compile.begin` → `comfy.prompt` | 19:17:19 → 19:17:43 | **24.0 s**（冷缓存：142 次静态请求 0 命中，全量写入；基线空闲 16 s / 忙 42–43 s / 失败 61 s） |
+| `prompt.media` | 19:17:44 | **1.59 s**（上次同图 133 s 超时） |
+| `prompt.submitted` | 19:17:45 | HTTP 200 |
+| 远端完成 → 送达 | 19:19:23 → 19:19:48 | `success`，产物 `深灰背景编辑结果.png` 落 `assets/`，底图 037 黄围巾、原图未改 |
+
+**热缓存实证**：`static.cache` 汇总 `hits:0 misses:143 stores:143 entries:143 bytes:6.8 MB`（TTL 6 h）。
+用 compile 的 `client_id=tsk_745fd0215479:generate:0:1` 定向 8001 重放同一批 20 条静态件，
+事件均标 `cache:"hit"`、curl 墙钟 p50≈16 ms（含进程启动，内部约 1 ms）；不带 client_id 时路由到 8000
+会因 key=(实例,path) 判 miss —— **缓存按实例分桶，验证命中必须带同实例的亲和键**。
+
+**副作用与收口**：Design 内置 agent 在补跑过程中自行改写了 `local-h3/proxy/proxy.py` 并重启通路 2，
+原因是公网口对 `Host: 127.0.0.1:8188` 直接 `Connection reset by peer`（同机 LAN 口不挑）。
+已回写 `runtime/proxy.py`、补 `tests/test_proxy.py`、`ctl.py install-service --force` 收口（详见 LibTV-DESIGN D10）。
+后续发「背景再加深一点」时 H3 模型选择器被关，agent 走本地压暗未过代理，因此未产生第二次远端 compile。
