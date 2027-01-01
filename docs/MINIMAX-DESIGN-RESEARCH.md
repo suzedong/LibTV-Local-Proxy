@@ -1605,4 +1605,18 @@ gateway 日志解析口径同上一节（外层 JSON 的 `msg` 内嵌 diagnostic
 **副作用与收口**：Design 内置 agent 在补跑过程中自行改写了 `local-h3/proxy/proxy.py` 并重启通路 2，
 原因是公网口对 `Host: 127.0.0.1:8188` 直接 `Connection reset by peer`（同机 LAN 口不挑）。
 已回写 `runtime/proxy.py`、补 `tests/test_proxy.py`、`ctl.py install-service --force` 收口（详见 LibTV-DESIGN D10）。
-后续发「背景再加深一点」时 H3 模型选择器被关，agent 走本地压暗未过代理，因此未产生第二次远端 compile。
+后续发「背景再加深一点」时 H3 模型选择器被关，agent 走本地压暗未过代理（问题卡 A 选项），
+未触发第二次远端 compile；之后在问题卡改选 B（重新启用 H3），agent 恢复 H3 并完成第二次真跑
+（`tsk_c1ef21554975:generate:0:1`，prompt `844b665a-c072-4702-8e8d-835238993d76`）：
+
+| 阶段 (UTC) | 时间 | 结果 |
+| --- | --- | --- |
+| `provider.submit.begin` | 20:26:31 | → 8002 提交；`comfy.compile.begin` 20:26:32.861 |
+| `comfy.prompt` | 20:27:04.295 | compile **31.4 s**（elapsed_ms 32726）——但**热缓存未命中**：本次 compile 132 条请求全落在 **8000**（缓存按实例分桶，8001 的热缓存用不上），0 hit / 132 miss |
+| `comfy.submit.end` | 20:27:06.199 | HTTP 200，provider_task `844b665a-…` |
+| `comfy.history` 完成 | 20:28:33.406 | `completed:true failed:false`；`provider.collect.end` 20:28:53.323 |
+| 交付 | 20:28 | `深灰背景编辑结果.png` 原地换新（v2，旧版保留可恢复） |
+
+**结论**：热缓存端到端收益只在「compile 路由到与缓存同实例」时兑现，而 Router 按负载挑实例，
+e2e 命中不可控；验证命中要走同实例亲和键重放（上表 20/20 hit 已证）。两轮冷 compile 24.0 s（8001）vs 31.4 s（8000），
+差距来自远端负载/链路而非缓存。
