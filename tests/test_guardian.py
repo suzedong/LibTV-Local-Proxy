@@ -35,6 +35,16 @@ REQUIRED_NODES = ["BasicGuider", "BasicScheduler", "CLIPLoader", "ComfyMathExpre
 
 
 def u32be(n): return struct.pack(">I", n)
+
+
+def shim_profile_host():
+    """默认上游 = 内外网档案当前口（缺档案按内置 lan），和三条线保持一致。"""
+    runtime = os.path.join(HERE, "..", "runtime")
+    if runtime not in sys.path:
+        sys.path.insert(0, runtime)
+    import shim
+    return shim.upstream_cluster()[1][0][0]
+
 def u64be(n): return struct.pack(">Q", n)
 def u16be(n): return struct.pack(">H", n)
 
@@ -99,16 +109,21 @@ def main():
     os.dup2(rep_w0, 3)  # 保证子进程继承到的写端就是 fd 3
     log_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs")
     os.makedirs(log_dir, exist_ok=True)
+    # 默认跟随内外网档案（shim.upstream_cluster）：切 wan 后 VPN 里的 LAN 口已不可达，
+    # 钉死 10.203.3.52 会让 system_stats 全部超时 502；显式 H3_SHIM_UPSTREAM 仍可覆盖。
+    env = {k: v for k, v in os.environ.items() if not k.startswith("H3_SHIM_")}
+    env.update(
+        H3_SHIM_UPSTREAM=os.environ.get("H3_SHIM_UPSTREAM") or shim_profile_host(),
+        H3_SHIM_UPSTREAM_PORT=os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000"),
+        # 亲和表也不能进受管 local-h3：真 shim 重启后会把这些测试路由当回事
+        H3_ROUTE_FILE=os.path.join(log_dir, "h3_test_routes.json"),
+        H3_NODES_FILE=os.path.join(log_dir, "h3_test_nodes.json"),
+        H3_LOG_DIR=log_dir)
     proc = subprocess.Popen(
         [sys.executable, os.path.join(HERE, "..", "runtime", "shim.py"), "--ignored-args"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         pass_fds=(3,),
-        env={**os.environ, "H3_SHIM_UPSTREAM": os.environ.get("H3_SHIM_UPSTREAM", "10.203.3.52"),
-             "H3_SHIM_UPSTREAM_PORT": os.environ.get("H3_SHIM_UPSTREAM_PORT", "8000"),
-             # 亲和表也不能进受管 local-h3：真 shim 重启后会把这些测试路由当回事
-             "H3_ROUTE_FILE": os.path.join(log_dir, "h3_test_routes.json"),
-             "H3_NODES_FILE": os.path.join(log_dir, "h3_test_nodes.json"),
-             "H3_LOG_DIR": log_dir},
+        env=env,
     )
     os.close(rep_w0)
     os.close(3)

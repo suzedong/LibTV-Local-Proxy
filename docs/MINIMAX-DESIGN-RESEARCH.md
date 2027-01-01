@@ -1527,3 +1527,58 @@ plist `plutil -lint` OK 后，手动 `launchctl bootstrap gui/501 <plist>` 返�
 - 另记一笔取证事实：运行体在本会话之外被重载过——状态根副本 mtime 05:22:06、进程 pid **73129** 起于 05:24:16，
   与工作区 `design_proxy.py` 同 sha（`197c89fa…`），所以 `sig` 已是运行代码；`doctor` 的「常驻 design 副本 == 工作区」
   只比文件，不证明进程用的是新代码 —— 判运行体要看 pid 启动时间与副本 mtime 的先后。
+
+## `LOCAL_MODEL_PREPARATION_FAILED` 成因（只读分析，2027-01-01）
+
+gateway 日志解析口径同上一节（外层 JSON 的 `msg` 内嵌 diagnostic，前缀 24 字符；按 `task_id` 过滤）。
+2026-12-31 全天该错误码 12 行 = **3 次提交**：`tsk_3c05b38477bf:generate:0:1`（t2i，05:27:59Z）、
+`tsk_d6bbd21921d5:generate:0:3/:0:4`（image-edit，13:57:44Z / 14:01:52Z）。
+
+- 提交前的准备链固定为 `comfy.dependencies(~2ms) → backend(~1s) → media(~1.2s，media.staged×2-3) →
+  adapt(~0) → compile`。**三次失败全部停在 `phase:"compile.begin"`，elapsed 61.4–61.8 s** ——
+  compile 自带 ~60 s 预算，错误文案「ComfyUI 前端初始化超时」。
+- compile 里反代看到的是什么：18188 被 headless ComfyUI 前端连打 **150–200 个请求** ——
+  `/system_stats ×4`、`/api/features|users|i18n|settings|userdata|extensions`、
+  `/api/v2/customnode/installed|import_fail_info_bulk`、约 50 个 `/extensions/comfyui-kjnodes|civicomfy/js/*.js`、
+  `/scripts/app.js|api.js`、以及按 workflow 规模放大的 `/api/global_subgraphs/<hash>`（`:0:4` 那次上百个，
+  直到 60 s 掐死还在拉）。这些路径在 `design_proxy` 里**没有本地服务分支，全部原样转发远端**。
+- 快慢对照：成功样本 compile = 16.1 s（23:59 那次空闲）；`0:1/:0:2` = 42–43 s（前一次 submit 超时后
+  远端疑似还在跑孤儿任务）；失败窗口里请求间隔 0.5–7 s 串行推进 —— ComfyUI 单事件循环在
+  模型准备/执行期间连静态文件都会被拖住，60 s 预算就输在这里。
+- 当时通路 2 `h3-proxy.log` 在这三个窗口**没有** `upstream.unreachable` —— 不是断连，是远端忙。
+- 缓解（2027-01-01 已实现，**工作区已改、未部署**）：`design_proxy.StaticCache` 缓存两类
+  「地址即内容」的 GET —— `/extensions/*`、`/scripts/*`，以及 `/api/global_subgraphs/<≥16 位 hex>`
+  （URL 即内容 sha256，一变就换键；失败窗口里量最大的一类，单次 compile 上百个）。
+  键 `(实例, 完整 path)`；只认 200 + 无编码 + ≤4 MiB + 6 h TTL；上限 128 MiB/4096 条 LRU；
+  `/api/*` 其余端点与 `/view` 不碰；不带哈希的 `/api/global_subgraphs` 列表也不缓存。
+  命中直接从内存回，`http.request` 带 `cache:"hit"`，60 s 至多一条 `static.cache` 汇总。
+  为拿到确定字节，缓存类路径不向远端发 `Accept-Encoding`（带编码的响应一律不缓存）。
+  预期：一个 compile 里第一个前端会话之后，重复 compile 的静态件与 subgraph 全走本地。
+  **收益尚无真跑数据**：要等部署后看 gateway 的 `compile.begin → comfy.prompt` 是否从 40–60 s
+  落到秒级，在此之前别把它当已验证结论。
+- **部署与实测（2027-01-01 17:00）**：`design-install-service --force` 后 pid 95297、副本 sha 与工作区一致。
+  拿 12-31 那次失败 compile 的**真实请求序列**（18188 日志里 13:56:20–13:58:10 的 GET，去重后 65 条：
+  46 个 `/extensions|/scripts`、19 个 `/api/global_subgraphs/<sha>`）向 18188 顺序重放两遍：
+  ```
+  冷（缓存空）: 65 条  17.30s  中位 226ms  p90 404ms  max 790ms   {200:47, 404:18}
+  热（命中内存）: 65 条  3.82s  中位   1ms  p90 223ms  max 255ms   {200:47, 404:18}
+  ```
+  热跑那 3.8 s 残差 100% 来自 18 条 **404**（前端在拉该实例上并不存在的扩展脚本，
+  `civicomfy/js/ui/handlers/*.js`），它们不入缓存，只能原样转发（18×220 ms ≈ 3.9 s）。
+  47 条 200 全部命中，单条 1 ms。`static.cache` 汇总：`hits 48 / misses 97 / stores 47 / entries 47 / 0.63 MiB`。
+  **404 故意不缓存**：subgraph 的 404 可能是 gateway 刚上传 workflow、远端还没落盘那一下，
+  负缓存会把「本来能成」的 compile 打死。
+- **部署过程踩到的真 bug（已修）**：`launchctl bootout` 是异步的 —— 命令返回后旧 job 还在退场，
+  此时 `bootstrap` 会被随后完成的移除一起带走。实测现象极隐蔽：`bootstrap` 回 0、新进程从未起过、
+  `launchctl print` 说 job 不存在（设计里 08:56:57 有旧进程 `stop`，到 08:57:28 手工 bootstrap 之前
+  没有任何 `start`）。修法：装载前 `design_wait_unloaded()`（等 job 真消失，8 s 上限），
+  装载后 `design_bootstrap_verified()`（确认 job 真的进了 launchd，被带走就重装，3 次）。
+  记一条自查纪律：`python3 ctl.py ... 2>&1 | tail -n` 之后的 `$?` 是 `tail` 的状态，不是 ctl 的。
+- 另记：`design-proxy.jsonl` 会**按体积轮转**（本次冷跑那 65 条事件连同更早的 9331 条一起被裁掉，
+  只剩 57 行 / 19 KB）。要拿历史事件做测量，必须在跑之前先拷贝一份。
+- 顺带修掉一个自己引入的判据错：`ctl.design_runtime_staleness()` 原先比的是**工作区源文件** mtime，
+  应为**状态根副本**——工作区改了但没部署属于 `design_service_drift()` 那条，重复报成
+  「重载未做」只会误导（测试 `test_etime_parsing_and_synced_but_not_reloaded_design_copy`
+  用「状态根副本 5000 s 前部署 + 源文件刚改」这一组合把它锁死）。
+- 可选缓解（未实施，需决策）：反代把不可变静态资产（`/extensions/*.js`、`/scripts/*.js`，文件名带内容 hash 的优先）
+  本地缓存或从 bundle 直供，compile 就能从 40–60 s 压到秒级；代价是要定失效策略（bundle drift 已有现成信号）。
