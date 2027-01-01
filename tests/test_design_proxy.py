@@ -114,6 +114,24 @@ def test_rewrite_system_stats_only_changes_argv():
     assert out["system"]["argv"][0] == "main.py"
 
 
+def test_rewrite_system_stats_maps_the_other_profile_host_to_current():
+    # Design 内置 agent 读 argv 自报地址；档案切 wan 后 LAN 口必须换成公网口，反之亦然。
+    raw = {"system": {"argv": ["main.py", "--listen", "10.203.3.52",
+                               "--extra", "http://10.203.3.52:8188/x"]}}
+    body = json.dumps(raw).encode()
+    wan = json.loads(d.rewrite_system_stats(body, "/tmp/u", 18188,
+                                            [("121.17.49.99", 8000)]))["system"]["argv"]
+    assert wan[:5] == ["main.py", "--listen", "121.17.49.99",
+                       "--extra", "http://121.17.49.99:8188/x"]
+    lan = json.loads(d.rewrite_system_stats(body, "/tmp/u", 18188,
+                                            [("10.203.3.52", 8000)]))["system"]["argv"][:5]
+    assert lan == raw["system"]["argv"]          # 对称：lan 档案下原样不动
+    # 第三方 upstream（非档案口）时不拿档案去换，argv 保持远端自报。
+    other = json.loads(d.rewrite_system_stats(
+        body, "/tmp/u", 18188, [("203.0.113.9", 8000)]))["system"]["argv"][:5]
+    assert other == raw["system"]["argv"]
+
+
 def test_system_stats_cache_serves_one_background_refresh():
     cache = d.SystemStatsCache([("127.0.0.1", 8000)], "/tmp/userdata", 18188)
     body = b'{"system":{"argv":["main.py"]}}'
@@ -1435,7 +1453,8 @@ def test_prompt_submission_is_recorded_when_response_write_disconnects():
             router = d.Router([("127.0.0.1", 8001)], data)
             handler = object.__new__(d.Handler)
             handler.server = types.SimpleNamespace(
-                router=router, note_prompt_accepted=lambda: None)
+                router=router, note_prompt_accepted=lambda: None,
+                static_cache=d.StaticCache())
             handler.command = "POST"
             handler.path = "/prompt"
             handler.headers = {"Content-Type": "application/json"}
@@ -1903,6 +1922,147 @@ def test_media_stage_budget_is_shared_across_refs():
                 proxy.server_close()
             upstream.shutdown()
             upstream.server_close()
+
+
+def test_static_extensions_are_cached_locally_after_first_fetch():
+    """compile 期前端要经我们拉几十个 /extensions/*.js；这些文件对同一份远端安装不变，
+    第二次必须直接从内存回，别再占用远端的时间窗（LOCAL_MODEL_PREPARATION_FAILED 的成因）。"""
+    class StaticUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            self.server.paths.append(path)
+            if path == "/extensions/kjnodes/js/appearance.js":
+                body = b"console.log('appearance');" * 8
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")     # 远端说别缓存也照样由我们缓存
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/scripts/app.js":
+                body = b"export const app = 1;" * 4
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.send_header("Content-Encoding", "gzip")      # 带编码 → 不缓存（回放给没要 gzip 的客户端是错的）
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/api/features":
+                body = b'{"features":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path.startswith("/api/global_subgraphs/"):
+                body = b'{"nodes":[],"definitions":{"subgraphs":[]}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    with tempfile.TemporaryDirectory() as data:
+        log = os.path.join(data, "events.jsonl")
+        userdata = os.path.join(data, "userdata")
+        os.makedirs(userdata)
+        real_ev = d.ev
+        d.ev = d.shim.make_emitter(log, "design", "local.design.proxy")
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), StaticUpstream)
+        upstream.daemon_threads = True
+        upstream.paths = []
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            router = d.Router([("127.0.0.1", upstream.server_address[1])], data)
+            proxy = d.DesignHTTPServer(("127.0.0.1", 0), router, userdata)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            port = proxy.server_address[1]
+
+            first = request(port, "GET", "/extensions/kjnodes/js/appearance.js")
+            second = request(port, "GET", "/extensions/kjnodes/js/appearance.js")
+            assert first[0] == second[0] == 200
+            assert first[2] == second[2] == b"console.log('appearance');" * 8
+            assert second[1]["Content-Type"] == "text/javascript"
+            assert int(second[1]["Content-Length"]) == len(first[2])
+            assert upstream.paths.count("/extensions/kjnodes/js/appearance.js") == 1, \
+                f"第二次不该再打远端：{upstream.paths}"
+
+            # 带 Content-Encoding 的静态件不进缓存：每次都要真取
+            request(port, "GET", "/scripts/app.js")
+            request(port, "GET", "/scripts/app.js")
+            assert upstream.paths.count("/scripts/app.js") == 2, upstream.paths
+
+            # /api/* 依赖远端状态，永远不缓存
+            request(port, "GET", "/api/features")
+            request(port, "GET", "/api/features")
+            assert upstream.paths.count("/api/features") == 2, upstream.paths
+
+            # 内容寻址的 subgraph（URL 里就是 sha256）：一次 compile 要拉上百个，必须命中
+            hash_path = ("/api/global_subgraphs/" + "a" * 64)
+            request(port, "GET", hash_path)
+            request(port, "GET", hash_path)
+            assert upstream.paths.count(hash_path) == 1, upstream.paths
+            # 不带哈希的列表接口不是内容寻址，别缓存
+            request(port, "GET", "/api/global_subgraphs")
+            request(port, "GET", "/api/global_subgraphs")
+            assert upstream.paths.count("/api/global_subgraphs") == 2, upstream.paths
+
+            assert proxy.static_cache.hits >= 1 and proxy.static_cache.stores >= 1
+            events = [json.loads(line) for line in open(log, encoding="utf-8") if line.strip()]
+            cache_rows = [e for e in events if e.get("msg") == "http.request"
+                          and (e["data"] or {}).get("path") == "/extensions/kjnodes/js/appearance.js"]
+            assert [r["data"].get("cache") for r in cache_rows] == ["miss", "hit"], cache_rows
+            assert any(e.get("msg") == "static.cache" for e in events), \
+                [e.get("msg") for e in events][-12:]
+        finally:
+            d.ev = real_ev
+            if proxy is not None:
+                proxy.shutdown()
+                proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+
+def test_static_cache_evicts_by_ttl_and_size():
+    """缓存自己会过期、会按字节上限 LRU 淘汰；超单件上限的（大产物）从不进内存。"""
+    cache = d.StaticCache(ttl=10.0, max_item=8, max_bytes=16, max_entries=4)
+    assert d.StaticCache.cacheable("GET", "/extensions/a.js")
+    assert d.StaticCache.cacheable("GET", "/scripts/app.js")
+    # 内容寻址：64 位 sha256 才算，短 hash / 列表接口都不缓存
+    assert d.StaticCache.cacheable("GET", "/global_subgraphs/" + "b" * 64)
+    for path in ("/api/features", "/extensions/a.js?v=1", "/view", "/system_stats",
+                 "/global_subgraphs", "/global_subgraphs/" + "b" * 8,
+                 "/global_subgraphs/not-a-hash-but-long-enough-xx"):
+        assert not d.StaticCache.cacheable("GET", path), path
+    assert not d.StaticCache.cacheable("POST", "/extensions/a.js")
+
+    cache.put((0, "/extensions/a.js"), [("Content-Type", "text/javascript")], b"aaaa", now=100.0)
+    assert cache.get((0, "/extensions/a.js"), now=105.0) is not None
+    assert cache.get((0, "/extensions/a.js"), now=111.0) is None, "过 TTL 必须重取"
+    assert cache.evictions == 1 and cache.bytes == 0
+
+    cache.put((0, "/extensions/a.js"), [], b"aaaa", now=200.0)
+    cache.put((0, "/extensions/b.js"), [], b"bbbb", now=200.0)
+    cache.put((0, "/extensions/c.js"), [], b"cccc", now=200.0)
+    cache.put((0, "/extensions/d.js"), [], b"dddd", now=200.0)
+    assert cache.bytes == 16 and cache.evictions == 1, (cache.bytes, cache.evictions)
+    cache.put((0, "/extensions/e.js"), [], b"eeee", now=200.0)     # 超出 16 字节上限 → 挤掉最老的 a
+    assert cache.get((0, "/extensions/a.js"), now=201.0) is None
+    assert cache.get((0, "/extensions/e.js"), now=201.0) is not None
+    assert cache.bytes <= 16
+
+    cache.put((0, "/extensions/big.js"), [], b"x" * 9, now=300.0)
+    assert cache.get((0, "/extensions/big.js"), now=301.0) is None, "超过单件上限不缓存"
 
 
 if __name__ == "__main__":

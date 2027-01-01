@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import hashlib
 import http.client
 import json
@@ -47,6 +48,23 @@ QUEUE_CACHE_TTL = 0.5
 # head_ms 165 / upload_ms 11560），20 s 对最大的素材贴边，所以给 45 s：够慢链路传完，
 # 又必然早于 gateway 的 60 s 结论。预算用尽直接 504，绝不退回 300 s 的静默透传。
 MEDIA_STAGE_TIMEOUT = 45
+# compile 是 gateway 起一个 headless ComfyUI 前端、经我们连打几十上百个请求（RESEARCH §2 实测：
+# 单次 compile 里 /extensions/*/js/*.js 约 50 个、再加 /scripts/app.js|api.js，以及**上百个**
+# /api/global_subgraphs/<sha256>）。这些内容对同一份远端安装是不变的，逐个透传会在远端忙时按
+# 0.5–7 s/个串行推进，把 gateway 的 60 s 预算吃光（LOCAL_MODEL_PREPARATION_FAILED）。
+# 只缓存两类「地址即内容」的 GET 200：
+#   1. /extensions/*、/scripts/*              跟着远端安装走；
+#   2. /api/global_subgraphs/<sha256>          URL 里就是内容哈希，变了自然换键，无需失效逻辑。
+# 键是 (实例, 完整 path)：不同实例的扩展集可能不同。/api/* 其余端点依 userdata 变、
+# /view 是产物，一律不碰。
+STATIC_CACHE_PREFIXES = ("/extensions/", "/scripts/")
+# 内容寻址：64 位（或至少 16 位）hex 的 sha 路径，只认这种，别把 /api/global_subgraphs 列表也缓存了
+STATIC_CACHE_ADDRESSED = re.compile(r"^/(?:api/)?global_subgraphs/[0-9a-f]{16,}$")
+STATIC_CACHE_TTL = 6 * 3600.0
+STATIC_CACHE_MAX_ITEM = 4 * 1024 * 1024
+STATIC_CACHE_MAX_BYTES = 128 * 1024 * 1024
+STATIC_CACHE_MAX_ENTRIES = 4096
+STATIC_CACHE_EVENT_SECS = 60.0
 DEFAULT_PORT = 18188
 DEFAULT_GATEWAY = "http://127.0.0.1:8001"
 H3_MODEL_SWAPS = {
@@ -1020,7 +1038,8 @@ def purge_prepared_state(data_dir: str, install_dir: str = "") -> dict:
     return {"removed": removed, "userdataKept": os.path.join(root, "userdata")}
 
 
-def rewrite_system_stats(body: bytes, userdata: str, port: int) -> bytes:
+def rewrite_system_stats(body: bytes, userdata: str, port: int,
+                         upstreams: list[tuple[str, int]] | None = None) -> bytes:
     data = json.loads(body)
     system = data.setdefault("system", {})
     argv = list(system.get("argv") or [])
@@ -1036,12 +1055,123 @@ def rewrite_system_stats(body: bytes, userdata: str, port: int) -> bytes:
             argv.extend([flag, value])
         else:
             argv.extend([flag, str(port)])
+    # 远端自报的另一个口（LAN↔WAN）也要换成我们实际在连的那个：Design 内置 agent 读的就是
+    # 这份 argv，留着 `--listen 10.203.3.52` 会把它带去探 VPN 地址、误诊成「代理断开」。
+    # UPSTREAM_PROFILES 只有两个值且互为同一台机器的内外网口，替换天然对称。
+    hosts = set(shim.UPSTREAM_PROFILES.values())
+    cur_host = upstreams[0][0] if upstreams else ""
+    if cur_host not in hosts:
+        cur_host = ""          # --upstream 指了第三方地址时不动 argv，别拿档案去换
+    if cur_host:
+        for other in (h for h in hosts if h != cur_host):
+            argv = [a.replace(other, cur_host) if isinstance(a, str) and other in a
+                    else a for a in argv]
     system["argv"] = argv
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
 STATS_TTL_SECONDS = 5.0
 STATS_FETCH_TIMEOUT = 8.0
+
+
+class StaticCache:
+    """compile 期的静态件（`/extensions/*`、`/scripts/*`）在本地留一份。
+
+    判据只看「同一实例、同一路径、GET、200、无编码、体积在上限内、未过 TTL」——
+    文件内容跟着远端安装走，安装变了 bundle drift 会报警、重启即清空，不做 HTTP 语义的
+    条件请求（headless 前端本来也不发 If-None-Match 之外的东西）。
+    """
+
+    def __init__(self, ttl: float = STATIC_CACHE_TTL, max_item: int = STATIC_CACHE_MAX_ITEM,
+                 max_bytes: int = STATIC_CACHE_MAX_BYTES,
+                 max_entries: int = STATIC_CACHE_MAX_ENTRIES):
+        self.ttl, self.max_item, self.max_bytes = ttl, max_item, max_bytes
+        self.max_entries = max_entries
+        self.lock = threading.Lock()
+        self.items: "collections.OrderedDict[tuple[int, str], tuple[float, list, bytes]]" = (
+            collections.OrderedDict())
+        self.bytes = 0
+        self.hits = self.misses = self.stores = self.evictions = 0
+        self.last_emit = 0.0
+
+    @staticmethod
+    def cacheable(method: str, route_path: str) -> bool:
+        """route_path 已剥掉 `/api` 前缀；内容寻址的 subgraph 用原始 path 再判一次。"""
+        if method != "GET" or "?" in route_path:
+            return False
+        if any(route_path.startswith(p) for p in STATIC_CACHE_PREFIXES):
+            return True
+        return any(STATIC_CACHE_ADDRESSED.match(p) for p in (route_path, "/api" + route_path))
+
+    def get(self, key: tuple[int, str], now: float | None = None):
+        now = time.time() if now is None else now
+        with self.lock:
+            row = self.items.get(key)
+            if row is None:
+                self.misses += 1
+                return None
+            stored, headers, body = row
+            if now - stored > self.ttl:
+                self.items.pop(key, None)
+                self.bytes -= len(body)
+                self.evictions += 1
+                self.misses += 1
+                return None
+            self.items.move_to_end(key)
+            self.hits += 1
+            return headers, body
+
+    def body_size(self, resp) -> int | None:
+        """能整块读进内存就返回长度；流式/chunked/带编码的一律不缓存（不猜远端行为）。"""
+        if resp.status != 200:
+            return None
+        enc = (resp.getheader("Content-Encoding") or "").strip().lower()
+        if enc not in ("", "identity"):
+            return None
+        raw = resp.getheader("Content-Length")
+        try:
+            size = int(raw) if raw is not None else -1
+        except ValueError:
+            return None
+        if size < 0 or size > self.max_item:
+            return None
+        return size
+
+    def put(self, key: tuple[int, str], headers: list, body: bytes,
+            now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if len(body) > self.max_item:
+            return
+        with self.lock:
+            old = self.items.pop(key, None)
+            if old is not None:
+                self.bytes -= len(old[2])
+            self.items[key] = (now, headers, body)
+            self.bytes += len(body)
+            self.stores += 1
+            while (self.items and (self.bytes > self.max_bytes
+                                   or len(self.items) > self.max_entries)):
+                _, (_, _, dropped) = self.items.popitem(last=False)
+                self.bytes -= len(dropped)
+                self.evictions += 1
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"hits": self.hits, "misses": self.misses, "stores": self.stores,
+                    "evictions": self.evictions, "entries": len(self.items),
+                    "bytes": self.bytes, "maxBytes": self.max_bytes,
+                    "ttlSecs": int(self.ttl)}
+
+    def maybe_emit(self, now: float | None = None) -> None:
+        """低频汇总，别让每个静态件都写一行事件把观察层淹了。"""
+        now = time.time() if now is None else now
+        with self.lock:
+            if now - self.last_emit < STATIC_CACHE_EVENT_SECS:
+                return
+            if not (self.hits or self.misses or self.stores):
+                return
+            self.last_emit = now
+        ev("static.cache", self.snapshot(), "info")
 
 
 class SystemStatsCache:
@@ -1126,7 +1256,7 @@ class SystemStatsCache:
             data = resp.read()
             if resp.status != 200:
                 raise ValueError(f"upstream status {resp.status}")
-            body = rewrite_system_stats(data, self.userdata, self.port)
+            body = rewrite_system_stats(data, self.userdata, self.port, self.upstreams)
             return body, f"{host}:{port}"
         finally:
             conn.close()
@@ -1514,6 +1644,7 @@ class DesignHTTPServer(ThreadingHTTPServer):
         self.queue_epoch_lock = threading.Lock()
         self.queue_epoch = 0
         self.queue_cache: tuple[float, str, bytes, int] | None = None
+        self.static_cache = StaticCache()
         super().__init__(address, Handler)
         self.stats_cache = SystemStatsCache(
             router.upstreams, userdata, self.server_address[1], state_dir)
@@ -1720,6 +1851,21 @@ class Handler(BaseHTTPRequestHandler):
         if chunked:
             self.wfile.write(b"0\r\n\r\n")
 
+    def _send_cached(self, headers: list, body: bytes) -> None:
+        """回放缓存里的静态件：只重发当时存的响应头，Content-Length 按实际字节重算。"""
+        self.send_response(200, "OK")
+        for key, value in headers:
+            lower = key.lower()
+            if lower in HOP_HEADERS or lower in CORS_HEADERS or lower == "content-length":
+                continue
+            self.send_header(key, value)
+        self._cors()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self._response_started = True
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _handle_system_stats(self, path: str) -> None:
         cache = self.server.stats_cache
         snap = cache.ensure()
@@ -1884,6 +2030,24 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_queue(path)
             return
         idx = self.server.router.choose(self.command, route_path, query, request_json)
+        cache = self.server.static_cache
+        # 键用完整 path（不是 route_path）：`/extensions/x` 与 `/api/extensions/x` 上游是两条路，
+        # 不能因为剥前缀就共用一个缓存槽。
+        cache_key = ((idx, path) if StaticCache.cacheable(self.command, route_path) else None)
+        if cache_key is not None:
+            hit = cache.get(cache_key)
+            if hit is not None:
+                cache.maybe_emit()
+                try:
+                    self._send_cached(*hit)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
+                ev("http.request", {"method": self.command, "path": path or "/", "status": 200,
+                                    "upstream": f"{self.server.router.upstreams[idx][0]}:"
+                                                f"{self.server.router.upstreams[idx][1]}",
+                                    "cache": "hit"})
+                return
         buffer_response = (
             (self.command == "POST" and route_path in ("/prompt", "/upload/image"))
             or (self.command == "GET" and route_path.startswith("/history"))
@@ -1893,9 +2057,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and route_path == "/prompt":
                 self._stage_prompt_media(idx, request_json)
             conn, upstream = self._upstream(idx)
-            conn.request(self.command, self.path, body=body or None, headers=self._headers())
+            headers = self._headers()
+            if cache_key is not None:
+                # 只收 identity 才谈得上「同一份字节」，否则把压缩流回放给没要 gzip 的客户端是错的
+                headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
+            conn.request(self.command, self.path, body=body or None, headers=headers)
             resp = conn.getresponse()
-            data = resp.read() if buffer_response else None
+            cache_size = cache.body_size(resp) if cache_key is not None else None
+            data = resp.read() if (buffer_response or cache_size is not None) else None
+            if (cache_key is not None and data is not None and cache_size is not None
+                    and len(data) == cache_size):
+                cache.put(cache_key, [(k, v) for k, v in resp.getheaders()
+                                      if k.lower() not in HOP_HEADERS
+                                      and k.lower() not in CORS_HEADERS
+                                      and k.lower() != "content-length"], data)
+                cache.maybe_emit()
             if self.command == "POST" and route_path == "/prompt" and resp.status == 200:
                 self.server.note_prompt_accepted()
             if data is not None:
@@ -1919,6 +2095,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             event = {"method": self.command, "path": path or "/",
                      "status": resp.status, "upstream": f"{upstream[0]}:{upstream[1]}"}
+            if cache_key is not None:
+                event["cache"] = "miss"
             if self.command == "GET" and route_path == "/view":
                 prompt_id = self.server.router.view_prompt_id(route_path, query)
                 if prompt_id:

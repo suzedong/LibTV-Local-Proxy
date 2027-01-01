@@ -27,12 +27,19 @@ Design 与 LibTV 两条通路（`LibTV-DESIGN.md` §2.1）互不相干：不同�
 
 `runtime/design_proxy.py` 把 Design 插件固定访问的 `127.0.0.1:18188` 转到
 `10.203.3.52:8000-8002`。它不是 LibTV shim 的第三种运行形态，不做 guardian、history 归一化、
-产物回写或云 API 转换；除 `GET /system_stats` 的 `system.argv`（`--base-directory`/`--port`）外，
+产物回写或云 API 转换；除 `GET /system_stats` 的 `system.argv`（`--base-directory`/`--port`，
+外加档案口互换：远端自报的另一内外网口 IP 一律换成当前实际在连的那个，见下）外，
 HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只用于内部选路与响应改写，
 转发仍保留原始 `self.path`。远端会对 `Sec-Fetch-Site: cross-site` 返回 403 空响应，
 因此 HTTP 与 WS 上游请求都剥离该头，浏览器侧 CORS/PNA 响应头由代理补齐。
 普通请求不自动重试或故障转移；流式 `/view` 若上游提前 EOF，代理按剩余 `Content-Length`
 检测截断并关闭客户端连接，响应头已发出后不再尝试补写 502。
+
+argv 里远端自报的 IP 是它自己 `--listen` 的那一口（LAN 口 `10.203.3.52`），与档案无关：切到
+wan 后 Design 内置 agent 读到它会去探 VPN 地址、超时后误诊成「代理断开」。所以
+`rewrite_system_stats()` 额外把 `UPSTREAM_PROFILES` 中「非当前口」的那个 IP 在所有 argv
+字符串里替换为当前 upstream 的 host（两值互为同一机器的内外网口，替换天然对称；lan 档案下
+原样不动）。`--upstream` 指向非档案地址（第三方）时不做任何 IP 替换，避免拿档案去换陌生地址。
 
 `GET /system_stats` 另有就绪缓存：成功响应保存 5 s；过期后仍立即返回最后成功体并由
 单飞后台任务刷新，冷启动则并发请求三台、采用首个 200 且可解析的响应（总等待预算 8 s）；
@@ -211,6 +218,19 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   的 `upstream.error` 超过 `DSEG_LIVE` 就不归这次；这次提交以 4xx 收尾时失败时刻即 `terminal_at`
   （没有产物 ≠ 还在跑）。三者缺一就会把两小时前的失败画成「正在跟的这次 · 已用 150m」，③ 在这种情况下
   画「边界未知」而不是「等待」。
+- **compile 期静态件本地缓存**：两类「地址即内容」的 GET 命中即从内存回，不再占远端的时间窗 ——
+  `/extensions/*`、`/scripts/*`（跟着远端安装走），以及 `/api/global_subgraphs/<≥16 位 hex>`
+  （URL 里就是内容 sha256，变了自然换键，无需失效逻辑；一次 compile 能拉上百个，是量最大的一类）。
+  判据只有「同实例同 path、200、`Content-Encoding` 为空或 identity、体积 ≤ 4 MiB、未过 6 h TTL、
+  无 query」；`/api/*` 其余端点（依 userdata 变）与 `/view`（产物）永不缓存；不带哈希的
+  `/api/global_subgraphs` 列表也不缓存。上限 128 MiB / 4096 条，LRU 淘汰；缓存键是
+  `(实例, 完整 path)`——不同实例扩展集可能不同，且 `/x` 与 `/api/x` 是上游两条路，不能共槽。
+  为拿到确定字节，缓存类路径向上游**不发** `Accept-Encoding`；带编码的响应一律不缓存。
+  可观测：`http.request` 上带 `cache:"hit"|"miss"`，另有 60 s 至多一条 `static.cache`
+  （`hits/misses/stores/evictions/entries/bytes`）。失效只靠 TTL 与进程重启 —— 远端装了什么
+  变了，bundle drift 会先报，重启即清空。**404 不缓存**（subgraph 的 404 可能是刚上传、
+  远端还没落盘，负缓存会把本来能成的 compile 打死）。实测：真实请求序列 65 条 17.30 s → 3.82 s，
+  200 的 47 条单条 1 ms，残差全是 18 条必走的 404（见 RESEARCH §2）。
 - 这次提交以 4xx 收尾（`missing_node_type`、`image too large`…）→ **② 就是终点**：状态 `fail`（`✗`）、主角停在
   ②、③④ 保持「等待」。以前 ② 画成「进行中」，等于让一次已被拒的提交一直占着「正在跟的这次」。
 - `doctor` 的「常驻 design 副本 == 工作区」只比 sha，看不见**副本已同步但进程没重载**（pid 21836→73129 那次就是靠
@@ -383,7 +403,8 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 **自动化与实测**
 
 - `test_design_proxy.py` 覆盖（用例数以实际运行输出为准，不在文档手写易过期数量）：安装态预置匹配清单且幂等、
-  版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）；
+  版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）与
+  档案口互换（wan 下 LAN IP 换成公网口、lan 下原样不动、第三方 upstream 不替换）；
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
   冷启动三台取首个 200、上游全失败仍返回最后成功体）；client/prompt/file/name 亲和与
