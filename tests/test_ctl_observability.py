@@ -996,6 +996,45 @@ def test_design_rejected_prompt_ends_at_stage_two():
         ctl.design_stage_lines(st, 118)
 
 
+def test_design_install_waits_for_bootout_and_verifies_the_job():
+    """bootout 异步：退场窗口里 bootstrap 会被迟到的移除带走（真跑踩到过）。
+    所以装载前等 job 真消失，装载后再确认它真在 launchd 里，被带走就重装。"""
+    real_loaded, real_boot = ctl.launchd_loaded, ctl.launchd_bootstrap
+    try:
+        # 1) 等退场：前 2 次「还在」，第 3 次才消失 → 应该等到
+        seq = [True, True, False]
+        ctl.launchd_loaded = lambda label: (seq.pop(0) if seq else False, "note")
+        assert ctl.design_wait_unloaded(2.0) is True
+        # 2) 一直不走 → 超时返回 False（不无限等）
+        ctl.launchd_loaded = lambda label: (True, "still there")
+        assert ctl.design_wait_unloaded(0.3) is False
+
+        # 3) bootstrap 回 0 但 job 立刻消失 → 重装，第 3 次才留住
+        calls = {"boot": 0, "print": 0}
+
+        def fake_boot(plist):
+            calls["boot"] += 1
+            return 0, ""
+
+        def flaky_loaded(label):
+            calls["print"] += 1
+            # 每次 bootstrap 后的 settle 窗口里第一次问都答「不在」，第二次才「在」
+            return (calls["boot"] >= 3 and calls["print"] % 2 == 0), "note"
+
+        ctl.launchd_bootstrap, ctl.launchd_loaded = fake_boot, flaky_loaded
+        bad = ctl.design_bootstrap_verified(attempts=3, settle=0.3)
+        assert bad[0] == 0 and calls["boot"] == 3, (bad, calls)
+
+        # 4) 一直留不住 → 明确失败，别报成功
+        ctl.launchd_bootstrap = fake_boot
+        ctl.launchd_loaded = lambda label: (False, "gone")
+        calls["boot"] = 0
+        bad = ctl.design_bootstrap_verified(attempts=2, settle=0.15)
+        assert bad[0] != 0 and "反复" in bad[1], bad
+    finally:
+        ctl.launchd_loaded, ctl.launchd_bootstrap = real_loaded, real_boot
+
+
 def test_backend_state_pid_is_a_record_not_the_live_pid():
     """backend-state.json 只在反代**启动时**写自己 pid：反代被 kill 没走 restore，或 prepare-state
     先写过，文件就留着上个 pid。现役判定必须以 pids 为准，别把这行当「谁在跑」。"""
@@ -1102,20 +1141,27 @@ def test_etime_parsing_and_synced_but_not_reloaded_design_copy():
                        ("3-02:01:30", 266490), ("", None), ("garbage", None), ("1-2-3", None)):
         assert ctl._etime_secs(text) == want, (text, ctl._etime_secs(text))
 
-    real_elapsed, real_files = ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES
+    real_elapsed, real_files, real_dir = (
+        ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES, ctl.DESIGN_SERVICE_DIR)
     try:
         ctl._proc_elapsed = lambda pid: 100                     # 进程 100 s 前起
-        assert ctl.design_runtime_staleness(pids=[4321]) == [], "正常顺序下副本必须比进程旧"
         with tempfile.TemporaryDirectory() as d:
-            f = os.path.join(d, "design_proxy.py")
-            open(f, "w").write("# copy\n")
+            ctl.DESIGN_SERVICE_FILES = {"design_proxy.py": os.path.join(d, "src.py")}
+            ctl.DESIGN_SERVICE_DIR = d
+            # 判据看的是**状态根副本**：工作区源文件更新（没部署）不该报 running-stale
+            deployed = os.path.join(d, "design_proxy.py")
+            open(deployed, "w").write("# copy\n")
+            old = time.time() - 5000                             # 副本 5000 s 前部署
+            os.utime(deployed, (old, old))
+            open(os.path.join(d, "src.py"), "w").write("# source just edited\n")
+            assert ctl.design_runtime_staleness(pids=[4321]) == [], "正常顺序下副本必须比进程旧"
             future = time.time() + 3600                          # 副本「改于」进程起始之后
-            os.utime(f, (future, future))
-            ctl.DESIGN_SERVICE_FILES = {"design_proxy.py": f}
+            os.utime(deployed, (future, future))
             got = ctl.design_runtime_staleness(pids=[4321])
             assert got and "pid 4321" in got[0] and "重载未做" in got[0], got
     finally:
-        ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES = real_elapsed, real_files
+        ctl._proc_elapsed, ctl.DESIGN_SERVICE_FILES, ctl.DESIGN_SERVICE_DIR = (
+            real_elapsed, real_files, real_dir)
 
 
 def test_design_stage_columns_match_the_five_stage_screen():

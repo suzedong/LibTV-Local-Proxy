@@ -4883,10 +4883,12 @@ def _proc_elapsed(pid: int) -> int | None:
 
 def design_runtime_staleness(pids: list[int] | None = None, now: float | None = None) -> list[str]:
     """「副本已同步、进程没重载」：sha 比对是绿的，launchd 却一路跑旧代码。
-    判据只有一个 —— 状态根副本的 mtime 晚于进程起始时刻（留 2 s 容差，
-    design-install-service 是先拷后 bootstrap，正常顺序下副本必然更旧）。"""
-    newest = max((os.path.getmtime(p) for p in DESIGN_SERVICE_FILES.values()
-                  if os.path.isfile(p)), default=0.0)
+    判据只有一个 —— **状态根副本**的 mtime 晚于进程起始时刻（留 2 s 容差，
+    design-install-service 是先拷后 bootstrap，正常顺序下副本必然更旧）。
+    注意别拿工作区源文件比：工作区改了但没部署是 drift 那条的判据，重复报成 running-stale 只会误导。"""
+    newest = max((os.path.getmtime(os.path.join(DESIGN_SERVICE_DIR, name))
+                  for name in DESIGN_SERVICE_FILES
+                  if os.path.isfile(os.path.join(DESIGN_SERVICE_DIR, name))), default=0.0)
     if newest <= 0:
         return []
     now = now if now is not None else time.time()
@@ -4908,6 +4910,35 @@ def design_service_info() -> dict:
             "drift": design_service_drift() if loaded or inst else [],
             "runtime_stale": design_runtime_staleness() if loaded else [],
             "note": f"已加载 {note}" if loaded else f"plist 在但没加载：{note}"}
+
+
+def _wait_for(pred, timeout: float, interval: float = 0.2) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return bool(pred())
+
+
+def design_wait_unloaded(timeout: float = 8.0) -> bool:
+    """`launchctl bootout` 是异步的：命令返回后旧 job 可能还在退场。这个窗口里 bootstrap
+    会被随后完成的移除一起带走 —— 实测 bootstrap 回 0、新进程从未起过、job 也不在 launchd 里，
+    15 s 后只能判「不是慢，是没起来」。所以装载前先等它真的消失。"""
+    return _wait_for(lambda: not launchd_loaded(DESIGN_SERVICE_LABEL)[0], timeout)
+
+
+def design_bootstrap_verified(attempts: int = 3, settle: float = 1.0) -> tuple[int, str]:
+    """bootstrap 之后再确认 job 真进了 launchd；若被迟到的移除带走，重装一次。"""
+    bad: tuple[int, str] = (0, "")
+    for _ in range(attempts):
+        bad = launchd_bootstrap(DESIGN_SERVICE_PLIST)
+        if bad[0]:
+            return bad
+        if _wait_for(lambda: launchd_loaded(DESIGN_SERVICE_LABEL)[0], settle, 0.1):
+            return bad
+    return 1, (f"bootstrap 回 0 但 job 反复从 launchd 消失（已重试 {attempts} 次）"
+               + (f"：{bad[1]}" if bad[1] else "：看 launchctl print 与 design-proxy.err.log"))
 
 
 def do_design_install_service(args) -> int:
@@ -4953,7 +4984,9 @@ def do_design_install_service(args) -> int:
         fh.write(body)
     os.chmod(DESIGN_SERVICE_PLIST, 0o644)
     print(f"[→] {extras[2][0]}")
-    bad = launchd_bootstrap(DESIGN_SERVICE_PLIST)
+    # 旧 job/手工进程刚被摘掉，等它真退场再装载，否则新 job 会被迟到的移除带走
+    design_wait_unloaded()
+    bad = design_bootstrap_verified()
     if bad[0]:
         print(f"❌ 装载失败：{bad[1]}\n"
               f"   plist 留在 {DESIGN_SERVICE_PLIST}，可 design-uninstall-service 清掉"
