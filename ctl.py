@@ -395,6 +395,36 @@ def running_tasks(rows: list[dict] | None = None) -> list[dict]:
             if (r.get("phase") or "") not in TERMINAL]
 
 
+def _baseline_version() -> str:
+    """patch-baseline.json 记录的 known-good 客户端版本（vendor 基线对应的版本）。"""
+    try:
+        with open(os.path.join(ROOT, "patch", "patch-baseline.json"), encoding="utf-8") as fh:
+            return str(json.load(fh).get("app_version", ""))
+    except (OSError, ValueError):
+        return ""
+
+
+def _installed_app_version() -> str:
+    try:
+        with open("/Applications/LibTV.app/Contents/Info.plist", "rb") as fh:
+            return str(plistlib.load(fh).get("CFBundleShortVersionString", ""))
+    except (OSError, plistlib.InvalidFileException):
+        return ""
+
+
+def _vendor_baseline_row(v1: str | None, v2: str | None) -> dict:
+    """vendor 基线 vs 更新通道：版本差只是信息，不是故障；漂移只认 verify_patch 锚点。"""
+    name = "vendor 基线 vs 更新通道"
+    if v1 and v2 and v1 != v2:
+        # vendor 刻意钉住 known-good（1.1.23），不等于更新通道当前安装版（1.1.22）很正常。
+        # 旧判据拿它比 /Applications 报 ERR，会把「vendor 领先」误判成「vendor 过期」，
+        # 诱导把已验证基线覆盖成未验证版本。
+        return {"name": name, "level": INFO,
+                "detail": f"vendor …{v1[:8]}（{_baseline_version()}）≠ 已安装原版 …{v2[:8]}（{_installed_app_version()}）",
+                "hint": "vendor 钉在已验证 known-good；只有锚点 DRIFT 才需刷新基线，别按版本差盲覆"}
+    return {"name": name, "level": OK if v1 == v2 else WARN, "detail": (v1 or "")[:16], "hint": ""}
+
+
 def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict], dict]:
     checks: list[dict] = []
 
@@ -431,12 +461,7 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
     else:
         add("产物 == 运行副本", OK, a[:16])
 
-    v1, v2 = sha(VENDOR_ASAR), sha(VENDOR_ASAR2)
-    if v1 and v2 and v1 != v2:
-        add("vendor 基线 == 已安装原版", ERR, "LibTV 已自动更新，vendor/app.asar.orig 过期",
-            "先刷新 vendor 备份再重跑 build.sh，然后 python3 patch/verify_patch.py --record")
-    else:
-        add("vendor 基线 == 已安装原版", OK if v1 == v2 else WARN, (v1 or "")[:16])
+    checks.append(_vendor_baseline_row(sha(VENDOR_ASAR), sha(VENDOR_ASAR2)))
 
     exe_missing = [b for b in bs if not os.path.isfile(os.path.join(b["path"], "Contents/MacOS/LibTV Desktop"))]
     if exe_missing:
@@ -1386,6 +1411,7 @@ AX_PROMPT = os.path.join(AX_DIR, "h3_generate_prompt.txt")
 # 找不到提交对时的补救件：按名字定位顶部标签页按钮 + 真指针事件点它（AXPress 对 React 无效）
 AX_TAB = os.path.join(AX_DIR, "h3_generate_tab.applescript")
 AX_CLICK = os.path.join(AX_DIR, "h3_generate_click.js")
+AX_KEY_RETURN = os.path.join(AX_DIR, "h3_generate_key_return.js")
 
 AX_CLEAN_SRC = r'''
 on clean(s)
@@ -1660,11 +1686,16 @@ on run argv
         return "ERR paste_missing val=" & (my clean(v1))
       end if
 
-      -- 贴完再看「发送」：输入框空时它必然是灰的，贴上了还灰就说明这次点不出去
+      -- 贴完再看「发送」：输入框空时它必然是灰的，贴上了还灰就说明这次点不出去；
+      -- 顺手记下它的几何，Return 失灵时 Python 侧用 CGEvent 真点这个中心兜底。
       set sendState to "unverified"
+      set sendGeom to ""
       try
         set sEl to my elemAtPath(item 8 of argv)
         if ((class of sEl as text) is "button") and ((description of sEl) is "发送") then
+          set sp to position of sEl
+          set ss to size of sEl
+          set sendGeom to ((item 1 of sp) as text) & "," & ((item 2 of sp) as text) & "," & ((item 1 of ss) as text) & "," & ((item 2 of ss) as text)
           if (enabled of sEl) then
             set sendState to "enabled"
           else
@@ -1682,7 +1713,8 @@ on run argv
         return "ERR send_disabled_after_paste val=" & (my clean(v1))
       end if
 
-      -- 提交只认 Return：AX 点「发送」按钮不会触发 React 的 onClick（实测按钮无反应）
+      -- 提交先按 Return（≤1.1.22 实测有效）；v1.1.23 起 AX key code 不再触发，
+      -- cleared=no 时由 Python 侧走 CGEvent 兜底，所以这里把 sendGeom 一起报出去。
       key code 36
       delay 2
       set v2 to ""
@@ -1696,7 +1728,7 @@ on run argv
       end if
       set cleared to "no"
       if (count of v2) < (count of v1) then set cleared to "yes"
-      return "OK focused=yes pasted=yes send=" & sendState & " cleared=" & cleared & " val_after=" & (my clean(v2))
+      return "OK focused=yes pasted=yes send=" & sendState & " cleared=" & cleared & " sendGeom=" & sendGeom & " val_after=" & (my clean(v2))
     end tell
   end tell
 end run
@@ -1826,6 +1858,28 @@ function run(argv) {
   $.NSThread.sleepForTimeInterval(0.15);
   $.CGEventPost($.kCGHIDEventTap, up);
   return "clicked " + x + "," + y;
+}
+'''
+
+# Return 兜底件：v1.1.23 起 AX `key code 36` 不再触发提交（粘贴成功、发送已亮，但输入框不清空），
+# 而 CGEvent 真指针点「发送」实测有效 —— 与旧版「AXPress 不触发 React onClick、只认 Return」正好反转。
+# key-down+key-up 走 HID tap，和真人敲键盘同一条路；按下前再 move 一次，免得鼠标停在别处时空点。
+AX_KEY_RETURN_SRC = r'''
+ObjC.import('CoreGraphics');
+ObjC.import('Foundation');
+function run(argv) {
+  var k = parseInt(argv[0], 10);
+  if (argv.length >= 4) {
+    var p = $.CGPointMake(parseFloat(argv[1]), parseFloat(argv[2]));
+    $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, p, 0));
+    $.NSThread.sleepForTimeInterval(0.2);
+  }
+  var d = $.CGEventCreateKeyboardEvent(null, k, true);
+  var u = $.CGEventCreateKeyboardEvent(null, k, false);
+  $.CGEventPost($.kCGHIDEventTap, d);
+  $.NSThread.sleepForTimeInterval(0.08);
+  $.CGEventPost($.kCGHIDEventTap, u);
+  return "key " + k;
 }
 '''
 
@@ -1972,6 +2026,38 @@ def gen_outcome(row: dict | None, timed_out: bool) -> tuple[int, str, str]:
         f"契约判定：{nxt}"
 
 
+def send_geom_center(out: str) -> tuple[int, int] | None:
+    """从 submit 的 OK 行解析 sendGeom=x,y,w,h，返回「发送」按钮中心；缺失/非法 → None。"""
+    m = re.search(r"sendGeom=(\d+),(\d+),(\d+),(\d+)", out or "")
+    if not m:
+        return None
+    x, y, w, h = (int(v) for v in m.groups())
+    if w <= 0 or h <= 0:
+        return None
+    return x + w // 2, y + h // 2
+
+
+def real_key_return(x: int, y: int) -> bool:
+    """CGEvent 真键盘 Return（HID tap），走和真人敲键盘同一条路。"""
+    with open(AX_KEY_RETURN, "w", encoding="utf-8") as fh:
+        fh.write(AX_KEY_RETURN_SRC)
+    rc, _ = run_osascript(AX_KEY_RETURN, ["36", str(x), str(y)], js=True, timeout=60.0)
+    return rc == 0
+
+
+def submit_landed(baseline: int, budget: float = 12.0, interval: float = 2.0) -> dict | None:
+    """提交是否落地只认台账：budget 秒内轮询到 ordinal > baseline 的 attempt 就返回它，否则 None。"""
+    t0 = time.time()
+    while True:
+        na = new_attempts(task_rows(400), baseline)
+        if na:
+            return na[-1]
+        left = t0 + budget - time.time()
+        if left <= 0:
+            return None
+        time.sleep(min(interval, left))
+
+
 def do_generate(args) -> int:
     prompt = (args.prompt or "").strip()
     if not prompt:
@@ -2014,7 +2100,9 @@ def do_generate(args) -> int:
                                 f"/usr/bin/osascript -l JavaScript {AX_CLICK} <cx> <cy>",
                          "why": "枚举不到时按名字找顶部标签页并用 CGEvent 真点一次"
                                 "（标签是 React 组件，AXPress/AXPick/AXSelected 都不生效）"})
-        plan += [{"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return"},
+        plan += [{"cmd": submit_tmpl, "why": "粘贴提示词并按 Return；class 与坐标对不上就中止，不会按 Return。"
+                    "Return 后 cleared=no（v1.1.23 起 AX key code 失灵）→ 按台账确认后依次兜底："
+                    "CGEvent 真键盘 Return、真指针点「发送」中心"},
                  {"cmd": f"轮询 {TASKS}/*.json 取 ordinal > {baseline}",
                   "why": "新 attempt 的权威信号是台账，不是截图"}]
         return run_plan(plan, bool(args.dry_run), args.json)
@@ -2052,9 +2140,44 @@ def do_generate(args) -> int:
                       "ERR 分支都在按 Return 之前退出，所以没有第二次提交；按提示修好再跑")
     print(f"  {out}")
 
-    t0 = time.time()
     subj: dict | None = None
-    while time.time() - t0 < args.appear:
+    cleared = " cleared=yes " in f" {out} "
+    if not cleared:
+        # v1.1.23 起 AX key code 36 不再触发提交（粘贴成功、发送已亮，但输入框不清空）。
+        # 兜底顺序保守：先台账确认 Return 只是落地慢 → 再 CGEvent 真键盘 Return →
+        # 最后才真指针点「发送」中心。每步之后都查台账，绝不盲连点。
+        center = send_geom_center(out)
+        if center is None:
+            raise Refused("Return 后输入框未清空，且拿不到「发送」按钮几何，无法兜底。\n"
+                          "手动在画布按一次 Return 收尾，再 `ctl status` 认 ordinal。")
+        cx, cy = center
+        subj = submit_landed(baseline, budget=8.0)
+        if subj is None:
+            print(f"↳ AX Return 未落地（cleared=no），CGEvent 真键盘 Return @鼠标移回 {cx},{cy}")
+            if real_key_return(cx, cy):
+                subj = submit_landed(baseline)
+        if subj is None:
+            print(f"↳ 真键盘 Return 仍未落地，真指针点击「发送」中心 {cx},{cy}")
+            with open(AX_CLICK, "w", encoding="utf-8") as fh:
+                fh.write(AX_CLICK_SRC)
+            rc2, _ = run_osascript(AX_CLICK, [str(cx), str(cy)], js=True, timeout=60.0)
+            if rc2:
+                raise Refused(f"真指针点击失败（exit {rc2}）且台账无 > #{baseline} 的 attempt；"
+                              "手动点一次「发送」收尾，别再重跑 generate（先 `ctl status` 认 ordinal）")
+            subj = submit_landed(baseline)
+        if subj is None:
+            raise Refused(f"三种提交方式（AX Return / 真键盘 Return / 真指针点击 @{cx},{cy}）"
+                          f"都没让台账出现 > #{baseline} 的 attempt —— 画布 Agent 大概率在反问或拒绝，"
+                          "不是提交通道失灵。看窗口现场再决定，别盲重跑。")
+        print(f"↳ 兜底提交已落地（台账确认）")
+        # 文本还留在输入框里（没被 Return 清空），点完可能追加进对话；截图留证让人工核对
+        subprocess.run(["screencapture", "-x",
+                        f"-R{c['x'] - 40},{c['y'] - 80},{c['w'] + 80},{c['h'] + 200}",
+                        os.path.join(AX_DIR, "h3_generate_fallback.png")], capture_output=True)
+        print(f"   ↳ 输入框区域截图 → {AX_DIR}/h3_generate_fallback.png（确认只提交了一次）")
+
+    t0 = time.time()
+    while subj is None and time.time() - t0 < args.appear:
         na = new_attempts(task_rows(400), baseline)
         if na:
             subj = na[-1]
@@ -2383,12 +2506,6 @@ def stage_state(s: dict) -> dict | None:
     # 采样/执行帧 = 那台真的在算；status 帧只给队列快照（queue_remaining），两者分开谈。
     samp_at = max([(e.get("_t") or 0.0) for e in (prog, node) if e] + [0.0])
     remote_at = max([samp_at, (stat.get("_t") or 0.0) if stat else 0.0])
-    fails = [e for e in evs if e.get("msg") in SEG_FAIL_CODES] + \
-            [e for e in evs if e.get("src") == "main" and e.get("msg") in MAIN_FAIL_CODES]
-
-    key = cur_key or "s5"
-    p50, p90, mx = exp[key]
-    el = (segs[key].get("el") or 0.0) if segs[key]["state"] in ("cur", "done") else 0.0
     remote_age = now - remote_at if remote_at else None
     samp_age = now - samp_at if samp_at else None
     fails = [e for e in evs if e.get("msg") in SEG_FAIL_CODES] + \
@@ -4654,8 +4771,8 @@ def do_build(args) -> int:
 
     v1, v2 = sha(VENDOR_ASAR), sha(VENDOR_ASAR2)
     if not args.orig and v1 and v2 and v1 != v2:
-        print(f"⚠️ vendor 基线 …{v1[:8]} ≠ 已安装原版 …{v2[:8]}：LibTV 已自动更新，"
-              "产物会建在过期基线上。先刷新 vendor/app.asar.orig，再 verify_patch.py --record")
+        print(f"ℹ️ vendor 基线 …{v1[:8]}（{_baseline_version()}）≠ 已安装原版 …{v2[:8]}（{_installed_app_version()}）："
+              "vendor 钉在已验证 known-good；若确需跟随更新通道，先 verify_patch 判锚点再刷新")
     b = bundle_at(args.bundle) if args.bundle else None
     if args.bundle and b is None:
         raise Refused(f"--bundle {args.bundle} 不是 /tmp 下的 LibTV-*.app 副本"

@@ -735,7 +735,7 @@ python3 ctl.py down                          # 只停 proxy（不碰 shim）
 
 ```
 python3 ctl.py doctor [--json]    # 体检，有 ERR 时 exit 1：锚点存活、产物 vs 正在跑的副本、
-                                  #   vendor 基线 vs 已安装原版、受管 shim vs 工作区、proxy 是否在听、
+                                  #   vendor 基线 vs 更新通道、受管 shim vs 工作区、proxy 是否在听、
                                   #   comfy-cli background 键、远端 3 实例健康 + 显存、running 任务计数
 python3 ctl.py status  [--json]   # 现场：/tmp 补丁副本及谁在跑、进程、本机端口、最近 attempt、
                                   #   最近 comfy job、日志体积
@@ -993,7 +993,11 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
    整窗回退只在首轮、或窗口剩余 >30 s 时才启动（`composer_probe(allow_fallback=…)`）—— 慢枚举不能把重试窗口撑爆。
    `run_osascript()` 只去行尾换行、不 strip 空白，否则最后一个元素的空 `value` 会丢掉尾 tab 和第 9 列。
    四条实现约束（都已固化在代码里，成因见 `LibTV-RESEARCH.md` §7）：提示词必须走**剪贴板粘贴**而非 `set_value`
-   （后者会把输入框里的 @节点 mention 压成纯文本）；提交必须用 `key code 36`，AX 点「发送」不触发 React `onClick`；
+   （后者会把输入框里的 @节点 mention 压成纯文本）；提交主路径用 AX `key code 36`，但**合成事件的接受路径随
+   LibTV 版本翻转**（≤1.1.22：AX 点「发送」不触发 React `onClick`、只认 Return；1.1.23：AX Return 失灵、
+   CGEvent 真指针点击有效）→ submit 的 OK 行报 `sendGeom=x,y,w,h`，`cleared=no` 时 Python 侧按台账确认依次兜底：
+   8 s 宽限 → CGEvent 真键盘 Return（`h3_generate_key_return.js`）→ 真指针点发送中心；三步都不落地才 Refused
+   并截 `h3_generate_fallback.png` 留证（详见 RESEARCH §7「1.1.23 提交失灵」）；
    「发送」的启用闸必须在**粘贴之后**判（枚举时输入框为空，它必然是灰的）；坐标二次闸要逐维 `as integer` 比。
    若返回 `ERR paste_missing val=`，说明 AX 虽报 focused，React 编辑器仍未拿到原生粘贴焦点；先真实点击一次
    画布输入框再重跑。该分支在 Return 前退出，不会形成第二次提交。

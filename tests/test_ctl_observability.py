@@ -1667,6 +1667,23 @@ def test_design_events_reach_the_screen():
     assert 200 < st["total"] < 300, st["total"]
 
 
+def test_vendor_baseline_is_pinned_known_good_not_must_equal_installed():
+    """vendor 1.1.23 领先 /Applications 1.1.22 是刻意钉住 known-good，不是 ERR。
+
+    旧判据拿 vendor 比已安装原版并在不等时报 ERR，会把「vendor 领先」当成「vendor 过期」，
+    诱导把已验证基线覆成未验证版本；漂移只认 verify_patch 锚点。
+    """
+    row = ctl._vendor_baseline_row("f9c70bdd3fa629890476fd9ecf6ad765d5380b5c3bde96688a761eb6bbf661a7",
+                                   "c86f466a4eb0a8c39c88e96b2be08bd216f1e16b351f91c74fcf23a9d26a33e6")
+    assert row["level"] == ctl.INFO, row
+    assert "1.1.23" in row["detail"] and "1.1.22" in row["detail"], row
+    assert "锚点" in row["hint"] and "盲覆" in row["hint"], row
+    same = ctl._vendor_baseline_row("abc123", "abc123")
+    assert same["level"] == ctl.OK and same["detail"] == "abc123", same
+    missing = ctl._vendor_baseline_row(None, "abc123")
+    assert missing["level"] == ctl.WARN, missing
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     try:

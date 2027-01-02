@@ -1018,6 +1018,27 @@ JSON 从偏移 16 起、数据基址 `base = 8 + uint32@4`（首次按 8/12 猜�
 10. 首页的项目卡片**点不开**：卡片是 React 鼠标事件，AX 只暴露 `AXShowMenu` / `AXScrollToVisible`，没有 `AXPress`；System Events 的 `click at {x,y}`（含双击）与侧栏 `pop up button` 的 `AXPress` 都不产生跳转。⇒ 画布必须由人点开（`ctl generate` 的前置条件），别再花时间试坐标点击；`pick_composers` 找不到「输入 @ 引用节点」就是首页态，不是工具坏了。
 11. `ctl down --shim` 顺手把通路 2 的 LaunchAgent 也 `bootout` 了（8188/8189/8190 一起释放）。重载 shim 之后要 `launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.libtv.h3-proxy.plist` 恢复常驻；只跑 `ctl up` 会让端口在听但服务仍是 booted-out 状态，重启机器就丢。
 
+### 1.1.23：AX `key code 36` 提交失灵与 CGEvent 兜底（2027-01-02，#34/#35）
+
+1.1.23 升级后 `ctl generate` 卡死在「粘贴成功但没提交」：submit 报 `send=enabled cleared=no`，
+台账不出现新 attempt。对照实验（attempt #34）：同一输入框、同一段文本，JXA `CGEventPost(kCGHIDEventTap)`
+真指针点击「发送」中心（@1574,921 24×24 → 中心 1586,933）**立即提交成功**；而 AppleScript 的
+`key code 36` 无论怎么按都不触发。这与 §7 坑 2（≤1.1.22：AX 点「发送」无效、只认 Return）**正好反转**
+——Chromium/React 侧对合成事件的接受路径随版本变了，两条通道各自失效一半。
+
+修法（已固化在 `ctl.py do_generate`，保守分级，每步之后都查台账，绝不盲连点）：
+1. submit 的 OK 行新增 `sendGeom=x,y,w,h`（「发送」按钮几何，AppleScript 现场读），Python 侧换算中心。
+2. `cleared=no` 时先给原 AX Return 一个 8 s 落地宽限（可能只是慢）。
+3. 未落地 → `/tmp/h3_generate_key_return.js`：CGEvent 键盘 down+up 配对发 Return（键码 36），按下前先把鼠标
+   move 回按钮中心（焦点仍在输入框，move 不会夺走）。
+4. 仍未落地 → 复用 `h3_generate_click.js` 真指针点击发送中心。
+5. 三步都没让 `ordinal > 基线` → Refused，提示多半是画布 Agent 在反问/拒绝而非通道失灵，并截
+   `/tmp/h3_generate_fallback.png` 留证（兜底路径文本未被 Return 清空，需人工确认只提交了一次）。
+
+验证：#34 由手工真指针点击提交（修复动因）；修复后台账驱动的单测覆盖三条兜底分支（key 落地 / click 落地 /
+全不落拒断）；#35 起 1.1.23 上 `ctl generate` 主路径 `cleared=yes` 直接成功（本轮 AX Return 又有效了——
+合成键盘事件是否生效本身就不稳定，所以兜底层必须常驻，不能因为一次成功就删）。
+
 ### 公网口只认自己的 Host（2027-01-02 实测）
 
 切 `wan` 档案后通路 2 的裸转发器（原样透传 `Host: 127.0.0.1:8188`）被公网口直接复位：

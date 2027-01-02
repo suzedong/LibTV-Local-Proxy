@@ -124,8 +124,26 @@ PATCHES_1122 = [
      'return x()?!1:(await r.hostProbe.ready(),!x()&&!0)'),
 ]
 
+CONSENT_1123 = f"{BASE}/model-license-consent-store-B0EHSo2Q.js"
+LH3_1123 = f"{BASE}/local-h3-startup-dependencies-DGxp1-gc.js"
+
+# 1.1.23：local-h3 chunk 全部锚点与 1.1.22 逐字节相同；consent chunk 两处改名——
+# 平台闸 Nc→Lc（exports.isLocalH3SupportedHost 指向它），GPU 闸异常类 qt→Wt。
+PATCHES_1123 = [
+    (CONSENT_1123, "G1 platform gate Lc",
+     'function Lc(e){return e==="win32"}',
+     'function Lc(e){return e==="win32"||e==="darwin"}'),
+
+    (CONSENT_1123, "G3 GPU gate sa",
+     'async function sa(e,t){let n;try{n=e.gpu()}catch{n={kind:"unknown"}}'
+     'if(n.kind==="non-nvidia"||n.kind==="unknown")throw new Wt("accelerator-unavailable");'
+     'const r=await ia(e,t);if(r.kind==="unknown")throw new Fn;oa(r)}',
+     'async function sa(e,t){}'),
+] + [(LH3_1123,) + p[1:] for p in PATCHES_1122 if p[0] == LH3]
+
 DEFAULT_PATCH_SET = "1.1.22"
 PATCH_VARIANTS = {
+    "1.1.23": {"consent": CONSENT_1123, "local-h3": LH3_1123, "patches": PATCHES_1123},
     "1.1.22": {"consent": CONSENT, "local-h3": LH3, "patches": PATCHES_1122},
     "1.1.21": {"consent": CONSENT_1121, "local-h3": LH3_1121, "patches": PATCHES_1121},
 }

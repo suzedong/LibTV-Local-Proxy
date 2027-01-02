@@ -209,7 +209,7 @@ def test_flow_submit_then_track():
     ctl.run_osascript = fake_os
     try:
         assert ctl.do_generate(_args()) == 0, "succeeded+delivered 的这次生成应 exit 0"
-        assert len(seen["os"]) == 2, f"应恰好一次枚举 + 一次提交，实得 {len(seen['os'])}"
+        assert len(seen["os"]) == 2, f"cleared=yes 不该触发任何兜底，实得 {seen['os']}"
         submit_path, submit_argv = seen["os"][1]
         assert submit_path.endswith("submit.applescript")
         assert submit_argv[0] == CANVAS_TA["path"], "提交必须落在选中的那个输入框上"
@@ -221,6 +221,130 @@ def test_flow_submit_then_track():
     finally:
         for k, v in old.items():
             setattr(ctl, k, v)
+
+
+def _fallback_env(submit_out, land_after_click, calls):
+    """构造 1.1.23 场景：submit 报 cleared=no，兜底点击后台账才出现 #18。"""
+    old = {k: getattr(ctl, k) for k in
+           ("running_tasks", "bundles", "task_rows", "system_stats", "managed_pids",
+            "run_osascript", "subprocess")}
+    st = {"clicks": 0, "keys": 0}
+
+    def fake_os(path, argv=None, timeout=180.0, js=False):
+        calls.append((path, list(argv or []), js))
+        if path.endswith("dump.applescript"):
+            return 0, DUMP_TSV
+        if path.endswith("submit.applescript"):
+            return 0, submit_out
+        if path.endswith("key_return.js"):
+            st["keys"] += 1
+            return 0, "key 36"
+        st["clicks"] += 1
+        return 0, "clicked " + ",".join(argv or [])
+
+    def fake_rows(limit=6):
+        landed = (st["keys"] >= 1 and land_after_click == "key") or \
+                 (st["clicks"] >= 1 and land_after_click == "click")
+        if landed:
+            return [row(ordinal=18, phase="succeeded", delivered=True, createdAtMs=2),
+                    row(ordinal=17, createdAtMs=1)]
+        return [row(ordinal=17, createdAtMs=1)]
+
+    class FakeSP:
+        @staticmethod
+        def run(cmd, **kw):
+            calls.append(("screencapture", list(cmd), False))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    ctl.running_tasks = lambda *a, **k: []
+    ctl.bundles = lambda: [{"path": "/private/tmp/LibTV-T.app", "asar": "x", "sha": "x",
+                            "mtime": 1, "pids": [7944]}]
+    ctl.task_rows = fake_rows
+    ctl.system_stats = lambda host, port, timeout=4.0: {"host": host, "port": port, "up": False,
+                                                        "error": "down", "gpus": []}
+    ctl.managed_pids = lambda: []
+    ctl.run_osascript = fake_os
+    ctl.subprocess = FakeSP
+    return old, st
+
+
+def _restore(old):
+    for k, v in old.items():
+        setattr(ctl, k, v)
+
+
+SEND_GEOM = "1574,921,24,24"
+SUBMIT_NO_CLEAR = ("OK focused=yes pasted=yes send=enabled cleared=no sendGeom="
+                   + SEND_GEOM + " val_after=一只橘猫")
+
+
+def test_fallback_real_key_return_lands():
+    """v1.1.23：AX Return 失灵（cleared=no）→ CGEvent 真键盘 Return 落地，不必点鼠标。"""
+    calls = []
+    old, _ = _fallback_env(SUBMIT_NO_CLEAR, "key", calls)
+    try:
+        assert ctl.do_generate(_args()) == 0
+    finally:
+        _restore(old)
+    paths = [p for p, _, _ in calls]
+    assert any(p.endswith("key_return.js") for p in paths), f"应走真键盘兜底：{paths}"
+    kr = next(a for p, a, j in calls if p.endswith("key_return.js"))
+    assert kr[0] == "36" and kr[1:] == ["1586", "933"], f"Return 键码 + 鼠标移回发送中心：{kr}"
+    assert not any(p.endswith("click.js") for p in paths), "真键盘已落地就不该再点鼠标"
+
+
+def test_fallback_pointer_click_last_and_once():
+    """真键盘也无效 → 真指针点「发送」中心，且台账一确认就停，绝不连点。"""
+    calls = []
+    old, st = _fallback_env(SUBMIT_NO_CLEAR, "click", calls)
+    try:
+        assert ctl.do_generate(_args()) == 0
+    finally:
+        _restore(old)
+    assert st["keys"] == 1 and st["clicks"] == 1, f"各一次：{st}"
+    click = next((p, a, j) for p, a, j in calls if p.endswith("click.js"))
+    assert click[1] == ["1586", "933"] and click[2] is True, \
+        f"点的是按钮中心（1574+24//2, 921+24//2），走 JXA：{click}"
+
+
+def test_fallback_refuses_when_nothing_lands():
+    """三种方式都没让台账前进 → 拒绝并说清，不是继续轮询假装提交了。"""
+    calls = []
+    old, _ = _fallback_env(SUBMIT_NO_CLEAR, None, calls)
+    try:
+        ctl.do_generate(_args())
+        raise AssertionError("台账不动时应拒绝")
+    except ctl.Refused as exc:
+        assert "都没让台账出现" in str(exc), f"要说清试过什么：{exc}"
+    finally:
+        _restore(old)
+    paths = [p for p, _, _ in calls]
+    assert sum(p.endswith("click.js") for p in paths) == 1, "点击兜底只许一次"
+
+
+def test_fallback_without_geom_refuses_before_touching_mouse():
+    """sendGeom 缺失（unverified 分支）→ 不盲点，直接拒绝让人工收尾。"""
+    out = "OK focused=yes pasted=yes send=unverified cleared=no sendGeom= val_after=x"
+    assert ctl.send_geom_center(out) is None
+    calls = []
+    old, _ = _fallback_env(out, None, calls)
+    try:
+        ctl.do_generate(_args())
+        raise AssertionError("拿不到几何时应拒绝")
+    except ctl.Refused as exc:
+        assert "无法兜底" in str(exc)
+    finally:
+        _restore(old)
+    assert not any(p.endswith("click.js") or p.endswith("key_return.js")
+                   for p, _, _ in calls), "没有几何依据就一个事件都不发"
+
+
+def test_send_geom_center_parsing():
+    assert ctl.send_geom_center("... sendGeom=1574,921,24,24 ...") == (1586, 933)
+    assert ctl.send_geom_center("sendGeom=100,100,0,24") is None
+    assert ctl.send_geom_center("sendGeom= val_after=x") is None
+    assert ctl.send_geom_center("") is None
+
 
 
 def test_submit_error_never_polls():
@@ -461,12 +585,16 @@ def test_tab_click_is_a_real_hid_tap_not_axpress():
     """标签页是 React 组件：AXPress / AXPick / 写 AXSelected 都不切视图，只有 CGEvent 真点有效。"""
     tab_src = ctl.AX_TAB_SRC.replace("@PROC@", ctl.AX_PROC)
     click_src = ctl.AX_CLICK_SRC
+    key_src = ctl.AX_KEY_RETURN_SRC
     assert "@PROC@" not in tab_src and ctl.AX_PROC in tab_src
     assert "CGEventPost" in click_src and "kCGHIDEventTap" in click_src
     assert "kCGEventLeftMouseDown" in click_src and "kCGEventLeftMouseUp" in click_src
     assert "NSThread.sleepForTimeInterval" in click_src and "$.USleep" not in click_src, \
         "ObjC.bind() 里没有 USleep，会报 $.$ is not a function"
     assert "AXPress" not in click_src and "AXSelected" not in click_src
+    assert "CGEventCreateKeyboardEvent" in key_src and "kCGHIDEventTap" in key_src, \
+        "1.1.23 起 AX key code 失灵，兜底 Return 必须走 HID tap 的 down+up 配对"
+    assert "$.USleep" not in key_src
 
     old = ctl.run_osascript
     seen = []
@@ -498,7 +626,8 @@ def test_applescript_sources_are_embedded_and_named():
     assert "entire contents of window 1" in dump_all, "快速 walk 漏节点时要有整窗回退"
     assert "on elemAtPath" in sub and "entire contents of window 1" in sub, "e<N> 路径必须能重新定位"
     assert "key code 36" in sub and "AXPress" not in sub, \
-        "提交只认 Return：AX 点「发送」不会触发 React 的 onClick"
+        "主路径仍是 Return（≤1.1.22 有效）；1.1.23 的失灵由 Python 侧 CGEvent 兜底"
+    assert "sendGeom=" in sub, "OK 行要报「发送」按钮几何，供真指针/真键盘兜底定位中心"
     assert "does not contain needle" in sub, "粘贴没落上就绝不按 Return"
     assert "send_disabled_after_paste" in sub, "贴完后台词还在而「发送」仍灰 → 这次点不出去，要在 Return 之前退出"
 

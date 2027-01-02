@@ -1,11 +1,11 @@
 {
-  "app_version": "1.1.22-1350",
+  "app_version": "1.1.23-1364",
   "targets": {
     "/tmp/libtv_asar/main": {
       "sha256": null,
-      "patch_set": "1.1.22",
+      "patch_set": "1.1.23",
       "anchors": {
-        "G1 platform gate Nc": "PATCHED",
+        "G1 platform gate Lc": "PATCHED",
         "G3 GPU gate sa": "PATCHED",
         "G2 Ua platform": "PATCHED",
         "G2 zc storage root": "PATCHED",
@@ -18,6 +18,24 @@
         "G7 verifyAccelerator force true": "PATCHED",
         "consent chunk 名匹配": "OK",
         "local-h3 chunk 名匹配": "OK",
+        "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
+      }
+    },
+    "/private/tmp/LibTV-1123-src.app/Contents/Resources/app.asar": {
+      "sha256": "f9c70bdd3fa629890476fd9ecf6ad765d5380b5c3bde96688a761eb6bbf661a7",
+      "patch_set": "1.1.23",
+      "anchors": {
+        "G1 platform gate Lc": "PATCHABLE",
+        "G3 GPU gate sa": "PATCHABLE",
+        "G2 Ua platform": "PATCHABLE",
+        "G2 zc storage root": "PATCHABLE",
+        "G4 Ue runtime inspect -> ready": "PATCHABLE",
+        "G4 De model inspect -> ready": "PATCHABLE",
+        "G5 spawn runtime.json + VC-runtime worker checks": "PATCHABLE",
+        "Guardian vi model_paths_sha256 compare drop": "PATCHABLE",
+        "preflight disk-space gate": "PATCHABLE",
+        "G6 Qn verify-installation platform gate": "PATCHABLE",
+        "G7 verifyAccelerator force true": "PATCHABLE",
         "受管 python.exe == 工作区 shim.py  [h3-managed-v1-20260928]": "OK"
       }
     },
@@ -40,10 +58,10 @@
       }
     },
     "/Users/szd/Documents/Code/LibTV-Local-Proxy/build/app.asar.patched": {
-      "sha256": "233d769772a6040dca840a2dd4241239abc2773f52b802e3dc7d14211c5d31f0",
-      "patch_set": "1.1.22",
+      "sha256": "53d77426e9e53bca0e00d31a31ba4b9415100e4793e1b223282505d04e8f9a97",
+      "patch_set": "1.1.23",
       "anchors": {
-        "G1 platform gate Nc": "PATCHED",
+        "G1 platform gate Lc": "PATCHED",
         "G3 GPU gate sa": "PATCHED",
         "G2 Ua platform": "PATCHED",
         "G2 zc storage root": "PATCHED",

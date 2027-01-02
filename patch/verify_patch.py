@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 
@@ -118,6 +119,19 @@ def check_asar(asar: str) -> list[dict]:
     candidates = []
     for version, spec in PATCH_VARIANTS.items():
         rows = []
+        # chunk 改名是升级最常见的信号：先判文件名形态，避免旧版锚点集在新 asar 上假 PATCHED
+        name_bad = False
+        for key, pat in NAME_PATTERNS.items():
+            hard = os.path.basename(spec[key]).encode()
+            if blob.count(hard) == 0:
+                hits = sorted({m.group(1).decode() for m in re.finditer(pat.replace('*', '([A-Za-z0-9_-]+)\\.js').encode(), blob)})
+                rows.append({"scope": "filename", "label": f"{key} chunk 名匹配 patch_asar",
+                             "status": "DRIFT", "old": 0, "new": 0, "found": hits,
+                             "patch_set": version})
+                name_bad = True
+        if name_bad:
+            candidates.append((version, rows))
+            continue
         for path, label, old, new in spec["patches"]:
             n_old, n_new = blob.count(old.encode()), blob.count(new.encode())
             rows.append({"scope": os.path.basename(path), "label": label,
