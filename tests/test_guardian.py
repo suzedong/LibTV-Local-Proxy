@@ -38,12 +38,12 @@ def u32be(n): return struct.pack(">I", n)
 
 
 def shim_upstream():
-    """默认上游 = 当前实际可达的那条物理链路（两条入口自动回退），和三条线保持一致。"""
+    """默认上游 = 内置集群的主实例（shim.DEFAULT_CLUSTER），和三条线保持一致。"""
     runtime = os.path.join(HERE, "..", "runtime")
     if runtime not in sys.path:
         sys.path.insert(0, runtime)
     import shim
-    return shim.resolve_cluster(force=True)[0]
+    return shim.upstream_cluster()[0]
 
 def u64be(n): return struct.pack(">Q", n)
 def u16be(n): return struct.pack(">H", n)
@@ -109,8 +109,8 @@ def main():
     os.dup2(rep_w0, 3)  # 保证子进程继承到的写端就是 fd 3
     log_dir = os.path.join(os.environ.get("TMPDIR", "/tmp"), "h3_test_logs")
     os.makedirs(log_dir, exist_ok=True)
-    # 默认上游 = 当前可达链路（shim.resolve_cluster）：公网口关掉后偏好 wan 也只剩 LAN 可达，
-    # 钉死任一条入口都会让 system_stats 全部超时 502；显式 H3_SHIM_UPSTREAM 仍可覆盖。
+    # 默认上游 = 内置集群主实例（shim.upstream_cluster）：与三条线同一事实源，
+    # 钉死别的地址会让 system_stats 全部超时 502；显式 H3_SHIM_UPSTREAM 仍可覆盖。
     up_host, up_port = shim_upstream()
     env = {k: v for k, v in os.environ.items() if not k.startswith("H3_SHIM_")}
     env.update(

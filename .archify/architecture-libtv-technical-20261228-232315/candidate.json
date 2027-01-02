@@ -200,7 +200,7 @@
       "col": 3,
       "type": "cloud",
       "label": "LAN ComfyUI ×3 · RTX 4090",
-      "sublabel": "10.203.3.52 ⇄ 121.17.49.99 · 双链路自动回退",
+      "sublabel": "10.203.3.52:8000-8002 · 单一入口（公网口已关闭）",
       "tag": "共享模型池 · 标准 ComfyUI 0.49.3 · 不验签",
       "size": [216, 88],
       "sources": [{ "path": "ctl.py", "line": 85, "end_line": 90 }]

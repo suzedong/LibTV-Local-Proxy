@@ -39,7 +39,7 @@ BACKUP_SUFFIX = ".libtv-proxy-backup"
 DEFAULT_DATA_DIR = (os.environ.get("HUB_PLUGIN_DATA_DIR")
                     or os.path.expanduser("~/.hub/plugin-data/comfyui"))
 DEFAULT_PLUGIN_DIR = "/Applications/MiniMax Design.app/Contents/Resources/bundled-plugins/comfyui"
-# 上游集群不写死在这里：与两条 H3 通路读同一份内外网档案（shim.upstream_cluster()），
+# 上游集群不写死在这里：与两条 H3 通路读同一份配置（shim.upstream_cluster()，单入口 × 三实例端口），
 # 换口时三条线一起换。Router 的上游名单变了会让 router-routes.json 的亲和自动失效（_load 比对 upstreams）。
 QUEUE_FETCH_TIMEOUT = 10
 QUEUE_CACHE_TTL = 0.5
@@ -67,6 +67,9 @@ STATIC_CACHE_MAX_ENTRIES = 4096
 STATIC_CACHE_EVENT_SECS = 60.0
 DEFAULT_PORT = 18188
 DEFAULT_GATEWAY = "http://127.0.0.1:8001"
+# 同一批实例的两条物理链路入口（业务上不区分）。我们只连一个，远端 argv 里出现的另一个
+# 要换掉，否则 Design 内置 agent 会去探一条已经不通的链路。
+LINK_HOSTS = ("10.203.3.52", "121.17.49.99")
 H3_MODEL_SWAPS = {
     6: ("UNETLoader", "minimax_h3_fl2va_bf16.safetensors",
         "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "unet_name"),
@@ -1055,13 +1058,13 @@ def rewrite_system_stats(body: bytes, userdata: str, port: int,
             argv.extend([flag, value])
         else:
             argv.extend([flag, str(port)])
-    # 远端自报的另一个口（LAN↔WAN）也要换成我们实际在连的那个：Design 内置 agent 读的就是
-    # 这份 argv，留着 `--listen 10.203.3.52` 会把它带去探 VPN 地址、误诊成「代理断开」。
-    # UPSTREAM_PROFILES 只有两个值且互为同一台机器的内外网口，替换天然对称。
-    hosts = set(shim.UPSTREAM_PROFILES.values())
+    # 远端自报的另一个物理入口（10.203.3.52 / 121.17.49.99 是同一批实例的两个口）也要换成
+    # 我们实际在连的那个：Design 内置 agent 读的就是这份 argv，留着别的地址会把它带去探
+    # 一条已经不通的链路、误诊成「代理断开」。
+    hosts = set(LINK_HOSTS)
     cur_host = upstreams[0][0] if upstreams else ""
     if cur_host not in hosts:
-        cur_host = ""          # --upstream 指了第三方地址时不动 argv，别拿档案去换
+        cur_host = ""          # --upstream 指了第三方地址时不动 argv，别拿我们的地址去换
     if cur_host:
         for other in (h for h in hosts if h != cur_host):
             argv = [a.replace(other, cur_host) if isinstance(a, str) and other in a
@@ -2261,9 +2264,9 @@ def main() -> int:
     LOG_PATH = os.path.join(args.data_dir, "design-proxy.jsonl")
     ev = shim.make_emitter(LOG_PATH, "design", "local.design.proxy")
     if args.upstream:
-        profile, upstreams = "explicit", [parse_addr(value) for value in args.upstream]
+        upstreams = [parse_addr(value) for value in args.upstream]
     else:
-        profile, upstreams = "auto", shim.resolve_cluster()
+        upstreams = shim.upstream_cluster()
     router = Router(upstreams, args.data_dir)
     try:
         server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)
@@ -2276,7 +2279,7 @@ def main() -> int:
         print(f"❌ 127.0.0.1:{args.port} 绑不上（已被占用）：{exc}", file=sys.stderr)
         return 1
     write_backend_state(info, os.getpid(), args.port)
-    ev("start", {"pid": os.getpid(), "port": args.port, "profile": profile,
+    ev("start", {"pid": os.getpid(), "port": args.port,
                  "upstreams": [f"{h}:{p}" for h, p in upstreams],
                  "installDir": info["installDir"], "userdata": info["userdata"]})
     print(f"MiniMax Design 伪装后端：http://127.0.0.1:{args.port} -> "

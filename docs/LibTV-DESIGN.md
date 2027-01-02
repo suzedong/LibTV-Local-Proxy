@@ -2,7 +2,7 @@
 
 > 日期：2026-12-28（2026-12-31 文档治理） · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
 > 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
-> 适用版本：LibTV 1.1.23-1364（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.23 / 1.1.22 / 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（同一批实例的两条物理链路入口 `10.203.3.52:8000-8002` 与 `121.17.49.99:8000-8002`，按实例可达性自动回退）
+> 适用版本：LibTV 1.1.23-1364（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.23 / 1.1.22 / 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（单一入口 `10.203.3.52:8000-8002`；`121.17.49.99` 公网口已在路由器侧关闭，2027-01-02）
 
 ---
 
@@ -668,25 +668,19 @@ history 写为 `history-<prompt_id>.json`（同一 prompt 的轮询仍更新同�
 
 同一台宿主机常有**多个可填地址**（`10.203.3.52`、`121.17.49.99`，实测是同一实例：
 `/system_stats` 的 `vram_free`/`torch_vram_free` 与 `/object_info` 字节数完全一致）。它们是**同一批 3 个实例的两条物理链路**，
-业务上不区分，只是物理链路不同（用户不想依赖 VPN，因为 VPN 客户端断网不能自动重启）。选路的判据不是「ping 通不通」，
-而是 **TCP reachability 与 MiB 级响应的吞吐**：小请求（`/system_stats`、`/queue`、`/history` 轮询）两边落在噪声范围内，
-而 `/object_info` / `/view` 这类大响应差 2 倍以上 —— 恰好是 attestation 首拉节点表与产物回写两处耗时所在。
-数字与采样口径见 `LibTV-RESEARCH.md` §7。
+业务上不区分，只是物理链路不同。选路的判据不是「ping 通不通」，而是 **TCP reachability 与 MiB 级响应的吞吐**：
+小请求（`/system_stats`、`/queue`、`/history` 轮询）两边落在噪声范围内，而 `/object_info` / `/view` 这类大响应差 2 倍以上
+—— 恰好是 attestation 首拉节点表与产物回写两处耗时所在。数字与采样口径见 `LibTV-RESEARCH.md` §7。
 
-**双链路自动回退**：`local-h3/upstream-profile.json`（`{"version":1,"profile":"lan"|"wan"}`，0600）
-只表示**偏好链路**，不是业务模式。`shim.resolve_cluster()` 逐实例端口在两条入口中挑当前可达的 `(host, port)`：
-5 s `LINK_TTL` 缓存 + `chosen` 滞回防抖，显式改偏好时清滞回；两条链路全断才回落偏好入口，让上层照常报
-unreachable，不悄悄换实例。`_apply_upstream_config()` 只在「没有 sidecar 也没有环境变量」的生产形态打开
-`AUTO_LINK`，使 `cluster()` 动态调用 `resolve_cluster()`；sidecar / `H3_SHIM_UPSTREAM*` / 测试直改全局量保持静态。
-proxy `--multi` 每建连按实例端口重解析（8188/8189/8190 ↔ 8000/8001/8002），VPN 断连/恢复都不必重启；
-Design 反代只在启动时解析，保护 01-02 已验收的 Router 亲和（`_load()` 在 upstreams 变化时放弃旧亲和）。
-
-改偏好仍是**一个动作覆盖三条线**：`python3 ctl.py upstream set lan|wan`（`--dry-run` 先看计划）与 TUI 里按 `u`
-共用 `upstream_switch()`。闸门：目标链路的 8000/8001/8002 全不通 → 拒绝；台账有 running → 拒绝；
-存在 `shim-upstream.json`（sidecar 钉死）→ 拒绝，因为档案切不动通路 1、自动回退也只在不钉死形态生效。
-切偏好会重启三条线，并把 comfy-cli 的 `background` 指向当前可达实例；`ctl upstream sync-background`
-可只改这一项（不重启任何进程）。`expected_background()` 不再钉死可能失联的 8000；`remote_probe` 缓存键由
-偏好名改为实际解析出的 `cluster`，链路变化后旧成败立即作废；节点缓存与亲和表按集群指纹失效，不用手工删。
+**单一入口（2027-01-02 起定型）**：曾实现过「按实例可达性在两条链路间自动回退」（`upstream-profile.json`
+偏好档案 + `resolve_cluster()` TTL/滞回 + `ctl upstream set`），当天两条链路的可达性就互换过一次，证明了机制有效；
+但公网口（`121.17.49.99` 的路由器端口转发）随后被**永久关闭** —— 此前 ComfyUI 的无认证 `/prompt` 经它被
+`StringFormat` f-string 沙箱逃逸反复投递 `nv_*.dll` 挖矿载荷（见 `LibTV-RESEARCH.md` §7）。入口收敛后整套
+双链路机制按 YAGNI 拆除：`UPSTREAM_HOST` 单地址 × `DEFAULT_PORTS`，`_apply_upstream_config()` 的优先级回到
+**sidecar > 环境变量 > 内置集群**；`ctl upstream` 只剩 `status` / `sync-background`（后者只把 comfy-cli 的
+`background` 键改到当前可达实例，`expected_background()` 不钉死可能失联的 8000）。换入口地址 = 改 `shim.py` 的
+`UPSTREAM_HOST` 后 `ctl.py build` + 两个 `install-service --force`。Design 反代的 argv 重写仍保留
+（`LINK_HOSTS`：把远端自报的另一入口换成我们实际在连的那个，防止内置 agent 去探已关闭的链路）。
 
 两条推论别弄反：① **ICMP 被过滤 ≠ 服务不可用**，我方 shim/proxy/`ctl` 全走 TCP 上的 HTTP+WS，从不调用 `ping`；
 ② 两个 IP 都是同一批无认证 ComfyUI 入口，不存在「内网安全 / 公网暴露」的业务区分 —— doctor 不再挂 wan WARN，
@@ -1043,8 +1037,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 **实现**（`runtime/shim.py`，契约影响：无 —— graph 与 digest 不变）：
 
 1. **配置**：`_apply_upstream_config()` 优先级 = sidecar > 环境变量 > 内置默认
-   `DEFAULT_CLUSTER = 10.203.3.52:8000/8001/8002`，`policy=vram_free`（形态见 §8.3；
-   没有 sidecar 与环境变量时按偏好链路档案取 host，并逐实例解析可达链路（见 §8.3 末段）。
+   `DEFAULT_CLUSTER = UPSTREAM_HOST × 8000/8001/8002`（单入口；形态见 §8.3 末段）。
    表示法上 `UPSTREAM_HOST/PORT` 恒为**主选**、其余成员进 `EXTRA_UPSTREAMS`，
    所以旧 sidecar、旧测试（直接改这两个全局量）与 `policy=fixed` 的老行为一字不变。
 2. **亲和表** `local-h3/shim-routes.json`（0600，`mkstemp` + `os.replace` 原子写）：

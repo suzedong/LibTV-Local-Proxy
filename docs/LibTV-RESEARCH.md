@@ -1094,32 +1094,39 @@ models 族无 `--host/--port`（`resolve_target(where=...)` 只收 `--where`）�
 
 结论已回填 `LibTV-DESIGN.md` §9 表「通路 2」行（缺口清零）与 §11.9（剩余缺口清零）。
 
-### 双链路自动回退（2027-01-02，用户口径纠偏）
+### 双链路自动回退：实现 → 当天回退为单一入口（2027-01-02，用户口径纠偏 × 2）
 
-用户明确纠正：`10.203.3.52` 与 `121.17.49.99` **只是同一批 ComfyUI 的两个 IP，业务上不区分**，只是物理链路不同；
+用户第一次纠正：`10.203.3.52` 与 `121.17.49.99` **只是同一批 ComfyUI 的两个 IP，业务上不区分**，只是物理链路不同；
 之所以不想用 VPN，是因为 VPN 客户端断网不能自动重启。此前「wan 公网暴露 WARN」「切回局域网」「VPN 是前提」
-的口径作废，不再按内外网两种业务模式处理。
-
-实现（`runtime/shim.py` / `proxy.py` / `design_proxy.py` / `ctl.py`）：
+的口径作废。据此实现了整套自动回退（`runtime/shim.py` / `proxy.py` / `design_proxy.py` / `ctl.py`）：
 `read_profile_hosts()` 把 `upstream-profile.json` 拆成「偏好链路名 + 两条入口 host + 端口表」；
 `resolve_cluster()` 逐端口在两条入口中挑 TCP 可达的 `(host, p)`，5 s `LINK_TTL` + `chosen` 滞回防抖，
-显式改偏好时清滞回，全断回落偏好入口让上层照常报 unreachable。`_apply_upstream_config()` 只在非
-sidecar / 非环境变量的生产形态打开 `AUTO_LINK`，使 `cluster()` 运行期重解析；proxy `--multi` 每建连按实例端口
-重解析；Design 反代只在启动时解析，保护 01-02 Router 亲和。`ctl.expected_background()` 按可达性挑实例，
-不再钉死可能失联的 8000；`remote_probe` 缓存键由偏好名改为解析出的 `cluster`（`now` 必须在 `upstream_state()` 后取，
-否则首拨号耗时会把刚写入的 TTL 立即判过期）；新增 `ctl upstream sync-background` 只改 comfy-cli 配置。
+显式改偏好时清滞回，全断回落偏好入口让上层照常报 unreachable；`_apply_upstream_config()` 只在非
+sidecar / 非环境变量的生产形态打开 `AUTO_LINK`；proxy `--multi` 每建连按实例端口重解析；Design 反代只在
+启动时解析，保护 01-02 Router 亲和；`expected_background()` 按可达性挑实例；新增 `ctl upstream sync-background`。
+真跑验证：`127.0.0.1`/`::1` 模拟两条链路的逐端口回退与滞回通过（macOS 上 `127.0.0.2` 绑不上，报 Errno 49，勿再试）；
+全量 10 个测试 + 门禁全绿。**当天两条链路的可达性就互换过一次**（上午只有公网口通，下午只有局域网口通），机制有效。
 
-真跑验证：
-- `test_resolve_cluster_fails_over_per_instance_between_two_links` 用 `127.0.0.1` / `::1` 模拟两条链路，
-  逐端口回退与滞回通过（macOS 上 `127.0.0.2` 绑不上，报 Errno 49，勿再试）；
-  `test_expected_background_avoids_down_instance`、`test_sync_background_cli_dry_run_and_write` 覆盖 background 判据。
-- 全量 10 个测试文件通过（`test_guardian.py` 需 `H3_SHIM_UPSTREAM=121.17.49.99 H3_SHIM_UPSTREAM_PORT=8001`
-  指向健康实例，默认 8000 失联时 guardian 的 keep-alive `/system_stats` 会 502）。
-- 门禁：`python3 ctl.py build`（含 build.sh 内 10 个测试，同健康实例环境）、`install-service --force`、
-  `design-install-service --force`、`upstream sync-background` 全绿；`doctor` 我方全绿。
-- 现场外部故障与根因：`121.17.49.99:8000` 两条链路均 TCP timeout（8001/8002 正常）；`10.203.3.52` 全口未连 VPN
-  不可达；`8002` 显存 0.2/24 GB。用户后揭晓 8000 的根因：**那台宿主机此前中过「挖矿程序」，8000 实例因此不可用**
-  —— 这是实例级故障而非链路问题。自动回退解决的是**整条物理链路断开**，单个实例在两条链路上都 DOWN 时
-  不能凭空换实例；此时 `background` 已由 `sync-background` 改指可达的 `121.17.49.99:8001`。
-  恢复 8000 需在远端宿主机清理挖矿残留进程/自启项并重新拉起该实例（按硬规则我方不碰 `launch_comfyui`/
-  `stop_comfyui`）；两个 IP 都是无认证 ComfyUI 入口，建议在远端顺手查 crontab / systemd / 异常进程与端口占用。
+**当天随后回退为单一入口**，触发链是挖矿入侵的完整闭环：
+- 8001 `/history` 里 6 条成功任务是 `StringFormat`（ComfyUI 0.49.3 核心 `comfy_extras/nodes_string`）的
+  f-string 沙箱逃逸：先探测 `ComfyUI\input` 路径，再 `ctypes.cdll` 加载 `input/nv_*.dll`；
+  宿主机 `gpu-healthd/`（伪装 NVIDIA Telemetry 的 131 MB 挖矿体 + `nvidia_telemetry.py` + `nv_governor.py`）
+  持久化在 HKCU Run + 启动目录 VBS，矿池 `stratum+ssl://cdn.23.137.248.224.sslip.io:443`，C2 `23.137.248.211`，
+  按 GPU 空闲动态启停（`status.json` 的 `suspended:true` 用来避开真实生成任务）；`input` 下累计投放 188+ 个 `nv_*.dll`。
+- 已清理：杀进程、删持久化与 `gpu-healthd`、清空全部 `nv_*.dll`、防火墙出站封 C2、8000 的 `comfyui-notebook`
+  （`NotebookCell` = 任意 Python 执行）停用；`PreviewAny`/`StringFormat` 是**核心节点**，停自定义节点堵不住这条链，
+  真正的修复是关掉公网暴露。
+- 用户随后在路由器侧**永久关闭** `121.17.49.99` 的端口转发，并要求「切换的功能取消」。公网口既已关闭，
+  双入口机制失去存在意义（YAGNI），且实例重启后 4 分钟就被再次投递载荷（`nv_339375.dll` 17:41、`nv_2fefb9.dll`
+  17:49，均经 8001 `/prompt`）说明暴露面必须收敛而不是靠选路绕行。
+- 拆除实现：shim 回到 `UPSTREAM_HOST` 单地址 × `DEFAULT_PORTS`（sidecar > env > 内置集群；`pinned` 分支补上
+  从 env 显式取 host/port —— 旧代码只在 import 时读 env，测试在 import 后设 env 会拿到旧值）；proxy `--multi`
+  与 design_proxy 回到静态上游（design 保留 `LINK_HOSTS` argv 重写，防止内置 agent 去探已关闭链路）；
+  `ctl upstream` 只剩 `status`/`sync-background`，TUI 删 `u` 热键，`upstream-profile.json`/`upstream_switch`/
+  `resolve_cluster`/`AUTO_LINK`/`LINK_TTL` 全部移除。`tests/test_upstream_profile.py` 重写为单入口语义 8 项；
+  `test_guardian.py` 默认上游改为 `shim.upstream_cluster()[0]`（钉死偏好链路会在公网口关闭后 502）。
+- 防火墙白名单实测教训：把 ComfyUI 入站规则收紧到 `checkip` 给出的出口 IP + `10.202.5.0/24` 后**三条线全断**
+  （公网口经路由器 NAT，真实源与 `checkip` 出口不一定一致；Comfy Desktop 停实例时会连它的入站规则一起删）。
+  结论：公网暴露的收敛在路由器/防火墙侧一次性做掉，别在运行体上做动态白名单。
+- 收尾验证：全量 10 个测试文件 + `ctl.py build` + 两个 `install-service --force` + `doctor` 全绿
+  （远端 `10.203.3.52:8000/8001/8002` 三实例 0.49.3 健康，GPU 0%，无挖矿进程/持久化/`nv_*.dll` 残留）。
