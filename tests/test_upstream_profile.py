@@ -67,18 +67,21 @@ def test_broken_profile_fields_never_yield_a_half_baked_cluster():
 
 
 def test_write_profile_roundtrip_is_0600():
-    saved = (shim.PROFILE_CONFIG, ctl.port_open)
+    saved = (shim.PROFILE_CONFIG, ctl.port_open, shim._link_reachable)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "state", "upstream-profile.json")
         shim.PROFILE_CONFIG = path
         ctl.port_open = lambda *a, **k: True
+        shim._link_reachable = lambda *a, **k: True   # 偏好链路即实际链路，隔离真实链路通断
         try:
             ctl.write_upstream_profile("wan")
             assert shim.read_upstream_profile()[0] == "wan"
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
             assert ctl.expected_background() == (WAN, shim.DEFAULT_PORTS[0])
         finally:
-            shim.PROFILE_CONFIG, ctl.port_open = saved
+            shim.PROFILE_CONFIG, ctl.port_open = saved[0], saved[1]
+            shim._link_reachable = saved[2]
+            ctl.clear_caches()
 
 
 def test_ctl_probe_and_background_follow_the_profile():
@@ -152,7 +155,7 @@ def test_sidecar_pin_blocks_the_switch():
 
 def test_background_key_keeps_the_ini_shape():
     """只换括号里的内容：写成 ((…)) 会让 comfy-cli 的 jobs/run/logs 族直接崩。"""
-    saved = (ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG, ctl.port_open)
+    saved = (ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG, ctl.port_open, shim._link_reachable)
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "comfy-cli")
         os.makedirs(home)
@@ -160,7 +163,8 @@ def test_background_key_keeps_the_ini_shape():
         with open(cfg, "w", encoding="utf-8") as fh:
             fh.write("[DEFAULT]\nenable_tracking = False\n\nbackground = (10.203.3.52, 8000, 1)\n")
         ctl.COMFY_CLI_HOME = home
-        ctl.port_open = lambda *a, **k: True   # 判据按健康实例挑，这里假定三实例都通
+        ctl.port_open = lambda *a, **k: True   # 判据按可达实例挑，这里假定两条链路都通
+        shim._link_reachable = lambda *a, **k: True
         shim.PROFILE_CONFIG = _profile(tmp, "wan")
         try:
             assert WAN in ctl.set_background_key(WAN, shim.DEFAULT_PORTS[0])
@@ -176,7 +180,8 @@ def test_background_key_keeps_the_ini_shape():
             assert txt.strip().endswith(f"background = ({WAN}, 8000, 1)"), txt
             assert ctl.background_key()[0], "畸形写法修完仍要能被判据认过"
         finally:
-            ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG, ctl.port_open = saved
+            ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG = saved[0], saved[1]
+            ctl.port_open, shim._link_reachable = saved[2], saved[3]
             ctl.clear_caches()
 
 
