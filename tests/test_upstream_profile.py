@@ -1,9 +1,10 @@
-"""内外网上游档案：同一批 4090 的局域网口 / 公网口，三条线读同一份文件。
+"""双链路自动回退：10.203.3.52 / 121.17.49.99 是同一批 4090 的两条物理链路，业务上不区分。
 
-锁死三件事：
-  1. 缺档案或档案读坏 → 内置局域网口（公网口把无认证 ComfyUI 对外，默认绝不能漂过去）；
-  2. 换档案 = 三个端口一起换（少一个就是半套环境，comfy-cli 的 models 族会随机失败）；
-  3. ctl 的 background 判据与远端探测跟着档案走，且切档案后旧端口的缓存必须作废。
+锁死四件事：
+  1. 偏好档案缺/读坏 → 内置默认链路，且不产生半套集群；
+  2. resolve_cluster 逐实例挑可达入口（缓存 + 滞回），两条链路都断才回落偏好入口；
+  3. ctl 的 background 判据与远端探测跟着实际选出的链路走，切偏好后旧缓存作废；
+  4. comfy-cli background 不钉死失联的 8000，sync-background 可只改这一项。
 """
 from __future__ import annotations
 
@@ -45,7 +46,7 @@ def test_wan_moves_every_port():
 
 
 def test_broken_profile_fields_never_yield_a_half_baked_cluster():
-    # 认不出的档案 = 内置局域网口（公网口把无认证 ComfyUI 对外，默认绝不能自己漂过去）
+    # 认不出的档案 = 内置默认链路（不漂到未确认的入口）
     for body in ([1, 2], {"profile": "nope"}, {"profile": ""}):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "p.json")
@@ -66,17 +67,18 @@ def test_broken_profile_fields_never_yield_a_half_baked_cluster():
 
 
 def test_write_profile_roundtrip_is_0600():
-    saved = shim.PROFILE_CONFIG
+    saved = (shim.PROFILE_CONFIG, ctl.port_open)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "state", "upstream-profile.json")
         shim.PROFILE_CONFIG = path
+        ctl.port_open = lambda *a, **k: True
         try:
             ctl.write_upstream_profile("wan")
             assert shim.read_upstream_profile()[0] == "wan"
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
             assert ctl.expected_background() == (WAN, shim.DEFAULT_PORTS[0])
         finally:
-            shim.PROFILE_CONFIG = saved
+            shim.PROFILE_CONFIG, ctl.port_open = saved
 
 
 def test_ctl_probe_and_background_follow_the_profile():
@@ -86,8 +88,11 @@ def test_ctl_probe_and_background_follow_the_profile():
         calls.append((host, port))
         return {"host": host, "port": port, "up": True, "version": "v", "os": "linux", "gpus": []}
 
-    saved_stats, saved_path = ctl.system_stats, shim.PROFILE_CONFIG
+    saved = (ctl.system_stats, shim.PROFILE_CONFIG,
+             shim._link_reachable, ctl.port_open)
     ctl.system_stats = stats
+    shim._link_reachable = lambda *a, **k: True   # 隔离真实链路通断，专测档案/缓存语义
+    ctl.port_open = lambda *a, **k: True
     with tempfile.TemporaryDirectory() as tmp:
         shim.PROFILE_CONFIG = _profile(tmp, "lan")
         try:
@@ -106,8 +111,8 @@ def test_ctl_probe_and_background_follow_the_profile():
             assert all(r["host"] == WAN for r in ups)
             assert ctl.expected_background() == (WAN, shim.DEFAULT_PORTS[0])
         finally:
-            ctl.system_stats = saved_stats
-            shim.PROFILE_CONFIG = saved_path
+            ctl.system_stats, shim.PROFILE_CONFIG = saved[:2]
+            shim._link_reachable, ctl.port_open = saved[2:]
             ctl.clear_caches()
 
 
@@ -147,7 +152,7 @@ def test_sidecar_pin_blocks_the_switch():
 
 def test_background_key_keeps_the_ini_shape():
     """只换括号里的内容：写成 ((…)) 会让 comfy-cli 的 jobs/run/logs 族直接崩。"""
-    saved = (ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG)
+    saved = (ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG, ctl.port_open)
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "comfy-cli")
         os.makedirs(home)
@@ -155,6 +160,7 @@ def test_background_key_keeps_the_ini_shape():
         with open(cfg, "w", encoding="utf-8") as fh:
             fh.write("[DEFAULT]\nenable_tracking = False\n\nbackground = (10.203.3.52, 8000, 1)\n")
         ctl.COMFY_CLI_HOME = home
+        ctl.port_open = lambda *a, **k: True   # 判据按健康实例挑，这里假定三实例都通
         shim.PROFILE_CONFIG = _profile(tmp, "wan")
         try:
             assert WAN in ctl.set_background_key(WAN, shim.DEFAULT_PORTS[0])
@@ -170,7 +176,97 @@ def test_background_key_keeps_the_ini_shape():
             assert txt.strip().endswith(f"background = ({WAN}, 8000, 1)"), txt
             assert ctl.background_key()[0], "畸形写法修完仍要能被判据认过"
         finally:
-            ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG = saved
+            ctl.COMFY_CLI_HOME, shim.PROFILE_CONFIG, ctl.port_open = saved
+            ctl.clear_caches()
+
+
+def test_resolve_cluster_fails_over_per_instance_between_two_links():
+    """同一批实例的两条物理链路：逐端口挑可达入口，VPN 断连也不用手切档案。"""
+    import socket
+    # 用本机两个回环地址（IPv4/IPv6）模拟两条链路的 3 个端口：
+    # linkA(偏好) 8000 不通、8001/8002 通；linkB 8000/8001/8002 全通
+    link_a, link_b = "127.0.0.1", "::1"
+    srv = {}
+    for host, ports in ((link_a, (8001, 8002)), (link_b, (8000, 8001, 8002))):
+        for port in ports:
+            s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((host, port))
+            s.listen(2)
+            srv[(host, port)] = s
+    old = (shim.read_profile_hosts, shim._LINK_CACHE)
+    shim.read_profile_hosts = lambda path="": ("preferred",
+                                               {"preferred": link_a, "backup": link_b},
+                                               [8000, 8001, 8002])
+    shim._LINK_CACHE = {"key": None, "ts": 0.0, "cluster": [], "chosen": {}}
+    try:
+        got = shim.resolve_cluster(force=True, timeout=0.3)
+        assert got == [(link_b, 8000), (link_a, 8001), (link_a, 8002)], got
+        # 滞回：下次仍留在已在用的链路上，不来回抖
+        assert shim.resolve_cluster(timeout=0.3) == got
+        # 两条链路全断的端口回落偏好入口（让上层照常报 unreachable，不换实例）
+        shim.read_profile_hosts = lambda path="": ("preferred",
+                                                   {"preferred": link_a, "backup": link_b},
+                                                   [8999])
+        assert shim.resolve_cluster(force=True, timeout=0.3) == [(link_a, 8999)]
+    finally:
+        shim.read_profile_hosts, shim._LINK_CACHE = old
+        for s in srv.values():
+            s.close()
+
+
+def test_expected_background_avoids_down_instance():
+    """background 不钉死失联的 8000：挑当前可达的实例，让 comfy-mcp 继续可用。"""
+    old = (ctl.upstream_state, shim.resolve_cluster, ctl.port_open)
+    ctl.upstream_state = lambda: {"profile": "wan", "cluster":
+                                  [("121.17.49.99", 8000), ("121.17.49.99", 8001),
+                                   ("121.17.49.99", 8002)]}
+    shim.resolve_cluster = lambda *a, **k: ctl.upstream_state()["cluster"]
+    ctl.port_open = lambda port, host="127.0.0.1", timeout=1.0: port == 8001
+    try:
+        assert ctl.expected_background() == ("121.17.49.99", 8001)
+        ctl.port_open = lambda port, host="127.0.0.1", timeout=1.0: False
+        assert ctl.expected_background() == ("121.17.49.99", 8000), "全不通时回落主实例报错"
+    finally:
+        ctl.upstream_state, shim.resolve_cluster, ctl.port_open = old
+
+
+def test_sync_background_cli_dry_run_and_write():
+    """upstream sync-background：--dry-run/--json 只出计划，实跑只改 config.ini 的 background。"""
+    import contextlib
+    import io
+    from types import SimpleNamespace
+
+    saved = (ctl.COMFY_CLI_HOME, ctl.upstream_state, shim.resolve_cluster, ctl.port_open)
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "comfy-cli")
+        os.makedirs(home)
+        cfg = os.path.join(home, "config.ini")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write("[DEFAULT]\nbackground = (10.203.3.52, 8000, 1)\n")
+        ctl.COMFY_CLI_HOME = home
+        ctl.upstream_state = lambda: {"profile": "wan", "cluster":
+                                      [(WAN, p) for p in shim.DEFAULT_PORTS]}
+        shim.resolve_cluster = lambda *a, **k: ctl.upstream_state()["cluster"]
+        ctl.port_open = lambda port, host="127.0.0.1", timeout=1.0: port == 8001
+        try:
+            for flag in ("dry_run", "json"):
+                args = SimpleNamespace(action="sync-background", dry_run=flag == "dry_run",
+                                       json=flag == "json")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    assert ctl.do_upstream(args) == 0
+                assert f"({WAN}, 8001, 1)" in buf.getvalue()
+                assert "10.203.3.52" in open(cfg, encoding="utf-8").read(), "dry-run/--json 不许写盘"
+
+            args = SimpleNamespace(action="sync-background", dry_run=False, json=False)
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                assert ctl.do_upstream(args) == 0
+            assert f"background = ({WAN}, 8001, 1)" in buf.getvalue()
+            assert ctl.background_key()[0]
+            assert f"background = ({WAN}, 8001, 1)" in open(cfg, encoding="utf-8").read()
+        finally:
+            ctl.COMFY_CLI_HOME, ctl.upstream_state, shim.resolve_cluster, ctl.port_open = saved
             ctl.clear_caches()
 
 
@@ -179,4 +275,4 @@ if __name__ == "__main__":
     for name, fn in fns:
         fn()
         print(f"✅ {name}")
-    print(f"\n{len(fns)} 项通过（内外网上游档案）")
+    print(f"\n{len(fns)} 项通过（双链路自动回退）")

@@ -355,12 +355,12 @@ SIGNED_HEADERS = {
 }
 
 
-def read_upstream_profile(path: str = "") -> tuple[str, list[tuple[str, int]]]:
-    """内外网档案 → (档案名, [(host, port), …])。
+def read_profile_hosts(path: str = "") -> tuple[str, dict[str, str], list[int]]:
+    """内外网档案 → (偏好链路名, {链路名: host}, 实例端口表)。
 
-    缺档案 = 内置局域网口；读坏或字段不认识也按内置走（上游地址不能把运行体拖死），
-    但要发事件 —— 否则「按了按钮没生效」只能靠人盯进程。
-    形状：{"version":1,"profile":"wan","hosts":{"lan":…,"wan":…},"ports":[8000,8001,8002]}
+    10.203.3.52 / 121.17.49.99 是同一批 3 个实例的两条物理链路入口，业务上不区分；
+    profile 只表示「优先试哪条」，运行时由 resolve_cluster() 按实例可达性自动回退。
+    缺档案 / 读坏 / 未知 profile 一律回落内置默认链路，但要发事件。
     """
     path = path or PROFILE_CONFIG
     hosts, ports = dict(UPSTREAM_PROFILES), list(DEFAULT_PORTS)
@@ -368,13 +368,13 @@ def read_upstream_profile(path: str = "") -> tuple[str, list[tuple[str, int]]]:
         with open(path, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
     except FileNotFoundError:
-        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+        return DEFAULT_PROFILE, hosts, ports
     except Exception as exc:                                       # noqa: BLE001
         ev("upstream_profile.error", {"path": path, "err": str(exc)}, "warn")
-        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+        return DEFAULT_PROFILE, hosts, ports
     if not isinstance(cfg, dict):
         ev("upstream_profile.error", {"path": path, "err": "顶层必须是对象"}, "warn")
-        return DEFAULT_PROFILE, [(hosts[DEFAULT_PROFILE], p) for p in ports]
+        return DEFAULT_PROFILE, hosts, ports
     raw_hosts = cfg.get("hosts")
     if isinstance(raw_hosts, dict):
         for k, v in raw_hosts.items():
@@ -393,12 +393,66 @@ def read_upstream_profile(path: str = "") -> tuple[str, list[tuple[str, int]]]:
                                       "err": f"{name} 不在 hosts（可用：{'/'.join(sorted(hosts))}）"},
            "warn")
         name = DEFAULT_PROFILE
+    return name, hosts, ports
+
+
+def read_upstream_profile(path: str = "") -> tuple[str, list[tuple[str, int]]]:
+    """档案里的偏好链路 + [(host, port), …]（不探测，纯解析；兼容旧调用方）。"""
+    name, hosts, ports = read_profile_hosts(path)
     return name, [(hosts[name], p) for p in ports]
 
 
 def upstream_cluster() -> tuple[str, list[tuple[str, int]]]:
     """三条线统一的上游集群：档案名 + [(host, port), …]（显式 --upstream 的一方自己覆盖）。"""
     return read_upstream_profile()
+
+
+LINK_TTL = 5.0
+_LINK_CACHE: dict = {"key": None, "ts": 0.0, "cluster": [], "chosen": {}}
+AUTO_LINK = False   # _apply_upstream_config 在「非钉死」生产形态下打开
+
+
+def _link_reachable(host: str, port: int, timeout: float = 0.8) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_cluster(force: bool = False, timeout: float = 0.8) -> list[tuple[str, int]]:
+    """按实例自动选链路：每个端口在档案的两条入口里挑当前可达的那条。
+
+    两条入口到的是同一批实例，区别只是物理链路（VPN / 公网）；不因 VPN 断连而手切档案。
+    缓存 LINK_TTL 并对「已在用」的链路做滞回，避免每次选路拨号或频繁抖动。
+    两条链路都不通时回落偏好链路，让上层照常报 unreachable，不悄悄换实例。
+    """
+    name, hosts, ports = read_profile_hosts()
+    order = [name] + [k for k in sorted(hosts) if k != name]
+    candidates = list(dict.fromkeys(hosts[k] for k in order if k in hosts))
+    if not candidates:
+        return [(UPSTREAM_HOST, p) for p in ports]
+    key = (name, tuple(candidates), tuple(ports))
+    now = time.time()
+    chosen = {} if (_LINK_CACHE["key"] and _LINK_CACHE["key"][0] != name) \
+        else _LINK_CACHE["chosen"]   # 偏好链路被显式改过：别让旧滞回压过新偏好
+    if (not force and _LINK_CACHE["key"] == key
+            and now - _LINK_CACHE["ts"] < LINK_TTL):
+        return list(_LINK_CACHE["cluster"])
+
+    def pick(p: int) -> tuple[str, int]:
+        prev = chosen.get(p)
+        ordered = ([prev] if prev in candidates else []) + [h for h in candidates if h != prev]
+        for h in ordered:
+            if _link_reachable(h, p, timeout):
+                return h, p
+        return candidates[0], p
+
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(ports) * len(candidates)))) as ex:
+        out = list(ex.map(pick, ports))
+    _LINK_CACHE.update(key=key, ts=now, cluster=out,
+                       chosen={p: h for h, p in out})
+    return list(out)
 
 
 def _apply_upstream_config():
@@ -412,8 +466,9 @@ def _apply_upstream_config():
     都没有时按内外网档案（upstream-profile.json，ctl upstream 写）取集群，缺档案 = 内置局域网口。
     """
     global UPSTREAM_HOST, UPSTREAM_PORT, EXTRA_UPSTREAMS, UPSTREAM_POLICY, H3_DEBUG_DIR
-    global UPSTREAM_PROFILE
+    global UPSTREAM_PROFILE, AUTO_LINK
     pinned = bool(os.environ.get("H3_SHIM_UPSTREAM") or os.environ.get("H3_SHIM_UPSTREAM_PORT"))
+    AUTO_LINK = False
     H3_DEBUG_DIR = None
     cfg = None
     try:
@@ -457,11 +512,13 @@ def _apply_upstream_config():
         UPSTREAM_POLICY = "fixed"
         UPSTREAM_PROFILE = "pinned"
         return
-    # 生产形态：主进程清洗了环境，也没有 sidecar → 内外网档案决定集群（缺档案 = 局域网三张卡）
+    # 生产形态：主进程清洗了环境，也没有 sidecar → 档案偏好链路 + 按实例自动回退
     UPSTREAM_PROFILE, cluster = upstream_cluster()
+    cluster = resolve_cluster()
     UPSTREAM_HOST, UPSTREAM_PORT = cluster[0]
     EXTRA_UPSTREAMS = list(cluster[1:])
     UPSTREAM_POLICY = os.environ.get("H3_SHIM_UPSTREAM_POLICY", "vram_free")
+    AUTO_LINK = True
 
 
 # ---- 集群选路与实例亲和（DESIGN §11.1）------------------------------------
@@ -474,7 +531,9 @@ def _key(u) -> str:
 
 
 def cluster() -> list:
-    """主选恒取 UPSTREAM_HOST/PORT，其余成员追加在后。"""
+    """当前集群：双链路自动模式下按实例可达链路解析，钉死/测试形态仍用静态主选+其余。"""
+    if AUTO_LINK:
+        return resolve_cluster()
     return [(UPSTREAM_HOST, UPSTREAM_PORT)] + [tuple(u) for u in EXTRA_UPSTREAMS]
 
 

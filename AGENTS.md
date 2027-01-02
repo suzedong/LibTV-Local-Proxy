@@ -33,7 +33,7 @@
 | 通路 | 载体 | 生命周期 / 启动者 |
 | --- | --- | --- |
 | 1 本机 H3 托管 | `patch/patch_asar.py` + `runtime/shim.py` | 随主程序生灭；**只由 LibTV 主进程 spawn**，端口随机 |
-| 2 comfy-mcp 当本机 | `runtime/proxy.py`：8188/8189/8190 → 10.203.3.52:8000/8001/8002 | 常驻；`python3 ctl.py up` / LaunchAgent。`models` 硬编码回落 8188，proxy 是必经件 |
+| 2 comfy-mcp 当本机 | `runtime/proxy.py`：8188/8189/8190 → 8000/8001/8002（按实例可达性在 `10.203.3.52` / `121.17.49.99` 两条物理链路间自动回退） | 常驻；`python3 ctl.py up` / LaunchAgent。`models` 硬编码回落 8188，proxy 是必经件 |
 
 ## 关键路径（副本名会漂，必须动态发现）
 
@@ -45,7 +45,8 @@ build/app.asar.patched                       唯一补丁产物
   runtime/*/python_embeded/python.exe        = shebang + shim.py 全文
   proxy/{proxy,shim}.py                      通路 2 LaunchAgent 实际运行的副本（TCC）
   shim-upstream.json                         上游覆盖；只在 shim 启动时读一次（存在 = 钉死，`upstream set` 拒绝）
-  upstream-profile.json                      内外网档案（lan/wan）；三条线启动时都读，`ctl upstream set` 写
+  upstream-profile.json                      偏好链路档案（lan/wan）；同一批实例的两条物理链路，业务上不区分，
+                                             三条线按实例可达性自动回退，`ctl upstream set` 只写偏好
   shim-nodes.json / shim-routes.json         节点缓存 / 实例亲和（0600）
   state/tasks/<attemptId>.json               attempt 台账
 ~/Library/Application Support/LibTV/logs/     h3-{shim,proxy}.log 与 main*.log 同目录
@@ -59,13 +60,15 @@ python3 ctl.py doctor [--json]          # 体检；ERR → exit 1，并提示能
 python3 ctl.py status [--json]
 python3 ctl.py explain [--json]         # 排查起点：事件 × 台账 × 失效表
 python3 ctl.py tail|snapshot [--src shim,proxy,main,design] [--since 30m] [--level warn] [--json]
-python3 ctl.py tui [--refresh 3]        # 五段视图；f=Design 四段，d=全量明细，r=作废缓存，u=切内外网，q 退出
+python3 ctl.py tui [--refresh 3]        # 五段视图；f=Design 四段，d=全量明细，r=作废缓存，u=改偏好链路，q 退出
 python3 ctl.py smoke [--since 4h|--attempt N]   # 真跑后的只读契约判定；不驱动 GUI
 python3 ctl.py generate [--prompt …] [--tab 项目名] [--no-wait] [--dry-run|--json]
 python3 ctl.py build [--deploy] [--seed] [--orig X.asar --seed-from APP]
 python3 ctl.py start [--no-proxy|--no-app] [--once] [--dry-run]   # 幂等补齐并进 TUI；会同步过期 proxy 服务副本
 python3 ctl.py up|down [--shim] | launch [--bundle APP --force --wait SEC] | rollback [--purge …]
-python3 ctl.py upstream status|set lan|wan [--dry-run|--json]   # 内外网：三条线一起切，需 0 running
+python3 ctl.py upstream status|set lan|wan|sync-background [--dry-run|--json]
+                                            # 偏好链路（两条物理链路自动回退，无需 VPN/手切）；set 需 0 running；
+                                            # sync-background 只把 comfy-cli background 指到当前可达实例
 python3 ctl.py install-service [--force] | uninstall-service
 python3 ctl.py design-up|design-down|design-status
 python3 ctl.py design-install-service [--force] | design-uninstall-service
@@ -160,6 +163,10 @@ python3 ctl.py doctor
 - `h3-runtime-vram-headroom-skipped {reason:"missing"}` 是 Mac 无 NVIDIA 本机探测的正常 WARN，别修。
 - `ctl up` 不能用 `nohup &`（会被进程组回收），必须走 `spawn_detached()`；launchd 也不能直接跑 TCC 保护的仓库路径。
 - 判远端慢先确认在同一局域网；公网口与局域网口是同一实例，ICMP 被过滤不代表 HTTP/WS 故障，吞吐只看 MiB 级响应。
-- 内外网只有一份档案（`upstream-profile.json`），三条线都在**启动时**读：切完必须重启运行体才生效，
-  `ctl upstream set`（与 TUI 的 `u`）已经带上重启；有 running、新地址全不通、或有 sidecar 钉死时它会拒绝 ——
-  别绕过闸门手工改地址。档案切换会顺带改 comfy-cli 的 `background` 键，doctor 该行随档案判。
+- `10.203.3.52` 与 `121.17.49.99` 是同一批 3 个实例的**两条物理链路**，业务上不区分，只是不想依赖 VPN
+  （VPN 客户端断网不能自动重启）。`shim.resolve_cluster()` 逐实例挑可达入口（5 s TTL + 滞回，偏好链路变了清滞回），
+  两条链路全断才回落偏好入口让上层照常报 unreachable；shim/proxy 运行期自动回退，Design 反代在启动时解析
+  （保护 01-02 亲和验收）。`upstream-profile.json` 的 `profile` 只表示**偏好链路**，不是业务模式；
+  `ctl upstream set`/TUI `u` 写偏好并重启三条线（有 running / 新地址全不通 / sidecar 钉死时拒绝）；
+  `ctl upstream sync-background` 只改 comfy-cli 的 `background` 键到当前可达实例，doctor 按可达性判。
+  别再拿「公网暴露 WARN」「切回局域网」「VPN 是前提」当结论。

@@ -2263,7 +2263,7 @@ def main() -> int:
     if args.upstream:
         profile, upstreams = "explicit", [parse_addr(value) for value in args.upstream]
     else:
-        profile, upstreams = shim.upstream_cluster()
+        profile, upstreams = "auto", shim.resolve_cluster()
     router = Router(upstreams, args.data_dir)
     try:
         server = DesignHTTPServer(("127.0.0.1", args.port), router, info["userdata"], args.data_dir)

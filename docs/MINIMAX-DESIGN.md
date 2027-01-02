@@ -29,18 +29,18 @@ Design 与 LibTV 两条通路（`LibTV-DESIGN.md` §2.1）互不相干：不同�
 `runtime/design_proxy.py` 把 Design 插件固定访问的 `127.0.0.1:18188` 转到
 `10.203.3.52:8000-8002`。它不是 LibTV shim 的第三种运行形态，不做 guardian、history 归一化、
 产物回写或云 API 转换；除 `GET /system_stats` 的 `system.argv`（`--base-directory`/`--port`，
-外加档案口互换：远端自报的另一内外网口 IP 一律换成当前实际在连的那个，见下）外，
+外加两条物理链路入口互换：远端自报的另一入口 IP 一律换成当前实际在连的那个，见下）外，
 HTTP 与 WebSocket 均透传，并处理插件所需 CORS/PNA。`/api` 前缀只用于内部选路与响应改写，
 转发仍保留原始 `self.path`。远端会对 `Sec-Fetch-Site: cross-site` 返回 403 空响应，
 因此 HTTP 与 WS 上游请求都剥离该头，浏览器侧 CORS/PNA 响应头由代理补齐。
 普通请求不自动重试或故障转移；流式 `/view` 若上游提前 EOF，代理按剩余 `Content-Length`
 检测截断并关闭客户端连接，响应头已发出后不再尝试补写 502。
 
-argv 里远端自报的 IP 是它自己 `--listen` 的那一口（LAN 口 `10.203.3.52`），与档案无关：切到
-wan 后 Design 内置 agent 读到它会去探 VPN 地址、超时后误诊成「代理断开」。所以
+argv 里远端自报的 IP 是它自己 `--listen` 的那一口（`10.203.3.52`），与当前所选链路无关：若实际连的是
+`121.17.49.99`，Design 内置 agent 读到它会去探 VPN 地址、超时后误诊成「代理断开」。所以
 `rewrite_system_stats()` 额外把 `UPSTREAM_PROFILES` 中「非当前口」的那个 IP 在所有 argv
-字符串里替换为当前 upstream 的 host（两值互为同一机器的内外网口，替换天然对称；lan 档案下
-原样不动）。`--upstream` 指向非档案地址（第三方）时不做任何 IP 替换，避免拿档案去换陌生地址。
+字符串里替换为当前 upstream 的 host（两值互为同一批实例的两条物理链路入口，替换天然对称；
+当前就在 `10.203.3.52` 上时原样不动）。`--upstream` 指向非档案地址（第三方）时不做任何 IP 替换，避免拿档案去换陌生地址。
 
 `GET /system_stats` 另有就绪缓存：成功响应保存 5 s；过期后仍立即返回最后成功体并由
 单飞后台任务刷新，冷启动则并发请求三台、采用首个 200 且可解析的响应（总等待预算 8 s）；
@@ -419,7 +419,7 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 
 - `test_design_proxy.py` 覆盖（用例数以实际运行输出为准，不在文档手写易过期数量）：安装态预置匹配清单且幂等、
   版本漂移与真实半装拒绝接管、只清理本方创建的文件；argv 改写（含 `/api/system_stats`）与
-  档案口互换（wan 下 LAN IP 换成公网口、lan 下原样不动、第三方 upstream 不替换）；
+  两条物理链路入口互换（实际连 `121.17.49.99` 时把 argv 里的 `10.203.3.52` 换成它、连 `10.203.3.52` 时原样不动、第三方 upstream 不替换）；
   `/system_stats` 就绪缓存 7 项（5 s TTL 下单飞后台刷新、重启后从磁盘恢复最后成功体、
   持久化字段非法按未命中、冷启动失败由并发等待者共享退避、broken pipe 仍调度刷新、
   冷启动三台取首个 200、上游全失败仍返回最后成功体）；client/prompt/file/name 亲和与

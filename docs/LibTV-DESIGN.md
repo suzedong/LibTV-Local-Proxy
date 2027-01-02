@@ -2,7 +2,7 @@
 
 > 日期：2026-12-28（2026-12-31 文档治理） · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
 > 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
-> 适用版本：LibTV 1.1.23-1364（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.23 / 1.1.22 / 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002，或 wan 档案 121.17.49.99:8000-8002）
+> 适用版本：LibTV 1.1.23-1364（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.23 / 1.1.22 / 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（同一批实例的两条物理链路入口 `10.203.3.52:8000-8002` 与 `121.17.49.99:8000-8002`，按实例可达性自动回退）
 
 ---
 
@@ -409,9 +409,9 @@ LibTV 读到 completed 就会去受管目录取文件，回写晚一步即 404�
 comfy-cli 的 `models` 族硬编码 `127.0.0.1:8188`，与托管环境的随机端口不可统一；
 纯 TCP 转发器（HTTP+WS 通吃）零协议耦合，作为独立进程更稳。**否决合并。**
 
-**Host 重写契约**：公网口（wan 档案）只认自己的 Host —— 实测 `Host: 127.0.0.1:8188`
-被直接 `Connection reset by peer`（局域网口不挑，两口是同一台机器）。裸转发器原样透传
-Host 在 wan 下会把 8188/8189/8190 全打死，所以 `proxy.py` 对上行首包做一次
+**Host 重写契约**：`121.17.49.99` 只认自己的 Host —— 实测 `Host: 127.0.0.1:8188`
+被直接 `Connection reset by peer`（`10.203.3.52` 不挑，两口是同一台机器）。裸转发器原样透传
+Host 会把这条链路的 8188/8189/8190 全打死，所以 `proxy.py` 对上行首包做一次
 `rewrite_request()`：`Host` 换成目标 `host:port`；非 WebSocket 请求补
 `Connection: close`（pump 只重写首包，keep-alive 复用的后续请求会带原始 Host 出去）；
 WebSocket 升级请求保持长连；下游回包原样透传。测试锁在 `tests/test_proxy.py`。
@@ -666,28 +666,31 @@ prompt/history/upload 调试体**默认不落盘**。重抓契约 fixture 时，
 history 写为 `history-<prompt_id>.json`（同一 prompt 的轮询仍更新同一文件，不同 prompt 不互相覆盖）。
 这些文件含用户提示词，取完证应立即关闭。
 
-同一台宿主机常有**多个可填地址**（局域网口 `10.203.3.52`、公网口 `121.17.49.99`，实测是同一实例：
-`/system_stats` 的 `vram_free`/`torch_vram_free` 与 `/object_info` 字节数完全一致）。选入口的判据不是「ping 通不通」，
-而是 **MiB 级响应的吞吐**：小请求（`/system_stats`、`/queue`、`/history` 轮询）两边落在噪声范围内，
+同一台宿主机常有**多个可填地址**（`10.203.3.52`、`121.17.49.99`，实测是同一实例：
+`/system_stats` 的 `vram_free`/`torch_vram_free` 与 `/object_info` 字节数完全一致）。它们是**同一批 3 个实例的两条物理链路**，
+业务上不区分，只是物理链路不同（用户不想依赖 VPN，因为 VPN 客户端断网不能自动重启）。选路的判据不是「ping 通不通」，
+而是 **TCP reachability 与 MiB 级响应的吞吐**：小请求（`/system_stats`、`/queue`、`/history` 轮询）两边落在噪声范围内，
 而 `/object_info` / `/view` 这类大响应差 2 倍以上 —— 恰好是 attestation 首拉节点表与产物回写两处耗时所在。
 数字与采样口径见 `LibTV-RESEARCH.md` §7。
 
-换口是**一个动作覆盖三条线**：`local-h3/upstream-profile.json`（`{"version":1,"profile":"lan"|"wan"}`，0600）
-由 `ctl upstream set` 写，shim（`_apply_upstream_config` 里「没有 sidecar 也没有环境变量」那一段）、
-proxy（`--multi` 的上游）、Design 反代（Router 的默认 upstreams）都在**启动时**读同一份，
-所以「切内外网」必然等于「写档案 + 重启三条线」，不存在只切一条线的实现。入口两个：
-`python3 ctl.py upstream set lan|wan`（`--dry-run` 先看计划）与 TUI 里按 `u` —— 同一个 `upstream_switch()`，
-判据不写两份。闸门：新地址的 8000/8001/8002 全不通 → 拒绝（切完全线 DOWN 比不切更糟）；
-台账有 running → 拒绝；存在 `shim-upstream.json`（sidecar 钉死）→ 拒绝，因为档案切不动通路 1，
-半刀切比不切更糟。顺带改 comfy-cli 的 `background` 键（jobs/run/logs 族直连该地址），
-doctor 的那一行判据随档案走；`remote_probe` 的缓存按档案名作废，切完不用等 TTL。
-节点缓存与亲和表按集群指纹失效，换口后会自动回源，不用手工删。
+**双链路自动回退**：`local-h3/upstream-profile.json`（`{"version":1,"profile":"lan"|"wan"}`，0600）
+只表示**偏好链路**，不是业务模式。`shim.resolve_cluster()` 逐实例端口在两条入口中挑当前可达的 `(host, port)`：
+5 s `LINK_TTL` 缓存 + `chosen` 滞回防抖，显式改偏好时清滞回；两条链路全断才回落偏好入口，让上层照常报
+unreachable，不悄悄换实例。`_apply_upstream_config()` 只在「没有 sidecar 也没有环境变量」的生产形态打开
+`AUTO_LINK`，使 `cluster()` 动态调用 `resolve_cluster()`；sidecar / `H3_SHIM_UPSTREAM*` / 测试直改全局量保持静态。
+proxy `--multi` 每建连按实例端口重解析（8188/8189/8190 ↔ 8000/8001/8002），VPN 断连/恢复都不必重启；
+Design 反代只在启动时解析，保护 01-02 已验收的 Router 亲和（`_load()` 在 upstreams 变化时放弃旧亲和）。
 
-两条推论别弄反：① **ICMP 被过滤 ≠ 服务不可用**，我方 shim/proxy/`ctl` 全走 TCP 上的 HTTP+WS，从不调用 `ping`，
-所以「公网口 ping 不通」既不构成故障判据，也不构成优势判据；② 公网入口等于把**无认证的 ComfyUI 直接暴露**
-（`/prompt`、`/free`、`/upload`、`/history` 全开放，任何人可占卡或删队列）——
-内置默认保持局域网口（缺档案/读坏都回局域网），公网口只在真出局域网时临时兜底，
-用完 `python3 ctl.py upstream set lan` 改回；doctor 在 wan 档会挂一条 WARN 提醒这件事。
+改偏好仍是**一个动作覆盖三条线**：`python3 ctl.py upstream set lan|wan`（`--dry-run` 先看计划）与 TUI 里按 `u`
+共用 `upstream_switch()`。闸门：目标链路的 8000/8001/8002 全不通 → 拒绝；台账有 running → 拒绝；
+存在 `shim-upstream.json`（sidecar 钉死）→ 拒绝，因为档案切不动通路 1、自动回退也只在不钉死形态生效。
+切偏好会重启三条线，并把 comfy-cli 的 `background` 指向当前可达实例；`ctl upstream sync-background`
+可只改这一项（不重启任何进程）。`expected_background()` 不再钉死可能失联的 8000；`remote_probe` 缓存键由
+偏好名改为实际解析出的 `cluster`，链路变化后旧成败立即作废；节点缓存与亲和表按集群指纹失效，不用手工删。
+
+两条推论别弄反：① **ICMP 被过滤 ≠ 服务不可用**，我方 shim/proxy/`ctl` 全走 TCP 上的 HTTP+WS，从不调用 `ping`；
+② 两个 IP 都是同一批无认证 ComfyUI 入口，不存在「内网安全 / 公网暴露」的业务区分 —— doctor 不再挂 wan WARN，
+也别劝用户切回 lan 或用 VPN。
 
 ### 8.4 回滚
 
@@ -1041,7 +1044,7 @@ Design 是**第三条线**，不属于本节的两条通路：自己的运行体
 
 1. **配置**：`_apply_upstream_config()` 优先级 = sidecar > 环境变量 > 内置默认
    `DEFAULT_CLUSTER = 10.203.3.52:8000/8001/8002`，`policy=vram_free`（形态见 §8.3；
-   没有 sidecar 与环境变量时先按内外网档案取 host，见 §8.3 末段）。
+   没有 sidecar 与环境变量时按偏好链路档案取 host，并逐实例解析可达链路（见 §8.3 末段）。
    表示法上 `UPSTREAM_HOST/PORT` 恒为**主选**、其余成员进 `EXTRA_UPSTREAMS`，
    所以旧 sidecar、旧测试（直接改这两个全局量）与 `policy=fixed` 的老行为一字不变。
 2. **亲和表** `local-h3/shim-routes.json`（0600，`mkstemp` + `os.replace` 原子写）：

@@ -141,7 +141,8 @@ def handle(client: socket.socket, target: tuple[str, int], label: str) -> None:
                              "seconds": round(time.time() - started, 3)})
 
 
-def serve(listen_host: str, listen_port: int, target_host: str, target_port: int) -> None:
+def serve(listen_host: str, listen_port: int, target_host: str, target_port: int,
+          resolve=None) -> None:
     label = f"{listen_port}->{target_host}:{target_port}"
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -153,8 +154,12 @@ def serve(listen_host: str, listen_port: int, target_host: str, target_port: int
                   "upstream": f"{target_host}:{target_port}"})
     while True:
         client, _ = srv.accept()
+        # 双链路自动：每条连接按实例端口重算当前可达链路（shim.resolve_cluster 有 TTL 缓存），
+        # VPN 断连/恢复都不必重启 proxy 或手切档案。
+        target = resolve() if resolve else (target_host, target_port)
+        tag = f"{listen_port}->{target[0]}:{target[1]}"
         threading.Thread(
-            target=handle, args=(client, (target_host, target_port), label), daemon=True
+            target=handle, args=(client, target, tag), daemon=True
         ).start()
 
 
@@ -182,13 +187,20 @@ def main() -> int:
 
     profile = ""
     pairs: list[tuple[int, str, int]] = []
+    resolvers: dict[int, object] = {}
     if args.multi:
-        profile, cluster = shim.upstream_cluster()
+        profile = "auto"
+        cluster = shim.resolve_cluster()
         pairs = [(lp_, h, p) for lp_, (h, p) in zip(DEFAULT_LISTEN_PORTS, cluster)]
         if len(pairs) != len(DEFAULT_LISTEN_PORTS):      # 半套监听 = comfy-cli 的 models 族随机失败
             ev("upstream_profile.error", {"profile": profile,
                                           "cluster": [f"{h}:{p}" for h, p in cluster],
                                           "need": DEFAULT_LISTEN_PORTS}, "error")
+        # 8188/8189/8190 分别对应 8000/8001/8002，运行期按实例端口自动在两条链路间回退
+        for listen_port, _, target_port in pairs:
+            resolvers[listen_port] = (lambda p=target_port:
+                                      next((u for u in shim.resolve_cluster() if u[1] == p),
+                                           (pairs[0][1], p)))
     else:
         th, tp = parse_addr(args.target) if args.target else ("", 0)
         if tp == 0:
@@ -200,9 +212,10 @@ def main() -> int:
                  "pairs": [f"{p}->{th}:{tp}" for p, th, tp in pairs]})
     threading.Thread(target=heartbeat, daemon=True).start()
     for port, th, tp in pairs[1:]:
-        threading.Thread(target=serve, args=(lh, port, th, tp), daemon=True).start()
+        threading.Thread(target=serve, args=(lh, port, th, tp, resolvers.get(port)),
+                         daemon=True).start()
     try:
-        serve(lh, pairs[0][0], pairs[0][1], pairs[0][2])
+        serve(lh, pairs[0][0], pairs[0][1], pairs[0][2], resolvers.get(pairs[0][0]))
     except KeyboardInterrupt:
         pass
     return 0

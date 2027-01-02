@@ -16,7 +16,7 @@
 
 ## 先分清三条接入线 {#three-lines}
 
-三条线共享 `10.203.3.52:8000`、`:8001`、`:8002` 和远端模型池，但启动方式、协议改造和产物目录不同。把它们混为一谈，是排障时最常见的起点错误。这组地址只有一份档案 `local-h3/upstream-profile.json`：局域网口是 `10.203.3.52`，公网口是 `121.17.49.99`，同一批实例的两个入口；三条线都在启动时读它。[](source:design)[](source:design-spec)
+三条线共享 `10.203.3.52:8000`、`:8001`、`:8002` 和远端模型池，但启动方式、协议改造和产物目录不同。把它们混为一谈，是排障时最常见的起点错误。这组地址只有一份偏好链路档案 `local-h3/upstream-profile.json`：`10.203.3.52` 和 `121.17.49.99` 是同一批实例的两条物理链路入口。业务上不区分，按实例可达性自动回退，无需 VPN 或手切档案。[](source:design)[](source:design-spec)
 
 @architecture id=three-routes title="三条接入线与共享 GPU 集群"
 | app | LibTV 画布与主进程 | frontend |
@@ -163,7 +163,7 @@ LibTV 有两个容易混淆的数据根：受管运行树在 `~/Library/Applicat
 | `local-h3/state/tasks/<attemptId>.json` | attempt 的 phase、terminalReason、namespace、runtimeGeneration、deliveredAtMs 等权威台账 |
 | `local-h3/outputs/<namespace>/` | 已回写的成片；每个命名空间最终只能有一个合规文件 |
 | `local-h3/shim-upstream.json` | 可选上游 sidecar；支持三实例加 `vram_free`，也支持 `{"host":"...","port":8001}` 固定单台 |
-| `local-h3/upstream-profile.json` | 内外网档案（`lan` / `wan`）与端口表，0600；三条线启动时共读，`ctl upstream set` 写入 |
+| `local-h3/upstream-profile.json` | 偏好链路档案（`lan` / `wan`，同一批实例的两条物理链路），0600；三条线按实例可达性自动回退，`ctl upstream set` 写偏好 |
 | `local-h3/shim-routes.json` | 多实例亲和、素材归属和已回写记录；不要在真实任务运行时删除 |
 | `LibTV/logs/h3-shim.log`、`h3-proxy.log`、`h3-shim.err.log` | shim 与 proxy 的 JSONL 事件、traceback；与主进程日志同目录 |
 | `LibTV/logs/main*.log` | 主进程结构化事件；只看 `host.local-h3.*` 等白名单，避免业务网络噪声 |
@@ -171,7 +171,7 @@ LibTV 有两个容易混淆的数据根：受管运行树在 `~/Library/Applicat
 | 项目 `comfy_out/` | 通路 2 的 `fetch_outputs` 产物；进入画布通常还需 `place_local_asset` |
 | `/tmp/h3_probe/` | prompt、history、upload 等取证样本；可能含提示词，且 history 会被轮询覆盖 |
 
-sidecar 只在 shim 启动时读取。修改上游配置后，必须在没有 running 任务时通过 `ctl down --shim` 让主进程重新 spawn；不要手工启动 shim。内外网档案是另一回事：`ctl upstream set lan|wan`（TUI 里是 `u`）会写档案、同步 comfy-cli 的 `background` 键并重启三条线。存在 sidecar 或台账里有 running 任务时它会拒绝，不会留下半条线切过去的状态。
+sidecar 只在 shim 启动时读取。修改上游配置后，必须在没有 running 任务时通过 `ctl down --shim` 让主进程重新 spawn；不要手工启动 shim。偏好链路档案是另一回事：`ctl upstream set lan|wan`（TUI 里是 `u`）会写偏好、同步 comfy-cli 的 `background` 键到当前可达实例并重启三条线；`ctl upstream sync-background` 只改这个键。存在 sidecar 或台账里有 running 任务时它会拒绝，不会留下半条线切过去的状态。
 
 两套 LibTV 日志的原始时间戳都是 UTC 带 `Z`，`ctl.py` 显示本地时间。跨源排查和 `--since` 过滤应统一经过 epoch 转换，不能直接拿显示的本地时间与原始 `ts` 字符串比较。
 
@@ -197,7 +197,7 @@ python3 ctl.py launch --wait 0        # 只启动已验证的补丁副本；主�
 python3 ctl.py up                     # 常驻启动通路 2 的 8188/8189/8190 转发
 python3 ctl.py down                   # 只停 proxy；只有显式 --shim 才允许重载 shim
 python3 ctl.py install-service --force
-python3 ctl.py upstream status         # 当前内外网档案、三条线现场与 background 键
+python3 ctl.py upstream status         # 偏好链路、当前解析出的两条链路实例与 background 键
 python3 ctl.py upstream set wan        # 三条线一起切；需 0 running 且新地址可达
 ```
 

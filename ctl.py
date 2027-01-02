@@ -23,9 +23,10 @@
                只有再给 --deploy 才覆盖副本
     up         起 proxy.py --multi（通路 2 的必经件）；按端口确认，不信 pid 文件；
                绝不在这里起 shim（shim 只能由 LibTV 主进程 spawn）
-    upstream   看/切内外网上游档案（局域网口 10.203.3.52 ⇄ 公网口 121.17.49.99）：
-               写档案 + 改 comfy-cli background + 重启三条线（proxy / Design / 受管 shim）；
-               新地址预检全不通或台账有 running 一律拒绝，--dry-run 先看计划
+    upstream   看/改偏好链路 + 同步 background（10.203.3.52 / 121.17.49.99 是同一批实例的两条物理链路，
+               业务上不区分：三条线按实例可达性自动回退，无需 VPN 或手切档案）；
+               `upstream set lan|wan` 写偏好并重启三条线（需 0 running），
+               `upstream sync-background` 只把 comfy-cli background 指到当前可达实例
     start     一键启动：通路 2 端口齐了就跳过、补丁副本在跑就跳过，然后直接进 TUI；
                幂等，不 pkill、不 spawn shim、不碰 /Applications；--once 只打一屏
     install-service / uninstall-service
@@ -71,7 +72,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
 import design_proxy  # noqa: E402
-import shim  # noqa: E402  内外网档案与集群解析的唯一事实源（三条线同一份）
+import shim  # noqa: E402  偏好链路档案与双链路自动解析的唯一事实源（三条线同一份）
 VP = os.path.join(ROOT, "patch", "verify_patch.py")
 
 APP_DIR = os.path.expanduser("~/Library/Application Support/LibTV")
@@ -274,18 +275,22 @@ def anchor_checks(bs: list[dict], force: bool = False) -> list[dict]:
 REMOTE_BACKOFF = (5.0, 10.0, 20.0, 40.0, 60.0)
 REMOTE_TTL = 30.0
 _REMOTE_CACHE: dict = {"rows": {}, "fail": {}, "until": {}, "last": {}, "profile": ""}
-PROFILE_LABEL = {"lan": "局域网口", "wan": "公网口", "pinned": "sidecar 钉死"}
+PROFILE_LABEL = {"lan": "局域网口", "wan": "公网口", "pinned": "sidecar 钉死",
+                 "auto": "双链路自动"}
 
 
 def upstream_state() -> dict:
-    """当前内外网档案 → {"profile", "cluster", "path", "label"}。
+    """当前上游集群 → {"profile", "cluster", "path", "label"}。
 
-    判据不在这里：解析在 shim.read_upstream_profile，三条线（shim / proxy / design_proxy）
-    读同一份文件，所以 ctl 显示的、体检探的、进程实际在用的必然是同一个地址。
+    10.203.3.52 / 121.17.49.99 是同一批实例的两条物理链路，业务上不区分：
+    shim.resolve_cluster() 按实例可达性挑当前链路（TTL 缓存 + 滞回），
+    三条线（shim / proxy / design_proxy）共用同一套解析，体检与进程所用必然一致。
     """
-    name, cluster = shim.upstream_cluster()
+    name, cluster = shim.read_upstream_profile()
+    resolved = shim.resolve_cluster()
     return {"profile": name, "label": PROFILE_LABEL.get(name, name),
-            "cluster": cluster, "path": shim.PROFILE_CONFIG}
+            "cluster": resolved, "path": shim.PROFILE_CONFIG,
+            "preferred": name, "preferred_cluster": cluster}
 
 
 def upstream_cluster() -> list[tuple[str, int]]:
@@ -293,18 +298,23 @@ def upstream_cluster() -> list[tuple[str, int]]:
 
 
 def expected_background() -> tuple[str, int]:
-    """comfy-cli 的 background 键必须指向档案里的主实例（换档案 = 换它）。"""
-    return upstream_cluster()[0]
+    """comfy-cli 的 background 键指向一个当前可达实例（不再钉死单个可能失联的 8000）。"""
+    cs = upstream_cluster()
+    for host, port in shim.resolve_cluster():
+        if port_open(port, host, timeout=1.0):
+            return host, port
+    return cs[0]
 
 
 def remote_probe(timeout: float = 4.0, force: bool = False) -> list[dict]:
-    now = time.monotonic()
     c = _REMOTE_CACHE
     force = force or no_cache()
     state = upstream_state()
-    if c["profile"] != state["profile"]:            # 切过档案：旧端口的成败与新地址无关
+    now = time.monotonic()      # 链路解析本身可能要拨号，TTL 从探完之后起算
+    key = tuple(state["cluster"])
+    if c["profile"] != key:                 # 链路解析变了：旧实例的成败与新地址无关
         c.update(rows={}, fail={}, until={}, last={})
-        c["profile"] = state["profile"]
+        c["profile"] = key
     rows, todo = {}, []
     for host, port in state["cluster"]:
         prev = c["rows"].get(port)
@@ -519,26 +529,25 @@ def doctor(force: bool = False, probe_timeout: float = 4.0) -> tuple[list[dict],
              "python3 ctl.py design-down --purge-state && python3 ctl.py design-up"
              "（会短暂停 18188），再 design-models status-all 看 pins 漂移"))
 
-    # 内外网档案：三条线共用同一份，所以这里报的就是进程们此刻真的在用的地址。
+    # 双链路自动回退：三条线共用同一份偏好链路档案，resolve_cluster 按实例可达性选入口
     # sidecar 钉死会盖掉档案 —— 那等于「按了按钮只切了两条线」，必须 WARN 而不是沉默。
     prof = upstream_state()
-    hosts = " / ".join(dict.fromkeys(h for h, _ in prof["cluster"]))
-    ports = "/".join(str(p) for _, p in prof["cluster"])
     if os.path.isfile(shim.UPSTREAM_CONFIG):
         add("上游档案（内/外网）", WARN, f"{prof['label']}：{shim.UPSTREAM_CONFIG} 钉死了上游",
-            "档案切不动通路 1；删掉那份 sidecar（只服务测试/手工钉死）再 python3 ctl.py upstream set …")
+            "档案切不动通路 1；删掉那份 sidecar（只服务测试/手工钉死）再 python3 ctl.py upstream set …"
+            "；自动链路回退也只在非钉死形态生效")
     else:
-        add("上游档案（内/外网）", WARN if prof["profile"] == "wan" else OK,
-            f"{prof['label']} {prof['profile']} · {hosts}:{ports}",
-            ("公网口把无认证的 ComfyUI 直接对外（/prompt、/free、/upload 全开）；"
-             "回局域网：python3 ctl.py upstream set lan") if prof["profile"] == "wan" else
-            "真出局域网时用公网兜底：python3 ctl.py upstream set wan（需 0 running）")
+        pref = prof.get("preferred", prof["profile"])
+        links = " / ".join(dict.fromkeys(f"{h}:{p}" for h, p in prof["cluster"]))
+        add("上游链路（自动回退）", OK,
+            f"同一批 3 个实例 · 偏好 {PROFILE_LABEL.get(pref, pref)}（{pref}）· 当前 {links}",
+            "两条入口只需 reachability 自动选择，业务上不区分内外网；无需 VPN 或手切档案")
 
     ok, detail = background_key()
     exp = expected_background()
     add("comfy-cli background 键", OK if ok else ERR, detail,
         "" if ok else f"应为 background = ({exp[0]}, {exp[1]}, 1)"
-                      "（随内外网档案；python3 ctl.py upstream set … 会一起改）")
+                      "（指向当前可达实例；python3 ctl.py upstream sync-background 可只改这一项）")
 
     ups = remote_probe(timeout=probe_timeout, force=force)
     for u in ups:
@@ -810,6 +819,7 @@ def clear_caches() -> None:
     _HEALTH_CACHE.update(ts=0.0, checks=[], extra={})
     _COLD_STATUS.update(ts=0.0, st=None)
     _TAIL_CACHE.clear()
+    shim._LINK_CACHE.update(key=None, ts=0.0, cluster=[], chosen={})
 
 
 def _epoch(ts) -> float:
@@ -3951,7 +3961,7 @@ def render(s: dict, width: int = 100, drill: int = 0,
 
     tail = f"体检 {err} ERR {warn} WARN"
     product = "MiniMax Design" if design_only else "LibTV"
-    head = f"{product} ↔ 局域网 4090 · {time.strftime('%m-%d %H:%M:%S', time.localtime(s['ts']))}"
+    head = f"{product} ↔ 4090 集群（双链路自动） · {time.strftime('%m-%d %H:%M:%S', time.localtime(s['ts']))}"
     out.append(pad(cut(head, w - cells(tail) - 1), w - cells(tail)) + tail)
     out.append("─" * w)
 
@@ -4047,13 +4057,16 @@ def render(s: dict, width: int = 100, drill: int = 0,
                 ups.append(f"{u['port']} {MARK[lvl_by_port.get(u['port'], INFO)]}"
                            f" {free:.1f}/{total:.1f} GB")
             prof = s["extra"].get("profile") or "?"
-            host = next((u["host"] for u in s["extra"]["upstreams"] if u.get("host")), "?")
-            out.append(cut(f"远端 {prof}（{host} · 只读 /system_stats）  " + "  ".join(ups), w))
+            hpairs = " ".join(f"{u['port']}@{u['host']}" for u in s["extra"]["upstreams"]
+                              if u.get("host"))
+            out.append(cut(f"远端 双链路自动（偏好 {PROFILE_LABEL.get(prof, prof)} · {hpairs} · 只读 /system_stats）  "
+                           + "  ".join(ups), w))
 
     if design_only or detail:
         prof = s["extra"].get("profile") or "?"
-        host = next((u["host"] for u in s["extra"]["upstreams"] if u.get("host")), "?")
-        out.append(f"远端 {prof}（{host} · 只读 /system_stats）")
+        hpairs = " ".join(f"{u['port']}@{u['host']}" for u in s["extra"]["upstreams"]
+                          if u.get("host"))
+        out.append(f"远端 双链路自动（偏好 {PROFILE_LABEL.get(prof, prof)} · {hpairs} · 只读 /system_stats）")
         for u in s["extra"]["upstreams"]:
             if not u["up"]:
                 out.append(cut(f" {u['port']}  ✗ DOWN {u['error']}", w))
@@ -4178,7 +4191,7 @@ def do_tui(args) -> int:
     drill = drill_scroll = 0
     page, top = "ops", 0                    # ops = 状态 + 时间线；health = 全量体检 + 台账明细
     design_sel = getattr(args, "task", "") or ""
-    act_note = ""                            # 写操作（u 切内外网）的一句话结论
+    act_note = ""                            # 写操作（u 改偏好链路）的一句话结论
     order = [["shim", "proxy", "main"], ["design"], ["shim"], ["proxy"], ["main"]]
 
     def loop(stdscr):
@@ -4322,7 +4335,7 @@ def do_tui(args) -> int:
                          "    PgUp/PgDn JSON 翻页    1-0 切换    Esc 收起    d 明细    q 退出")
             else:
                 hint1 = (f"{tag}    r 刷新    f 切源    w 事件级别    n 全部:{'开' if noise else '关'}"
-                         "    +/- 条数    1-0 钻取    u 内外网    d 明细    q 退出"
+                         "    +/- 条数    1-0 钻取    u 偏好链路    d 明细    q 退出"
                          + ("    [/] 切任务" if s["want"] == ["design"]
                             and len(s.get("_design_tasks") or []) > 1 else ""))
             age = s.get("health_age") or 0.0
@@ -4424,13 +4437,13 @@ def do_tui(args) -> int:
                 drill = drill_scroll = 0
                 wake.set()
             elif k == ord("u"):
-                # TUI 里唯一的写操作热键：切内外网。判据与执行都在 upstream_switch()，
+                # TUI 里唯一的写操作热键：改偏好链路。判据与执行都在 upstream_switch()，
                 # 与 python3 ctl.py upstream set 同一份实现 —— 按钮不是第二套逻辑。
                 nxt = "lan" if upstream_state()["profile"] == "wan" else "wan"
                 log = os.path.join(LOGS, "upstream-switch.log")
                 try:
                     upstream_switch(nxt, log_path=log)     # 静默：子进程输出进日志，别搅画面
-                    act_note = f"已切到 {nxt}（{PROFILE_LABEL[nxt]}）· 过程见 {log}"
+                    act_note = f"偏好链路已设为 {nxt}（{PROFILE_LABEL[nxt]}）· 过程见 {log}"
                 except Refused as exc:
                     act_note = f"拒绝切换 {nxt}：{exc}"
                 except Exception as exc:                   # noqa: BLE001 - 别让一次切换把界面带走
@@ -5511,11 +5524,11 @@ def do_design_models(args) -> int:
         return 0
 
 
-# ── 内外网上游档案（同一批 4090 的局域网口 / 公网口）---------------------------
-# 同一台宿主机有两个可填地址（DESIGN §8.3：/system_stats 与 /object_info 实测同一实例）。
-# 三条线都在启动时读同一份 upstream-profile.json，所以「切内外网」= 写档案 + 重启运行体；
-# 有 running 一律拒绝（与「不 pkill shim / 不 --deploy」同一条硬规则），
-# 新地址预检全不通也拒绝 —— 切完全线 DOWN 比不切更糟。
+# ── 偏好链路档案与双链路自动回退（同一批 4090 的两条物理链路）-------------------
+# 10.203.3.52 / 121.17.49.99 是同一批实例的两条物理入口，业务上不区分（DESIGN §8.3）。
+# 运行期由 shim.resolve_cluster() 按实例可达性自动选路；改偏好则写 upstream-profile.json
+# 并重启三条线，有 running 一律拒绝（与「不 pkill shim / 不 --deploy」同一条硬规则），
+# 目标链路三口全不通也拒绝 —— 切完全线 DOWN 比不切更糟。
 
 def write_upstream_profile(name: str) -> None:
     path = shim.PROFILE_CONFIG
@@ -5556,7 +5569,7 @@ def set_background_key(host: str, port: int) -> str:
 
 def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
                     log_path: str = "") -> int:
-    """切内外网：CLI 与 TUI 热键共用这一个实现（判据不写两份）。
+    """改偏好链路：CLI 与 TUI 热键共用这一个实现（判据不写两份）。
 
     log_path 非空 = 静默模式（TUI 里跑：不往终端 print，子进程输出也进日志，
     否则 launchctl 的几行会把 curses 画面搅花）。
@@ -5591,7 +5604,7 @@ def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
         raise Refused(f"{target}（{host}）的 {list(shim.DEFAULT_PORTS)} 全部不通 →"
                       " 切过去三条线会一起 DOWN："
                       + "；".join(f":{u['port']} {u['error']}" for u in probed))
-    assert_no_running(f"切换内外网上游（{cur['profile']} → {target}）")
+    assert_no_running(f"改偏好链路（{cur['profile']} → {target}）")
 
     _inst, svc_loaded, svc_note = service_state()
     drift = service_drift() if _inst else []
@@ -5602,10 +5615,11 @@ def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
     ctl = shlex.quote(os.path.join(ROOT, "ctl.py"))
 
     # 非 shell 的两步（Python 写文件）按 do_install-service 的写法先讲清楚再做
+    bg = expected_background()
     head = [(f"write {shim.PROFILE_CONFIG}",
-             f"{cur['profile']}（{cur['label']}）→ {target}（{PROFILE_LABEL[target]}）："
-             f"三条线重启后一律走 {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}"),
-            (f"background → ({host}, {shim.DEFAULT_PORTS[0]}, 1)",
+             f"偏好链路 {cur['profile']}（{cur['label']}）→ {target}（{PROFILE_LABEL[target]}）："
+             f"优先 {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}，逐实例仍自动回退到另一条链路"),
+            (f"background → ({bg[0]}, {bg[1]}, 1)",
              "comfy-cli 的 jobs/run/logs 族直接连这个地址；不跟着改 = 通路 2 半刀切，doctor 判 ERR")]
     plan: list[dict] = []
     if _inst and drift:
@@ -5644,13 +5658,14 @@ def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
         say(f"[→] {cmd}")
         say(f"     ↳ {why}")
     write_upstream_profile(target)
-    say("     " + set_background_key(host, shim.DEFAULT_PORTS[0]))
+    say("     " + set_background_key(*bg))
     out = sink if sink else None
     rc = run_plan(plan, False, out=out)
     if rc:
         say(f"❌ 切换未收尾（exit {rc}）：档案已写，按上面的命令补齐重启，或 python3 {ctl} start")
     else:
-        say(f"✅ 已切到 {target}（{PROFILE_LABEL[target]}）→ {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}")
+        say(f"✅ 偏好链路已设为 {target}（{PROFILE_LABEL[target]}）→ 优先 {host}:{'/'.join(map(str, shim.DEFAULT_PORTS))}，"
+            "逐实例按可达性自动回退")
         if svc_loaded or manual_proxy:
             got = wait_ports(LISTEN_PORTS, True, timeout=30.0)
             say(f"   端口复核：{got}" + ("" if len(got) == len(LISTEN_PORTS) else f"（缺 {sorted(set(LISTEN_PORTS) - set(got))}）"))
@@ -5662,21 +5677,28 @@ def upstream_switch(target: str, dry_run: bool = False, as_json: bool = False,
 
 def do_upstream(args) -> int:
     st = upstream_state()
+    if args.action == "sync-background":
+        host, port = expected_background()
+        if args.dry_run or args.json:
+            return run_plan([{"cmd": f"background = ({host}, {port}, 1)",
+                              "why": f"指向当前可达实例 {host}:{port}（comfy-cli config.ini）"}],
+                            True, args.json)
+        print(f"✅ {set_background_key(host, port)}")
+        return 0
     if args.action == "set" and not args.profile:
         raise Refused("upstream set 要带档案名：" + " | ".join(shim.UPSTREAM_PROFILES))
     if args.action == "status":
         pinned = os.path.isfile(shim.UPSTREAM_CONFIG)
         ok_bg, detail_bg = background_key()
-        rows = [("档案", f"{st['profile']}（{st['label']}）→ "
-                         f"{'/'.join(dict.fromkeys(h for h, _ in st['cluster']))}"
-                         f":{'/'.join(str(p) for _, p in st['cluster'])}"),
-                ("档案文件", st["path"]),
+        rows = [("偏好链路", f"{st['profile']}（{st['label']}）→ "
+                          + " ".join(f"{p}@{h}" for h, p in st["cluster"])),
+                ("偏好档案文件", st["path"]),
                 ("通路 1 托管 shim", "被 sidecar 钉死（档案切不动）" if pinned
                  else f"{managed_pids() or '没在跑'} —— 下次 spawn 按档案"),
                 ("通路 2 转发器", f"{' / '.join(str(p) for p in LISTEN_PORTS if port_open(p)) or '没在听'}"
                                   f"（{'LaunchAgent' if service_state()[1] else '手工'}）"),
                 ("通路 3 Design", f"18188 {'在听' if port_open(design_proxy.DEFAULT_PORT) else '没在听'}"),
-                ("comfy-cli background", detail_bg + ("" if ok_bg else "  ⚠ 与档案不一致"))]
+                ("comfy-cli background", detail_bg + ("" if ok_bg else "  ⚠ 与当前可达实例不一致"))]
         if args.json:
             print(json.dumps({"profile": st["profile"], "label": st["label"],
                               "cluster": [[h, p] for h, p in st["cluster"]],
@@ -5688,7 +5710,8 @@ def do_upstream(args) -> int:
             return 0
         for k, v in rows:
             print(f"  {k:20s} {v}")
-        print(f"\n切内外网：python3 {shlex.quote(os.path.join(ROOT, 'ctl.py'))} "
+        print(f"\n改偏好链路（两条入口自动回退，无需手切）：python3 "
+              f"{shlex.quote(os.path.join(ROOT, 'ctl.py'))} "
               "upstream set lan|wan（需 0 running；--dry-run 先看计划）")
         return 0
     return upstream_switch(args.profile, args.dry_run, args.json)
@@ -6149,15 +6172,15 @@ def main() -> int:
     u.add_argument("--multi", default=True, action="store_true", help="8188/8189/8190 → 8000/8001/8002")
     u.add_argument("--no-multi", dest="multi", action="store_false")
     u.add_argument("--port", type=int, default=8188, help="单条转发时的监听端口")
-    u.add_argument("--target", default="", help="单条转发时的远端 host:port（默认按内外网档案）")
+    u.add_argument("--target", default="", help="单条转发时的远端 host:port（默认按偏好链路自动解析）")
     u.add_argument("--dry-run", dest="dry_run", action="store_true")
     u.add_argument("--json", action="store_true")
 
     upf = sub.add_parser("upstream",
-                         help="看/切内外网上游档案（局域网口 ⇄ 公网口）：三条线一起切，需 0 running")
-    upf.add_argument("action", choices=["status", "set"])
+                         help="看/改偏好链路（同一批实例自动在两条物理链路间回退）+ 同步 background")
+    upf.add_argument("action", choices=["status", "set", "sync-background"])
     upf.add_argument("profile", nargs="?", default="",
-                     help="lan（局域网 10.203.3.52）| wan（公网 121.17.49.99）")
+                     help="set 用：lan（10.203.3.52）| wan（121.17.49.99），仅指定偏好链路")
     upf.add_argument("--dry-run", dest="dry_run", action="store_true")
     upf.add_argument("--json", action="store_true")
 

@@ -1093,3 +1093,30 @@ models 族无 `--host/--port`（`resolve_target(where=...)` 只收 `--where`）�
    code 透传给 agent —— 即 proxy 未起时 agent 拿到的是**结构化失败**而非挂起/超时。
 
 结论已回填 `LibTV-DESIGN.md` §9 表「通路 2」行（缺口清零）与 §11.9（剩余缺口清零）。
+
+### 双链路自动回退（2027-01-02，用户口径纠偏）
+
+用户明确纠正：`10.203.3.52` 与 `121.17.49.99` **只是同一批 ComfyUI 的两个 IP，业务上不区分**，只是物理链路不同；
+之所以不想用 VPN，是因为 VPN 客户端断网不能自动重启。此前「wan 公网暴露 WARN」「切回局域网」「VPN 是前提」
+的口径作废，不再按内外网两种业务模式处理。
+
+实现（`runtime/shim.py` / `proxy.py` / `design_proxy.py` / `ctl.py`）：
+`read_profile_hosts()` 把 `upstream-profile.json` 拆成「偏好链路名 + 两条入口 host + 端口表」；
+`resolve_cluster()` 逐端口在两条入口中挑 TCP 可达的 `(host, p)`，5 s `LINK_TTL` + `chosen` 滞回防抖，
+显式改偏好时清滞回，全断回落偏好入口让上层照常报 unreachable。`_apply_upstream_config()` 只在非
+sidecar / 非环境变量的生产形态打开 `AUTO_LINK`，使 `cluster()` 运行期重解析；proxy `--multi` 每建连按实例端口
+重解析；Design 反代只在启动时解析，保护 01-02 Router 亲和。`ctl.expected_background()` 按可达性挑实例，
+不再钉死可能失联的 8000；`remote_probe` 缓存键由偏好名改为解析出的 `cluster`（`now` 必须在 `upstream_state()` 后取，
+否则首拨号耗时会把刚写入的 TTL 立即判过期）；新增 `ctl upstream sync-background` 只改 comfy-cli 配置。
+
+真跑验证：
+- `test_resolve_cluster_fails_over_per_instance_between_two_links` 用 `127.0.0.1` / `::1` 模拟两条链路，
+  逐端口回退与滞回通过（macOS 上 `127.0.0.2` 绑不上，报 Errno 49，勿再试）；
+  `test_expected_background_avoids_down_instance`、`test_sync_background_cli_dry_run_and_write` 覆盖 background 判据。
+- 全量 10 个测试文件通过（`test_guardian.py` 需 `H3_SHIM_UPSTREAM=121.17.49.99 H3_SHIM_UPSTREAM_PORT=8001`
+  指向健康实例，默认 8000 失联时 guardian 的 keep-alive `/system_stats` 会 502）。
+- 门禁：`python3 ctl.py build`（含 build.sh 内 10 个测试，同健康实例环境）、`install-service --force`、
+  `design-install-service --force`、`upstream sync-background` 全绿；`doctor` 我方全绿。
+- 现场外部故障：`121.17.49.99:8000` 两条链路均 TCP timeout（8001/8002 正常）；`10.203.3.52` 全口未连 VPN
+  不可达；`8002` 显存 0.2/24 GB。自动回退解决的是**整条物理链路断开**，单个实例在两条链路上都 DOWN 时
+  不能凭空换实例；此时 `background` 已由 `sync-background` 改指可达的 `121.17.49.99:8001`。

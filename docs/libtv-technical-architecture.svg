@@ -640,7 +640,7 @@ svg[data-node-ui][data-preset="editorial"] :is([data-graph-role="structural-fram
         </g>
 
         <g id="node-remote" data-node-id="remote" data-node-label="LAN ComfyUI ×3 · RTX 4090" tabindex="0" role="button" aria-label="聚焦LAN ComfyUI ×3 · RTX 4090，10.203.3.52:8000 / 8001 / 8002, 局域网 · 只允许只读探测，禁止 launch/stop" aria-pressed="false" data-node-kind="cloud" data-node-sublabel="10.203.3.52:8000 / 8001 / 8002" data-node-tag="共享模型池 · 标准 ComfyUI 0.49.3 · 不验签" data-node-context="局域网 · 只允许只读探测，禁止 launch/stop">
-          <title>LAN ComfyUI ×3 · RTX 4090 · lan 10.203.3.52 ⇄ wan 121.17.49.99 :8000/8001/8002 · 内外网由档案切换（ctl upstream / TUI 按 u）· 只允许只读探测，禁止 launch/stop · 共享模型池 · 标准 ComfyUI 0.49.3 · 不验签</title>
+          <title>LAN ComfyUI ×3 · RTX 4090 · 10.203.3.52 ⇄ 121.17.49.99 :8000/8001/8002 两条物理链路自动回退（偏好档案 ctl upstream / TUI 按 u）· 只允许只读探测，禁止 launch/stop · 共享模型池 · 标准 ComfyUI 0.49.3 · 不验签</title>
           <rect x="976" y="608" width="216" height="88" rx="8" class="c-mask"/>
           <rect x="976" y="608" width="216" height="88" rx="8" class="c-cloud" data-animate="node" style="--step:6" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="cloud" class="semantic-sigil s-cloud" transform="translate(982 614) scale(0.6875)">
