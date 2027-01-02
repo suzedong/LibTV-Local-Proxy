@@ -19,6 +19,9 @@
 
 - Design 是**独立第三条线**：`127.0.0.1:18188` → 同一批远端；没有 asar 补丁、guardian、`local-h3/` 或 attempt 台账。
   别把它的 `managedBy`/`.ready`/template installs 套到两条 H3 通路，反之亦然。
+  **01-02 已验收收官**：采样边界定格在 MINIMAX-DESIGN §6（未列变体按同类外推，不再逐模板补采样；
+  IR 2K 整类因依赖 MiniMax 官方云端服务而退出验收）。后续只有三类事件驱动动作：客户端升级顺序、
+  `design_proxy.py`/`shim.py` 改动后 `design-install-service --force`、doctor 副本/staleness 告警。
 - 改三条线的结构或入口：同步 `docs/libtv-technical-architecture.svg` 标签（源数据在
   `.archify/architecture-libtv-technical-20261228-232315/candidate.json`）。
 - `docs/LibTV-GUIDE.html` 是生成物，**别手改**；源是 `.archify/explainer-libtv-human-guide-20261228-234927/candidate.archify.md`，

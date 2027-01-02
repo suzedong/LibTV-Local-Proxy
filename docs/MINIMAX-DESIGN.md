@@ -1,9 +1,10 @@
 # MiniMax Design（第三条线）设计与运维
 
-> 日期：2026-12-28（12-31 文档治理） · 状态：L1 反代与 L2 安装链已落地，LaunchAgent
-> `com.libtv.design-proxy` 常驻；画布图片提交与 direct T2V 均已到达 `/prompt` 并物化产物。
-> 旧画布卡片 `/run` 已定性为 4.0.25 上游 renderer 漏接 `openPlugin`，按 12-31 决策不打第三方
-> 补丁（WONTFIX-UPSTREAM）；模板采样覆盖见 §6
+> 日期：2026-12-28（12-31 文档治理；2027-01-02 Design 线收官） · 状态：**验收收官** —— L1 反代与 L2
+> 安装链落地、LaunchAgent `com.libtv.design-proxy` 常驻；采样覆盖图片（T2I/edit 回流复验）、视频
+> （标准/fal I2V·R2V）、音频（Music 3 文生音乐 + 人声歌词两条）；IR 2K 整类按 01-02 决策退出验收
+> （依赖 MiniMax 官方云端服务，代理不支持）。旧画布卡片 `/run` 已定性为 4.0.25 上游 renderer 漏接
+> `openPlugin`，按 12-31 决策不打第三方补丁（WONTFIX-UPSTREAM）；模板采样覆盖见 §6
 > 适用版本：MiniMax Design 4.0.24 / 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
 > 前置阅读：`MINIMAX-DESIGN-RESEARCH.md` §1（兼容调研与取证，本文不重复推导）；画布 `/run` 断链现场见同文 §2
 > 从 `LibTV-DESIGN.md` §8.7 拆出（12-28）。**本文只放判据与规格；Design 的逐次实测写
@@ -194,7 +195,9 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   `router-routes.json` 找回并经 history 补证（同一次 task 的两个 attempt 各复现一遍，两次都拿到远端
   success）。现已让断开分支与正常路径共用 `_note_prompt_submission()`，此时也会落 submit、保留
   GEN_ACTIVE 并启动探针，`client.disconnected.data` 带 `prompt_id/sig`；回归测试模拟 `_send_response`
-  抛 BrokenPipe，并已随 `design-install-service` 部署到常驻 service（真实断管未复验，只由回归覆盖）。
+  抛 BrokenPipe，并已随 `design-install-service` 部署到常驻 service。01-02 收官前补了真跑对照：
+  Music 3 首跑（`6840623f-…`）走正常路径，`prompt.submitted` 在响应之后落账、探针随即建立，全程无
+  `client.disconnected` —— **正常路径已真跑实证；断管分支本身仍只有回归覆盖**。
   这只修观察链：不解决素材补传耗时、gateway 60 s 超时或画布不回流，也不会补上事故当时缺的 submit 行。
   素材暂存另有两处改动（2026-12-31，已随 `design-install-service --force` 部署）：HEAD/上传的 300 s
   单步超时换成 `MEDIA_STAGE_TIMEOUT=45` s 的**整段**预算（HEAD 与每次上传只取剩余预算，不是每步各 45 s，
@@ -309,7 +312,8 @@ H3 视频派生替换 subgraph 中唯一的 UNET/CLIP loader：BF16 fl2va/ref2va
 本实现拥有的 28 个 template 映射并保留工作流文件；已有同路径异内容文件、未知官方图哈希或
 映射到其他 local id 时拒绝覆盖。IR 2K 图还保留官方 `MinimaxH3PromptExpandNode` /
 `MinimaxH3VideoEnhancementNode`；`status-all` 的 `ready` 只判桌面安装与模型依赖，不判这些远端
-class 是否存在，实际阻塞证据见 §6。
+class 是否存在。01-02 决策：这两类节点依赖 MiniMax 官方云端服务，代理不支持，**IR 2K 整类退出
+验收范围**（提示口径与实际阻塞证据见 §6）。
 
 ---
 
@@ -335,10 +339,11 @@ python3 ctl.py design-status --json       # 18188、服务副本漂移、bundle 
 python3 ctl.py design-models status-all   # 28 个官方变体的哈希、安装、selectable、ready
 ```
 
-最近一次完整核对为 2026-12-29：28/28 mapped、mappingValid、graphMatches、installed、selectable、ready，
-桌面预检 `configured=True missing=0`；12-29 晚四个 BF16 权重补齐后，三台远端按安装图口径也是 28/28 齐全。
+最近一次完整核对为 2027-01-02：28/28 mapped、mappingValid、graphMatches、installed、selectable、ready，
+桌面预检 `configured=True missing=0`；远端权重按安装图口径 28/28 齐全（12-29 补齐 4 个 BF16 后未再漂移）。
 服务自 12-29 起由 LaunchAgent `com.libtv.design-proxy` 常驻，进程与交接细节见 RESEARCH §2。
 `ready` 只证明安装与桌面依赖齐全，**不证明该图已完成采样**；远端权重齐全也不等于本地预检通过。
+收官后 `status-all` 仍是升级/漂移判据（bundle 三元组、pins），但不再作为采样进度依据——采样边界以 §6 为准。
 
 **注册表口径（4.0.25 复检）**：`hub/backend-bundle.json` 与 4.0.24 基线一致；客户端缓存
 `~/.hub/plugin-data/comfyui/local-models-config-cache-v3.json` 当时为 29 条 = 28 个官方变体 +
@@ -368,23 +373,25 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 | 12-31 图像/视频真跑 | 验证 WS 旁路、独立探针与四段观察链；三次台账均无 `finish`，③ 仍走首个 `/view` 回退 | 不扩大上述模板采样矩阵 |
 | 12-31 旧卡片 `/run` 复核 | 已确证断在 Design 4.0.25 renderer：gateway 发 `openPlugin/pluginOpenRequest` 并等 90 s ack，但 renderer 未消费 `openPlugin`；与 18188 反代无关。决定不改第三方，状态 WONTFIX-UPSTREAM | 不能宣称 `/run` 已修复；也不能把它等同于聊天/internal 入口或普通模板提交 |
 | 12-31 完整可测矩阵 | BF16 turbo T2I、标准 I2V/R2V、fal T2V/I2V/R2V、图片＋视频混合均真实 success，并核对 history 的实际 loader/LoRA/素材、store 校验和与 assets；排队取消、运行态取消及真实 `provider_running` 取消均到 `cancelled`。queue 单上游失败整体 502 由合成回归与隔离 closed-port 黑盒验证覆盖，逐项 task/pid 见 RESEARCH §2 | fal 卡片名里的 BF16 不代表实际 UNET 是 BF16；修复前的首跑误判与 queue epoch 后 I2V/R2V 全新首跑的单次通过见下；未采样模板仍不能外推 |
-| 12-31 IR 2K T2V 首跑 | 唯一一次真实提交在 8002 `POST /prompt` 400：缺 `MinimaxH3PromptExpandNode`（`105:119`），无 prompt_id、未入队、无产物；三台也都没有 `MinimaxH3VideoEnhancementNode` | 只证明 int8 T2V 被远端节点能力阻断，不代表 IR 2K 成功；其余五个 IR 2K 变体未提交，静态同含两类节点不等于各自已真跑 |
+| 12-31 IR 2K T2V 首跑 | 唯一一次真实提交在 8002 `POST /prompt` 400：缺 `MinimaxH3PromptExpandNode`（`105:119`），无 prompt_id、未入队、无产物；三台也都没有 `MinimaxH3VideoEnhancementNode`。**01-02 决策：整类退出验收范围**——两节点依赖 MiniMax 官方云端服务，代理不支持，不再重复提交复测；提示口径见「仍未验证」节 | 只证明 int8 T2V 被远端节点能力阻断；其余五个 IR 2K 变体未提交（静态同含两类节点），按决策也不再采样 |
 | 12-31 H3 图片编辑首跑 | `tsk_d6bbd21921d5` 的素材补传超过 gateway 60 s，gateway 对两个 attempt 都先判 `PROVIDER_OUTCOME_UNKNOWN`；代理随后仍分别提交到 8001（`9976f004…` → `Local H3_00035_.png`）和 8000（`94747342…` → `Local H3_00036_.png`），两次远端 success、都是 2048×2048，经 18188 `/view` 哈希一致。项目里 `深蓝围巾编辑结果.png` 与 8000 那次输出字节相同，但 `source="import"`、`task_id=null`（人工导入），task 仍 `failed`、预留版本无 `resource_versions` 行、画布成员未接收 | 只证明该图的远端执行与代理亲和下载成功，**不证明 gateway 任务或画布物化成功**；旧副本两次都因响应断管漏掉 submit 台账/自动探针（记账修复已部署，真实断管未复验），不能把 gateway timeout 当成确定未入队 |
 | 01-02 H3 图片编辑画布回流复验 | `tsk_745fd0215479`（capability `generate_image:local:minimax-h3-image-edit`）：素材 staging 仅 ~1 s（media.begin→staged），compile 24 s，submit.end → computed → collect，产物物化且画布接收（`深灰背景结果.png`）；同轮 `tsk_c1ef21554975` 亦 succeeded。此前两次「素材补传超 60 s」未再现 | 只覆盖该工作流在该项目的回流一次成功；不证明旧 gateway timeout 根因已消除（当时是否记账断管仍未复验），其余 edit 变体仍未采样 |
-| 01-02 Music 3 音频（28 变体里最后一个整类未测） | 自然语言入口（agent 自选模板）→ compile → `POST /prompt` 200（`6840623f-…`，走 8001）→ 探针 `remote.status` queue 1→0 → `/view` 200 带 prompt_id，全程 ~111 s；GUI「生成音乐/处理媒体」双完成，产物 29.99 s 无人声钢琴曲（Music 3 原始 24.4 s 调速到 30 s）落当前项目。附带修掉 `/queue` fanout 染色误报（§2）。gateway 侧 `tsk_8add80d304d8`（capability `generate_music:local:minimax-music3-fp16`）完整轨迹：submit.end → comfy.query.failed（即 /queue fanout 那次）→ computed → collect.begin/end，画布回流成立 | 音频整类已达闭环，但只有文生音乐一条样本；歌词/人声分支、超长时长与音频编辑未采样；不能外推到全部音频模板行为 |
+| 01-02 Music 3 人声+歌词分支 | 同会话追加「女声流行短歌，带歌词『夏天的风，吹过海边』」→ `tsk_a442c1f6ad38` / prompt `0459df92-…` 走 **8000**（同 sig `c8c7a053de7ad657`），compile ~6 s（热缓存），提交 → queue 1→0 → `/view` 200 仅 **~31 s**；四段判据 OK（d2 6.3 s / d3 29.3 s / d4 1.3 s）；GUI《夏天的风·女声流行短歌》~20 s、含核心歌词落画布「音乐 2」 | 人声分支一条样本；不能外推长时长、多段歌词或音频编辑行为 |
+| 01-02 Music 3 音频（28 变体里最后一个整类未测） | 自然语言入口（agent 自选模板）→ compile → `POST /prompt` 200（`6840623f-…`，走 8001）→ 探针 `remote.status` queue 1→0 → `/view` 200 带 prompt_id，全程 ~111 s；GUI「生成音乐/处理媒体」双完成，产物 29.99 s 无人声钢琴曲（Music 3 原始 24.4 s 调速到 30 s）落当前项目。附带修掉 `/queue` fanout 染色误报（§2）。gateway 侧 `tsk_8add80d304d8`（capability `generate_music:local:minimax-music3-fp16`）完整轨迹：submit.end → comfy.query.failed（即 /queue fanout 那次）→ computed → collect.begin/end，画布回流成立。**01-02 收官口径：本表即验收边界**——已采样类别按行内结论收口，未列出的变体/分支是同类外推、不再逐模板补采样（IR 2K 按决策退出除外，见上） | 音频整类已达闭环（文生音乐 + 人声歌词两条），超长时长与音频编辑未采样；不能外推到全部音频模板行为 |
 
 **仍未验证 / 不再作为我方修复项**：
 
 - 旧画布卡片 `/run` → workflow `/run` → gateway ack 是**上游 4.0.25 协议断链**，已按用户决策明确
   不 patch 第三方；它不是我方 proxy 的待修项，也不表示「所有画布提交都到不了 `/prompt`」。
   证据与升级后的复查方法见 RESEARCH §2 末节。
-- IR 2K 已不再只是“未采样”：12-31 int8 T2V 真实首跑被远端缺失的官方扩写/增强节点挡在
-  `/prompt`，其余五张 IR 2K 图静态含同类节点但未提交。远端提供这些节点及其服务依赖前，
-  六变体没有完整 IR 2K 可执行性保证；绕过它们只能算本地直出降级，不能记成 IR 2K 验收。
+- IR 2K：**按决策整类退出验收范围（01-02）**。12-31 int8 T2V 真实首跑被远端缺失的官方扩写/增强节点
+  挡在 `/prompt`（400 `missing_node_type`，台账见 RESEARCH §2），其余五图静态含同类节点；两节点明确
+  依赖 MiniMax 官方云端服务，代理线**不支持**——不改写绕过、不做本地直出降级冒充 IR 2K，也不再
+  重复提交复测。对用户的提示口径：「IR 2K 依赖 MiniMax 官方云端服务，本代理不支持，非故障」。
   H3 图片编辑在 01-02 复验中已取得远端成功 + 画布回流（`tsk_745fd0215479`，素材 staging
   仅 ~1 s；此前两次超 60 s 的「provider timeout 而远端照跑」形状未再现，但根因未证伪）。
-  音频已有 01-02 文生音乐一条闭环（见 §6 Music 3 行），其余图片 edit、
-  歌词/人声分支与其余未选变体仍待逐模板采样；
+  音频已有 01-02 文生音乐 + 人声歌词两条闭环（见 §6 Music 3 两行）；收官后其余图片 edit、
+  超长时长与未列变体按同类外推处理，不再逐模板补采样；
   多编辑器/多 client 的状态一致性也不在当前承诺内。本地 `ready` 与远端权重齐全不能代替真跑，
   也不能证明远端存在模板所需的全部自定义节点。
 - fal I2V/R2V 在修复前的首次提交均 `/prompt` 200、远端继续执行，却被 gateway 以 “no longer has
@@ -435,10 +442,14 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 - 官方脚本与真 app/gateway：Design 4.0.24 画布与已有素材预览正常；28 个模板的当前安装、
   `ready` 和桌面依赖状态见 §5，不在此重复。
 
-**缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
+**缺口**：以 §6 的验证矩阵为准（**01-02 收官：本表即验收边界**——已采样类别按行内结论收口，未列出的
+变体/分支按同类外推处理、不再逐模板补采样）。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
 都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6）。
-IR 2K 的 int8 T2V 已实证被远端缺失的官方扩写/增强节点阻断，其余五个变体未采样；H3 图片编辑
-12-31 只取得远端成功、未取得画布回流（01-02 复验回流已成立，见 §6），其余图片 edit 与其余模板仍待采样（音频已有 01-02 文生音乐一条闭环）。fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
+**IR 2K 整类按决策退出验收范围（01-02）**：扩写/增强两节点明确依赖 MiniMax 官方云端服务，
+代理线不支持——不改写工作流绕过、不做本地直出降级冒充 IR 2K，后续也不再重复提交或复测该六变体
+（int8 T2V 的 400 `missing_node_type` 实证与其余五图的静态同构见 §6/RESEARCH）；
+用户侧提示口径 = 「IR 2K 依赖 MiniMax 官方云端服务，本代理不支持，非故障」。H3 图片编辑
+12-31 只取得远端成功、未取得画布回流（01-02 复验回流已成立，见 §6），其余图片 edit 与其余模板按同类外推。fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
 但 WS `finish` 缺帧等观察层边界仍按 §2 保留，未扩成全模板或所有时序的保证。
 
 ---
