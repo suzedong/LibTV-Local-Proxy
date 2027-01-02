@@ -1117,6 +1117,9 @@ sidecar / 非环境变量的生产形态打开 `AUTO_LINK`，使 `cluster()` 运
   指向健康实例，默认 8000 失联时 guardian 的 keep-alive `/system_stats` 会 502）。
 - 门禁：`python3 ctl.py build`（含 build.sh 内 10 个测试，同健康实例环境）、`install-service --force`、
   `design-install-service --force`、`upstream sync-background` 全绿；`doctor` 我方全绿。
-- 现场外部故障：`121.17.49.99:8000` 两条链路均 TCP timeout（8001/8002 正常）；`10.203.3.52` 全口未连 VPN
-  不可达；`8002` 显存 0.2/24 GB。自动回退解决的是**整条物理链路断开**，单个实例在两条链路上都 DOWN 时
+- 现场外部故障与根因：`121.17.49.99:8000` 两条链路均 TCP timeout（8001/8002 正常）；`10.203.3.52` 全口未连 VPN
+  不可达；`8002` 显存 0.2/24 GB。用户后揭晓 8000 的根因：**那台宿主机此前中过「挖矿程序」，8000 实例因此不可用**
+  —— 这是实例级故障而非链路问题。自动回退解决的是**整条物理链路断开**，单个实例在两条链路上都 DOWN 时
   不能凭空换实例；此时 `background` 已由 `sync-background` 改指可达的 `121.17.49.99:8001`。
+  恢复 8000 需在远端宿主机清理挖矿残留进程/自启项并重新拉起该实例（按硬规则我方不碰 `launch_comfyui`/
+  `stop_comfyui`）；两个 IP 都是无认证 ComfyUI 入口，建议在远端顺手查 crontab / systemd / 异常进程与端口占用。
