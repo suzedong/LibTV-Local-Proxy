@@ -274,6 +274,12 @@ LibTV 的五段（`LibTV-DESIGN.md` §8.6.1）在第三条线上不能用：Desi
   不再混进 `upstream.error`。混在一起会把一次完全成功的生成染成 ERR（12-31 那次 11 条就是）。
   回归 = `tests/test_design_proxy.py::test_client_abort_on_view_is_not_an_upstream_error`
   （上游慢慢灌 + 客户端 RST；一次性写完会撞进内核收发缓存，测不到取消那条路径）。
+- 同理，`GET /queue` 的三实例 fanout **不是生成链路的一环**：它是 gateway 的聚合活性检查
+  （每 ~2.5 s 一次），任一台抖动超时就记一条 `upstream.error{path:"/queue"}`——data 无
+  `upstream`/`prompt_id` 字段（实例名只在 err 字符串里），且整体返回 502。01-02 真跑实测
+  把走 8001 的成功 Music 3 生成染成 ERR。观察层对它**不归任何一次提交**；
+  回归 = `tests/test_ctl_observability.py::test_design_queue_fanout_error_never_stains_a_generation`
+  （同测试里带 upstream 的生成链路 `upstream.error` 仍照旧归属，防规则扩大化）。
 - 没有 `/prompt`/`upload` 时仍可能有 gateway 编译前任务，两种「没有 attempt」必须分开：前者显示 ② 的
   gateway 进度或失败，后者才说「没有正在跟的这次」。四态、编译前例外、同卡并发切换与旧任务右边界由
   合成事件覆盖（`test_design_stage_covers_the_four_states`、
@@ -364,6 +370,8 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 | 12-31 完整可测矩阵 | BF16 turbo T2I、标准 I2V/R2V、fal T2V/I2V/R2V、图片＋视频混合均真实 success，并核对 history 的实际 loader/LoRA/素材、store 校验和与 assets；排队取消、运行态取消及真实 `provider_running` 取消均到 `cancelled`。queue 单上游失败整体 502 由合成回归与隔离 closed-port 黑盒验证覆盖，逐项 task/pid 见 RESEARCH §2 | fal 卡片名里的 BF16 不代表实际 UNET 是 BF16；修复前的首跑误判与 queue epoch 后 I2V/R2V 全新首跑的单次通过见下；未采样模板仍不能外推 |
 | 12-31 IR 2K T2V 首跑 | 唯一一次真实提交在 8002 `POST /prompt` 400：缺 `MinimaxH3PromptExpandNode`（`105:119`），无 prompt_id、未入队、无产物；三台也都没有 `MinimaxH3VideoEnhancementNode` | 只证明 int8 T2V 被远端节点能力阻断，不代表 IR 2K 成功；其余五个 IR 2K 变体未提交，静态同含两类节点不等于各自已真跑 |
 | 12-31 H3 图片编辑首跑 | `tsk_d6bbd21921d5` 的素材补传超过 gateway 60 s，gateway 对两个 attempt 都先判 `PROVIDER_OUTCOME_UNKNOWN`；代理随后仍分别提交到 8001（`9976f004…` → `Local H3_00035_.png`）和 8000（`94747342…` → `Local H3_00036_.png`），两次远端 success、都是 2048×2048，经 18188 `/view` 哈希一致。项目里 `深蓝围巾编辑结果.png` 与 8000 那次输出字节相同，但 `source="import"`、`task_id=null`（人工导入），task 仍 `failed`、预留版本无 `resource_versions` 行、画布成员未接收 | 只证明该图的远端执行与代理亲和下载成功，**不证明 gateway 任务或画布物化成功**；旧副本两次都因响应断管漏掉 submit 台账/自动探针（记账修复已部署，真实断管未复验），不能把 gateway timeout 当成确定未入队 |
+| 01-02 H3 图片编辑画布回流复验 | `tsk_745fd0215479`（capability `generate_image:local:minimax-h3-image-edit`）：素材 staging 仅 ~1 s（media.begin→staged），compile 24 s，submit.end → computed → collect，产物物化且画布接收（`深灰背景结果.png`）；同轮 `tsk_c1ef21554975` 亦 succeeded。此前两次「素材补传超 60 s」未再现 | 只覆盖该工作流在该项目的回流一次成功；不证明旧 gateway timeout 根因已消除（当时是否记账断管仍未复验），其余 edit 变体仍未采样 |
+| 01-02 Music 3 音频（28 变体里最后一个整类未测） | 自然语言入口（agent 自选模板）→ compile → `POST /prompt` 200（`6840623f-…`，走 8001）→ 探针 `remote.status` queue 1→0 → `/view` 200 带 prompt_id，全程 ~111 s；GUI「生成音乐/处理媒体」双完成，产物 29.99 s 无人声钢琴曲（Music 3 原始 24.4 s 调速到 30 s）落当前项目。附带修掉 `/queue` fanout 染色误报（§2）。gateway 侧 `tsk_8add80d304d8`（capability `generate_music:local:minimax-music3-fp16`）完整轨迹：submit.end → comfy.query.failed（即 /queue fanout 那次）→ computed → collect.begin/end，画布回流成立 | 音频整类已达闭环，但只有文生音乐一条样本；歌词/人声分支、超长时长与音频编辑未采样；不能外推到全部音频模板行为 |
 
 **仍未验证 / 不再作为我方修复项**：
 
@@ -373,10 +381,10 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 - IR 2K 已不再只是“未采样”：12-31 int8 T2V 真实首跑被远端缺失的官方扩写/增强节点挡在
   `/prompt`，其余五张 IR 2K 图静态含同类节点但未提交。远端提供这些节点及其服务依赖前，
   六变体没有完整 IR 2K 可执行性保证；绕过它们只能算本地直出降级，不能记成 IR 2K 验收。
-  H3 图片编辑已有两次远端成功样本，但素材补传两次都超过 gateway 60 s（187.9 s / ≈288 s，
-  与 fal 那类「provider timeout 而远端照跑」同一形状），gateway 判失败后画布仍未物化，
-  不能记为端到端通过；该暂存耗时只观测、未插桩分段，也未修；
-  其余图片 edit、本轮未选的音频/图片/视频变体与 28 模板其余组合仍未逐模板采样；
+  H3 图片编辑在 01-02 复验中已取得远端成功 + 画布回流（`tsk_745fd0215479`，素材 staging
+  仅 ~1 s；此前两次超 60 s 的「provider timeout 而远端照跑」形状未再现，但根因未证伪）。
+  音频已有 01-02 文生音乐一条闭环（见 §6 Music 3 行），其余图片 edit、
+  歌词/人声分支与其余未选变体仍待逐模板采样；
   多编辑器/多 client 的状态一致性也不在当前承诺内。本地 `ready` 与远端权重齐全不能代替真跑，
   也不能证明远端存在模板所需的全部自定义节点。
 - fal I2V/R2V 在修复前的首次提交均 `/prompt` 200、远端继续执行，却被 gateway 以 “no longer has
@@ -430,7 +438,7 @@ Mac 本地 `<data-dir>/h3-preflight-models/`（如 `loras/`）。只把文件放
 **缺口**：以 §6 的验证矩阵为准。核心边界是 —— 本地 `ready`、远端权重齐全、`/object_info` 可见，
 都不能代替逐图真跑；旧画布卡片 `/run` 的 ack 链是已定性的上游缺陷且决定不修（见 §6）。
 IR 2K 的 int8 T2V 已实证被远端缺失的官方扩写/增强节点阻断，其余五个变体未采样；H3 图片编辑
-只取得远端成功、未取得画布回流，其余图片 edit 与其余模板仍待采样。fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
+12-31 只取得远端成功、未取得画布回流（01-02 复验回流已成立，见 §6），其余图片 edit 与其余模板仍待采样（音频已有 01-02 文生音乐一条闭环）。fal queue epoch 误判已有 I2V/R2V 各一次真实首跑复验，
 但 WS `finish` 缺帧等观察层边界仍按 §2 保留，未扩成全模板或所有时序的保证。
 
 ---

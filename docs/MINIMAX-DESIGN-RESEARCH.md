@@ -1620,3 +1620,31 @@ gateway 日志解析口径同上一节（外层 JSON 的 `msg` 内嵌 diagnostic
 **结论**：热缓存端到端收益只在「compile 路由到与缓存同实例」时兑现，而 Router 按负载挑实例，
 e2e 命中不可控；验证命中要走同实例亲和键重放（上表 20/20 hit 已证）。两轮冷 compile 24.0 s（8001）vs 31.4 s（8000），
 差距来自远端负载/链路而非缓存。
+
+### 2027-01-02（第二次）：Music 3 文生音乐首跑 —— 音频整类闭环，顺带揪出 `/queue` fanout 染色误报
+
+Design 验收采样：28 变体里音频是最后一个整类未测的类别。真机 GUI 走**自然语言入口**（新对话面板输入
+「用 Music 3 生成一段 30 秒的轻快钢琴曲，不要人声」，agent 自选模板，无需手选工作流）。
+
+| 阶段 (UTC) | 时间 | 结果 |
+| --- | --- | --- |
+| gateway `provider.submit.begin` | 23:57:37.953 | `tsk_8add80d304d8`，capability `generate_music:local:minimax-music3-fp16` |
+| `comfy.compile.begin` → `comfy.prompt` | 23:57:39 → 23:57:49 | compile ~11 s；嵌入 ComfyUI 前端整包加载（`/api/features`、extensions/*.js）即此段 |
+| `prompt.submitted` / `POST /prompt` 200 | 23:57:50 | prompt `6840623f-…`，sig `c8c7a053de7ad657`，12 nodes，走 **8001**；记账在响应之后（§2 规则正常） |
+| 探针活性 | 23:57:50 → 23:59:39 | `remote.status` queue_remaining 1→0（无 `finish` 帧，靠 gateway `computed` 收 ③） |
+| `GET /view` 200（带 prompt_id） | 23:59:41 | 全程 ~111 s；gateway `provider.collect.end` 23:59:41.440 |
+| GUI 确认 | — | 「生成音乐（已完成）」+「处理媒体（已完成）」，《30秒轻快钢琴曲》：29.99 s、轻快钢琴独奏、无人声（Music 3 原始 24.4 s，agent 调速至 30 s），本轮产物 [2] 落当前项目 |
+
+**观察层误报（本轮唯一修复项）**：四段判据把这次成功生成染成 ERR——23:58:22 一条
+`upstream.error {"path":"/queue","err":"121.17.49.99:8000: timeout: timed out"}`。根因：gateway 每
+~2.5 s 打 `GET /queue` 做聚合活性检查，design_proxy fanout 并发查三台（`QUEUE_FETCH_TIMEOUT=10`），
+8000 抖动超时 → 记事件（data 无 `upstream`/`prompt_id`，实例名只在 err 字符串）且整体 502
+（gateway 侧对应 `comfy.query.failed`）。ctl 的 `fail_mine`：upstream 过滤因字段缺失跳过、
+距提交 32 s < `DSEG_LIVE=180` → 收下，`fails` 非空优先于 ④「产物已回传」。全日志仅 2 条
+`upstream.error`，该条与本次生成（8001）无链路关系。修复 = ctl fail_mine 对
+`msg==upstream.error && path==/queue` 一律不归（它是健康检查不是生成链路证据；带 upstream 字段的
+同 msg 错误照旧归属）；回归 = `test_design_queue_fanout_error_never_stains_a_generation`。
+design_proxy 不动（用户决策：只修 ctl 归属）。
+
+**边界**：只有文生音乐一条样本；歌词/人声分支、超长时长、音频编辑未采样。GUI 的「自动」档位由 agent
+自选模板，不能据此断言所有模板都能从自然语言入口直达。

@@ -3173,6 +3173,11 @@ def design_stage_state(s: dict, _entry=_AUTO_ENTRY, _idx: dict | None = None) ->
             # 离这次提交已超过 DSEG_LIVE 就归不到这次，别把别人的失败挂到早已收线的旧任务上。
             if not d.get("upstream") and t - att["after"] > DSEG_LIVE:
                 return False
+            # GET /queue 是 gateway 的多实例聚合活性检查，不是生成链路的一环：
+            # fanout 里某一台抖动超时就记一条无 upstream/prompt_id 的 upstream.error（01-02
+            # 实测把走 8001 的成功生成染成 ERR）。它不属于任何一次提交，一律不归。
+            if e.get("msg") == "upstream.error" and dpath(e) == "/queue":
+                return False
             # 重叠期间的 upstream.error / 无 id /view 错误无法辨认属于哪一路；宁可不报，也不串任务。
             if (entry or {}).get("views_ambiguous") and t >= att["after"]:
                 return False

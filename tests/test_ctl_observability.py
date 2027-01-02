@@ -1577,6 +1577,39 @@ def test_design_older_task_stops_before_the_next_prompt():
     assert new["level"] == ctl.ERR and "late B failure" in new["why"]
 
 
+def test_design_queue_fanout_error_never_stains_a_generation():
+    """GET /queue 是 gateway 的多实例聚合活性检查，不是生成链路的一环：fanout 里某一台
+    抖动超时就记一条无 upstream/prompt_id 的 upstream.error（01-02 真跑实测，走 8001 的
+    Music 3 全程成功却被它染成 ERR）。它不属于任何一次提交，一律不归；
+    带 upstream 的生成链路 upstream.error 仍照旧归属（同一测试里对照）。"""
+    now = time.time()
+    pid = "pid-music3-ok"
+    evs = [
+        _dreq("POST", "/prompt", 200, now - 120, extra={"prompt_id": pid, "sig": "sig-m3"}),
+        _dreq("GET", f"/history/{pid}", 200, now - 115),
+        # 真跑现场：提交后 32 s，gateway 每 ~2.5 s 打 /queue，8000 抖动 10 s 超时
+        {"src": "design", "msg": "upstream.error", "lvl": "error", "_t": now - 88,
+         "data": {"path": "/queue", "err": "121.17.49.99:8000: timeout: timed out"}},
+        _dreq("GET", "/view?filename=m3.wav&subfolder=&type=output", 200, now - 9,
+              extra={"prompt_id": pid, "durationMs": 926}),
+        # 对照：带 upstream 的同 msg 错误仍是生成链路证据，必须归到这次
+        {"src": "design", "msg": "upstream.error", "lvl": "error", "_t": now - 8,
+         "data": {"path": "/view", "err": "connection reset", "upstream": DES_UP}},
+    ]
+    st = ctl.design_stage_state(_design_screen(evs, now))
+    assert st["prompt_id"] == pid and st["views"] == 1
+    assert not [e for e in st["fails"] if (e.get("data") or {}).get("path") == "/queue"], \
+        "/queue fanout 的 upstream.error 被归到了这次"
+    assert st["level"] == ctl.ERR and "connection reset" in st["why"], st["why"]
+
+    # 同一条 /queue 错误出现在任务窗口外也一样不归；去掉对照错误后就是干净的 OK
+    # （/view 距今 < DSEG_LIVE → live 分支说「仍在轮询」，也是 OK）
+    st_ok = ctl.design_stage_state(
+        _design_screen([e for e in evs if e.get("msg") != "upstream.error"], now))
+    assert st_ok["level"] == ctl.OK and "已回传" in st_ok["why"], st_ok["why"]
+    assert not [e for e in st_ok["fails"] if (e.get("data") or {}).get("path") == "/queue"]
+
+
 def test_render_design_view_shows_four_stages():
     """Design 那一屏的主角换成四段（不是 LibTV 五段），反代明细退到明细页（d）。"""
     now = time.time()
