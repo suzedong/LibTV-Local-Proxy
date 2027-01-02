@@ -905,6 +905,18 @@ def fmt_event(e: dict, width: int = 150) -> str:
     return head + cut(data, max(0, width - cells(head)))
 
 
+def _tail_match(e: dict, args) -> bool:
+    """初始批次与 --follow 共用同一套过滤，别让后续行绕过 --scope/--grep/--attempt。"""
+    if args.scope and args.scope not in f"{e.get('scope','')} {e.get('msg','')}":
+        return False
+    if args.level and LVL_ORDER.get(str(e.get("lvl")), 1) < LVL_ORDER[args.level]:
+        return False
+    for needle in (args.grep, args.attempt):
+        if needle and needle.lower() not in json.dumps(e, ensure_ascii=False).lower():
+            return False
+    return True
+
+
 def do_tail(args) -> int:
     srcs = sources([w for w in re.split(r"[,\s]+", args.src) if w])
     for name, files in srcs.items():
@@ -912,13 +924,7 @@ def do_tail(args) -> int:
             print(f"ℹ️  没有 {name} 事件流（{source_glob(name)}），它可能从没起过",
                   file=sys.stderr)
     evs = parse_events([f for fs in srcs.values() for f in fs], since_iso(args.since))
-    if args.scope:
-        evs = [e for e in evs if args.scope in f"{e.get('scope','')} {e.get('msg','')}"]
-    if args.level:
-        evs = [e for e in evs if LVL_ORDER.get(str(e.get("lvl")), 1) >= LVL_ORDER[args.level]]
-    for needle in (args.grep, args.attempt):
-        if needle:
-            evs = [e for e in evs if needle.lower() in json.dumps(e, ensure_ascii=False).lower()]
+    evs = [e for e in evs if _tail_match(e, args)]
     if args.max:
         evs = evs[-args.max:]
     if args.json:
@@ -957,7 +963,7 @@ def do_tail(args) -> int:
                             e = json.loads(line)
                         except ValueError:
                             continue
-                        if args.level and LVL_ORDER.get(str(e.get("lvl")), 1) < LVL_ORDER[args.level]:
+                        if not _tail_match(e, args):
                             continue
                         print(fmt_event(e))
     except KeyboardInterrupt:
@@ -1070,13 +1076,30 @@ def do_explain(args) -> int:
 
     px = by.get("listen", [])
     conns = by.get("connection.closed", [])
-    if not px:
-        f(WARN, "通路 2 转发器没起（comfy-cli 的 models 族必失败）", f"查 {srcs['proxy'] or '（无 h3-proxy.log）'}",
-          "python3 ctl.py up（proxy.py --multi）")
+    # listen 只在 proxy 启动时发一次，超出 --since 窗口就没了；按端口现判活跃，
+    # 否则常驻几小时的 proxy 会被误报「通路 2 转发器没起」。
+    live = [p for p in LISTEN_PORTS if port_open(p)]
+    if len(live) == len(LISTEN_PORTS):
+        f(OK, f"proxy 监听 {len(live)} 个端口（现判），窗口内转发 {len(conns)} 条连接",
+          fmt_event(conns[-1]) if conns else fmt_event(px[-1]) if px else
+          "127.0.0.1:" + ",".join(map(str, live)))
     else:
-        f(OK, f"proxy 监听 {len(px)} 个端口，窗口内转发 {len(conns)} 条连接", fmt_event(conns[-1]) if conns else fmt_event(px[-1]))
-    if by.get("upstream.unreachable"):
-        f(ERR, "proxy → 远端不通", fmt_event(by["upstream.unreachable"][-1]))
+        f(WARN, f"proxy 只监听 {live}（缺 {sorted(set(LISTEN_PORTS) - set(live))}）",
+          fmt_event(px[-1]) if px else f"查 {srcs['proxy'] or '（无 h3-proxy.log）'}",
+          "python3 ctl.py up（proxy.py --multi）")
+    bad = by.get("upstream.unreachable") or []
+    if bad:
+        # 单次历史超时不等于现在还断：按当前三口可达性分级，别把旧Err当现场故障
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            ups = list(ex.map(lambda hp: system_stats(hp[0], hp[1], timeout=4.0), upstream_cluster()))
+        dead = [f"{u['host']}:{u['port']}" for u in ups if not u["up"]]
+        last = bad[-1]
+        if dead:
+            f(ERR, "proxy → 远端不通", fmt_event(last),
+              f"当前不可达：{', '.join(dead)}")
+        else:
+            f(WARN, f"窗口内 {len(bad)} 次 proxy → 远端超时，当前三口均可达（历史瞬时抖动）",
+              fmt_event(last))
 
     for name in ("shim", "proxy"):
         hb = [e for e in by.get("heartbeat", []) if e.get("src") == name]
@@ -5095,7 +5118,10 @@ def do_design_install_service(args) -> int:
         for cmd, why in extras:
             plan.append({"cmd": cmd, "why": why})
         return run_plan(plan, True, args.json)
-    run_plan(plan, False)
+    rc = run_plan(plan, False)
+    if rc:
+        print(f"❌ 前置清理失败（exit {rc}），未改写 plist", file=sys.stderr)
+        return rc
     for cmd, why in extras[:2]:
         print(f"[→] {cmd}")
         print(f"     ↳ {why}")
@@ -5927,7 +5953,10 @@ def do_install_service(args) -> int:
         for cmd, why in extras:
             plan.append({"cmd": cmd, "why": why})
         return run_plan(plan, True, args.json)
-    run_plan(plan, False)
+    rc = run_plan(plan, False)
+    if rc:
+        print(f"❌ 前置清理失败（exit {rc}），未改写 plist", file=sys.stderr)
+        return rc
     for cmd, why in extras[:2]:
         print(f"[→] {cmd}")
         print(f"     ↳ {why}")

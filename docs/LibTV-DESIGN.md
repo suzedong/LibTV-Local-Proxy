@@ -2,7 +2,7 @@
 
 > 日期：2026-12-28（2026-12-31 文档治理） · 状态：已实现链路的 as-built 规格 + 下一阶段演进设计
 > 前置阅读：`LibTV-RESEARCH.md`（调研与逆向过程记录，本文不重复推导过程，只给结论、契约和取舍）
-> 适用版本：LibTV 1.1.22（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002）
+> 适用版本：LibTV 1.1.23-1364（`com.liblib.libtvdesktop`；主进程锚点识别集兼容 1.1.23 / 1.1.22 / 1.1.21）/ 远端 ComfyUI 0.49.3 × 3（10.203.3.52:8000-8002，或 wan 档案 121.17.49.99:8000-8002）
 
 ---
 
@@ -586,7 +586,7 @@ python3 patch/verify_patch.py --record    # 升级后把新版本已知good 状�
 流水线实测跑通（2026-12-28），并暴露两个只有跑一遍才会撞到的坑：
 
 1. **`extract` 需要同名 `.unpacked` 兄弟**：LibTV 的 asar 把 `main/sentry-native-stacktrace.node`（108 KB）
-   按 unpacked 约定放在 asar 外，`asar extract` 会去读 `app.asar.orig.unpacked/` → 缺符号链接就 `ENOENT` 中止。
+   按 unpacked 约定放在 asar 外，`asar extract` 会去读 `app.asar.orig.unpacked/` → 缺目录/符号链接就 `ENOENT` 中止。
 2. **`pack` 必须带 `--unpack "**/*.node"`**：否则原生模块被塞进 asar 内（产物大 108 KB，且 `.node`
    不能从 asar 里 `dlopen`，sentry 起不来）。带该参数后产物 41,976,044 B（= 原版 + 21 B）。
 3. **产物与运行副本仍有 329 B 差异**：`/tmp/LibTV-P.app` 的 `main/product-window-dependencies-Cp2XRkw1.js`
@@ -598,24 +598,25 @@ python3 patch/verify_patch.py --record    # 升级后把新版本已知good 状�
 手工分步（等价）：
 
 ```
-1) 原版备份：vendor/app.asar.orig（41,976,023 B，gitignore）
+1) 原版备份：vendor/app.asar.orig（41,952,234 B，1.1.23，gitignore）
 2) npx --yes @electron/asar extract vendor/app.asar.orig /tmp/libtv_asar
 3) python3 patch/verify_patch.py --dir /tmp/libtv_asar/main --only dir   # 先判漂移
 4) python3 patch/patch_asar.py            # 任一锚点 count!=1 立即 FAIL 退出
 5) npx --yes @electron/asar pack /tmp/libtv_asar build/app.asar.patched
-6) 运行副本必须放在 /private/tmp/LibTV-P.app
+6) 运行副本动态发现 /private/tmp/LibTV-<字母>.app（别硬编码副本名）
 ```
 
-⚠️ **当前实况（2026-12-29 校验）**：补丁存在于运行副本 `/private/tmp/LibTV-P.app`（1.1.22-1350，
-asar sha256 `233d769772a6040d…`）与仓库产物 `build/app.asar.patched`（同 sha）。
-`/Applications/LibTV.app` 已由更新器升到 1.1.22，其 asar 仍是**未打补丁**的原版
-（sha256 `c86f466a4eb0a8c3…`，与 `vendor/app.asar.orig` 一致，逐锚点 `PATCHABLE`）。
+⚠️ **当前实况（2027-01-02 校验）**：补丁存在于运行副本 `/private/tmp/LibTV-N.app`（1.1.23-1364，
+asar sha256 `53d77426e9e53bca…`）与仓库产物 `build/app.asar.patched`（同 sha）。
+`/Applications/LibTV.app` 已由更新器升到 1.1.23，其 asar 是**未打补丁**的原版
+（sha256 `f9c70bdd…`，与 `vendor/app.asar.orig` 一致，逐锚点 `PATCHABLE`）；旧 1.1.22 原版
+（`c86f466a…`）留档在 `vendor/app.asar.orig.1122.bak`。
 从「应用程序」里启动 LibTV = 回到原版 → 托管环境起不来（`runtime-start-timeout`）。
 `/tmp` 里的副本也可能被系统清理 → `--seed-bundle` 重建；若官方新版尚未装入 `/Applications`，
 可用 `build --orig NEW.asar --seed-from NEW.app` 从已校验的下载产物构建完整新副本。
 
 ⚠️ **仓库里不放 bundle**：原先的 `LibTV-patched/LibTV.app`（1.0 GB、且 app.asar 已被挪走 = 装不回去的残破副本）
-已于 2026-12-28 删除。bundle 只在 `/tmp/LibTV-P.app` 存在；即便保留，macOS「App 管理」TCC 也会让工作区内
+已于 2026-12-28 删除。bundle 只在 `/tmp/LibTV-<字母>.app` 存在；即便保留，macOS「App 管理」TCC 也会让工作区内
 的 `cp`/`touch` 一律 `Operation not permitted`（与沙箱开关无关）——这就是必须用 `/tmp` 副本运行的原因。
 补丁会破坏代码签名，Electron 实测仍能跑；自动更新可能覆盖（`app-update.yml`）→ §11.7。
 
@@ -1203,7 +1204,7 @@ history 触发的 `_fetch_view()` 不再 `resp.read()` 整份产物：按 1 MiB 
 
 LibTV 自动更新会覆盖补丁，comfy 远端升级会改 history 形状。
 
-1. ✅ `verify_patch.py`（取代原设想的 `verify_installation.sh`）：锚点复用 `patch_asar.PATCH_VARIANTS`（1.1.22 / 1.1.21）；
+1. ✅ `verify_patch.py`（取代原设想的 `verify_installation.sh`）：锚点复用 `patch_asar.PATCH_VARIANTS`（1.1.23 / 1.1.22 / 1.1.21）；
    多目标（解包 `main/` + 各 bundle 的 `app.asar`）逐个给 `PATCHED/PATCHABLE/AMBIGUOUS/DRIFT/MISSING-FILE`；
    chunk 哈希改名与受管 `python.exe`↔`shim.py` 漂移单列；`--record/--diff` 维护 `patch-baseline.json`
    （版本 + asar sha256 + 逐锚点状态）；`--apply` 仅在全部 `PATCHABLE` 时重放。
@@ -1211,7 +1212,7 @@ LibTV 自动更新会覆盖补丁，comfy 远端升级会改 history 形状。
 2. pin 版本策略：把 `app-update.yml` 置只读/删除（需实测确认，不阻断更新流程则改为「更新后必重跑流水线」）。
 3. ✅ 流水线脚本化：`patch/build.sh` = extract（每次从零）→ `verify_patch --dir` → `patch_asar.py` → pack 到
    `build/app.asar.patched` → `verify_patch --asar` 复检全 `PATCHED` → 跑 `tests/` 全部测试；
-   `--deploy` 才装进 `/tmp/LibTV-P.app`，`--seed-bundle` 用于运行副本被清理后重建。任一步失败即停。
+   `--deploy` 才装进 `/tmp/LibTV-<字母>.app`，`--seed-bundle` 用于运行副本被清理后重建。任一步失败即停。
 
 ### 11.8 N8 调试落盘改为显式开关 ✅（2026-12-29 收口）
 
@@ -1401,9 +1402,9 @@ LibTV-Local-Proxy/
 ├── tests/       guardian + history/upload/backfill 契约 + multi_upstream/generate/observability/design_proxy 等
 │                 （全部 `tests/test_*.py`，套件与用例数以目录和运行输出为准）
 ├── reference/   local-h3-startup-dependencies-CcR-3RAh.js（逆向参考）
-├── vendor/      app.asar.orig            42,184,357 B（1.1.22）原版备份（gitignore）
-│   └── app.asar.orig.unpacked → /Applications/LibTV.app/Contents/Resources/app.asar.unpacked
-│                                （asar 的 unpacked 约定按文件名配对，缺它 extract 会 ENOENT）
+├── vendor/      app.asar.orig            41,952,234 B（1.1.23-1364）原版备份（gitignore；旧 1.1.22 留档 .1122.bak）
+│   └── app.asar.orig.unpacked/           unpacked 兄弟实体目录（asar 的 unpacked 约定按文件名配对，
+│                                         缺它 extract 会 ENOENT；也可是指向厂商目录的符号链接）
 └── build/       app.asar.patched         唯一补丁产物（gitignore）
 ```
 

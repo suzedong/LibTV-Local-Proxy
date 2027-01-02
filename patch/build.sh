@@ -34,10 +34,10 @@ if [[ $SEED -eq 1 && ! -d "$RUN_BUNDLE" ]]; then
 fi
 
 echo "── 1/6 解包（每次全新，避免叠加补丁）"
-# 注意：asar 的 unpacked 约定按名字配对，所以 vendor/ 里必须有同名符号链接
-#   vendor/app.asar.orig.unpacked -> /Applications/LibTV.app/Contents/Resources/app.asar.unpacked
+# 注意：asar 的 unpacked 约定按名字配对，所以 vendor/ 里必须有同名兄弟目录/符号链接
+#   vendor/app.asar.orig.unpacked/（可从厂商 app.asar.unpacked 实体拷贝，或符号链接过去）
 # 否则 extract 会在读 .node 二进制时报 ENOENT。
-[[ -e "$ORIG.unpacked" ]] || { echo "缺 $ORIG.unpacked（应为指向厂商 app.asar.unpacked 的符号链接）"; exit 2; }
+[[ -e "$ORIG.unpacked" ]] || { echo "缺 $ORIG.unpacked（应为 unpacked 实体目录或符号链接）"; exit 2; }
 rm -rf "$EXTRACT"
 npx --yes @electron/asar extract "$ORIG" "$EXTRACT"
 

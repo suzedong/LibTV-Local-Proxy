@@ -1539,7 +1539,14 @@ class Handler(BaseHTTPRequestHandler):
         bind_client(cid, u)
         ev("ws.routed", {"client": cid[:8], "upstream": _key(u)})
         # 转发 upgrade 请求（剥离签名头）
-        upstream = socket.create_connection((u[0], u[1]), timeout=15)
+        try:
+            upstream = socket.create_connection((u[0], u[1]), timeout=15)
+        except OSError as exc:
+            # handle_one_request 只捕 TimeoutError；不在这里收掉就会把 traceback 打进 stderr
+            # （主进程白名单外日志），客户端也拿不到 502。事件走 JSONL，别写 stderr。
+            ev("ws.connect_failed", {"upstream": _key(u), "err": type(exc).__name__}, "warn")
+            self.send_error(502)
+            return
         lines = [f"{self.command} {self.path} HTTP/1.1"]
         for k, v in self.headers.items():
             if k.lower() in SIGNED_HEADERS or k.lower() in ("host",):
@@ -1547,8 +1554,7 @@ class Handler(BaseHTTPRequestHandler):
             if k.lower() == "connection":
                 v = "Upgrade"
             lines.append(f"{k}: {v}")
-        if not any(h.lower() == "host" for h in []):
-            lines.insert(1, f"Host: {_key(u)}")
+        lines.insert(1, f"Host: {_key(u)}")   # 上面剥了 Host，这里补上游地址
         upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
 
         # 读上游 101 响应头
@@ -1563,7 +1569,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(head + b"\r\n\r\n")
         self.wfile.flush()
         if rest:
-            upstream.sendall(rest)
+            # 这几字节是上游在 101 响应里顺带推来的首批 WS 帧，必须转给客户端；
+            # 之前误用 upstream.sendall(rest) 回灌上游，既丢帧又污染上游流。
+            self.wfile.write(rest)
+            self.wfile.flush()
 
         def pump(src, dst, label):
             total = 0

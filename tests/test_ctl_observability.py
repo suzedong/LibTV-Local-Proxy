@@ -1684,6 +1684,60 @@ def test_vendor_baseline_is_pinned_known_good_not_must_equal_installed():
     assert missing["level"] == ctl.WARN, missing
 
 
+def test_tail_filters_apply_to_follow_lines():
+    """--follow 与初始批次共用 _tail_match：scope/level/grep/attempt 一个都不能漏。"""
+    import types
+    base = {"lvl": "warn", "scope": "sampling", "msg": "progress",
+            "data": {"attemptId": "a42", "detail": "waiting"}}
+    args = types.SimpleNamespace(scope="sampling", level="warn",
+                                 grep="waiting", attempt="a42")
+    assert ctl._tail_match(base, args) is True
+    for k, v in (("lvl", "info"), ("scope", "queue")):
+        assert ctl._tail_match(dict(base, **{k: v}), args) is False, k
+    assert ctl._tail_match(dict(base, scope="queue", msg="other"), args) is False, "msg/scope 组合漏滤"
+    assert ctl._tail_match(dict(base, data={"attemptId": "a43", "detail": "waiting"}), args) is False, "attempt 漏滤"
+
+
+def test_explain_proxy_liveness_is_current_not_window_only():
+    """proxy 常驻数小时时 --since 窗内没有 listen，不能误报「转发器没起」；
+    历史 upstream.unreachable 按当前三口可达性分级，不能把旧抖动当现场故障。"""
+    import contextlib
+    import io
+    import types
+    old = {k: getattr(ctl, k) for k in
+           ("sources", "parse_events", "task_rows", "port_open", "upstream_cluster", "system_stats")}
+    evs = [{"ts": "2027-01-02T11:54:01Z", "src": "proxy", "lvl": "warn",
+            "msg": "upstream.unreachable", "data": {"upstream": "1.2.3.4:8000", "err": "timed out"}}]
+    ctl.sources = lambda kinds: {k: [] for k in kinds}
+    ctl.parse_events = lambda files, since: [] if since == "" else list(evs)
+    ctl.task_rows = lambda limit=40: []
+    ctl.port_open = lambda p, *a, **k: True
+    ctl.upstream_cluster = lambda: [("1.2.3.4", 8000), ("1.2.3.4", 8001), ("1.2.3.4", 8002)]
+    args = types.SimpleNamespace(since="6h", json=True)
+    try:
+        ctl.system_stats = lambda h, p, timeout=4.0: {"host": h, "port": p, "up": True}
+        # do_explain 直接 print(json)，捕获 stdout 再解析
+        with contextlib.redirect_stdout(buf := io.StringIO()):
+            ctl.do_explain(args)
+        rows = json.loads(buf.getvalue())
+        assert not any("转发器没起" in r["claim"] for r in rows), rows
+        assert any(r["level"] == ctl.OK and "现判" in r["claim"] for r in rows), rows
+        assert any(r["level"] == ctl.WARN and "历史瞬时抖动" in r["claim"] for r in rows), rows
+        assert not any(r["level"] == ctl.ERR and "远端不通" in r["claim"] for r in rows), rows
+
+        # 现在真有口不通 → 仍要报 ERR，并点名不可达端点
+        ctl.system_stats = lambda h, p, timeout=4.0: {"host": h, "port": p,
+                                                      "up": p != 8000, "error": "timed out"}
+        with contextlib.redirect_stdout(buf := io.StringIO()):
+            ctl.do_explain(args)
+        rows = json.loads(buf.getvalue())
+        err = [r for r in rows if r["level"] == ctl.ERR and "远端不通" in r["claim"]]
+        assert len(err) == 1 and "1.2.3.4:8000" in err[0]["next"], rows
+    finally:
+        for k, v in old.items():
+            setattr(ctl, k, v)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     try:

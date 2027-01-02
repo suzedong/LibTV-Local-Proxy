@@ -38,7 +38,7 @@
 ## 关键路径（副本名会漂，必须动态发现）
 
 ```
-vendor/app.asar.orig(+ .unpacked 符号链接)   原版备份；缺链接 build 会 ENOENT
+vendor/app.asar.orig(+ .unpacked 实体目录)   原版备份；缺兄弟目录 build 会 ENOENT
 build/app.asar.patched                       唯一补丁产物
 /tmp/LibTV-*.app（=/private/tmp/…）           运行副本；可能多个并存，发现后必须 realpath 归一
 ~/Library/Application Support/LibTV/local-h3/ 受管安装树根

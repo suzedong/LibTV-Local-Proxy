@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import http.client
 import urllib.error
 import urllib.parse
@@ -1039,6 +1040,95 @@ def test_prompt_never_reroutes_after_a_response():
 
     with_case(body_400, capture_events=True)
     with_case(body_garbage, capture_events=True)
+
+
+def test_ws_tunnel_forwards_coalesced_101_rest_to_client():
+    """上游 101 响应头与首批 WS 帧合在一个包里时，rest 必须转给客户端，不许回灌上游。"""
+    first = b"\x81\x05hello"
+    received, upstream_extra, got = [], [], []
+
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def upstream_side():
+        cli, _ = srv.accept()
+        received.append(cli.recv(4096))
+        cli.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\n\r\n" + first)
+        cli.settimeout(1.5)
+        try:
+            upstream_extra.append(cli.recv(1024))
+        except OSError:
+            upstream_extra.append(b"")
+        cli.close()
+        srv.close()
+
+    t = threading.Thread(target=upstream_side, daemon=True)
+    t.start()
+    client, peer = socket.socketpair()
+    fake = types.SimpleNamespace(
+        command="GET", path="/ws?clientId=wsrest",
+        headers={"Upgrade": "websocket", "Connection": "Upgrade", "Host": "127.0.0.1:8188"},
+        connection=peer, rfile=peer.makefile("rb"), wfile=peer.makefile("wb"),
+        errors=[], send_error=lambda code: fake.errors.append(code))
+
+    def reader():
+        client.settimeout(3.0)
+        try:
+            got.append(client.recv(4096))
+        except OSError:
+            pass
+        finally:
+            # 让 _ws_tunnel 的 client->up pump 收到 EOF 收线，否则 t1.join() 永远等
+            client.close()
+
+    rd = threading.Thread(target=reader, daemon=True)
+    rd.start()
+    old = (shim.find_client, shim.bind_client)
+    shim.find_client = lambda cid: ("127.0.0.1", port)
+    shim.bind_client = lambda cid, u: None
+    try:
+        with _WsCase() as c:
+            shim.Handler._ws_tunnel(fake)
+            assert fake.errors == [], fake.errors
+            assert b"Host: 127.0.0.1:%d" % port in received[0], received[0]
+            assert any(e["msg"] == "ws.routed" for e in c.events)
+    finally:
+        shim.find_client, shim.bind_client = old
+        client.close(); peer.close()
+        t.join(3.0); rd.join(3.0)
+    assert upstream_extra == [b""], f"首批帧被回灌上游了：{upstream_extra}"
+    assert first in b"".join(got), f"合并在 101 里的首批帧没送到客户端：{got}"
+
+
+def test_ws_tunnel_connect_failure_emits_502_without_stderr():
+    """上游不可达时不许把 OSError 漏到 stderr（主进程白名单外日志），要出事件 + 502。"""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    dead = srv.getsockname()[1]
+    srv.close()
+    client, peer = socket.socketpair()
+    fake = types.SimpleNamespace(
+        command="GET", path="/ws?clientId=wsdead",
+        headers={"Upgrade": "websocket", "Connection": "Upgrade", "Host": "127.0.0.1:8188"},
+        connection=peer, rfile=peer.makefile("rb"), wfile=peer.makefile("wb"),
+        errors=[], send_error=lambda code: fake.errors.append(code))
+    old = (shim.find_client, shim.bind_client)
+    shim.find_client = lambda cid: ("127.0.0.1", dead)
+    shim.bind_client = lambda cid, u: None
+    try:
+        with _WsCase() as c:
+            shim.Handler._ws_tunnel(fake)
+            assert fake.errors == [502], fake.errors
+            fail = [e for e in c.events if e["msg"] == "ws.connect_failed"]
+            assert len(fail) == 1 and fail[0]["lvl"] == "warn", c.events
+            assert fail[0]["data"]["upstream"] == f"127.0.0.1:{dead}", fail
+    finally:
+        shim.find_client, shim.bind_client = old
+        client.close(); peer.close()
 
 
 if __name__ == "__main__":
